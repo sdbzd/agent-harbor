@@ -128,6 +128,7 @@ pub(super) async fn open_failover_stream(
                     stream_end_policies.get(&candidate.provider_name).copied().unwrap_or_default(),
                     request,
                 ),
+                request.n.unwrap_or(1),
             ),
             Err(error) => {
                 // 首块之前的失败也必须落 attempt 账本：否则 429 余额不足、

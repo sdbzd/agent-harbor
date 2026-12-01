@@ -80,7 +80,7 @@ fn meaningful(value: &Value) -> bool {
     })
 }
 
-/// A clean EOF after explicit finish reasons for all observed choices is also
+/// A clean EOF after explicit finish reasons for all requested choices is also
 /// a valid completion, even when an OpenAI-compatible upstream omits [DONE].
 /// No terminal event is synthesized for a transport error or ambiguous EOF.
 fn terminal_reason(value: &Value) -> bool {
@@ -160,8 +160,11 @@ impl CompletionEvidence {
         self.tool_arguments.values().all(|args| args.trim().is_empty() || serde_json::from_str::<Value>(args).is_ok())
     }
 
-    fn valid_clean_eof(&self) -> bool {
-        !self.choices.is_empty() && self.choices.values().all(|finished| *finished)
+    fn valid_clean_eof(&self, expected_choices: u32) -> bool {
+        expected_choices > 0 && self.choices.len() == expected_choices as usize
+            && self.choices.iter().all(|(&index, finished)| {
+                index >= 0 && index < i64::from(expected_choices) && *finished
+            })
             && self.tool_arguments.values().all(|args| serde_json::from_str::<Value>(args).is_ok_and(|v| v.is_object()))
     }
 
@@ -191,10 +194,12 @@ pub(crate) fn request_end_policy(
 /// Missing [DONE] alone is not an error when clean EOF and finish evidence agree.
 #[cfg(test)]
 pub(crate) fn normalize(input: StreamResponse) -> StreamResponse {
-    normalize_with_policy(input, StreamEndPolicy::FinishOrDone)
+    normalize_with_policy(input, StreamEndPolicy::FinishOrDone, 1)
 }
 
-pub(crate) fn normalize_with_policy(mut input: StreamResponse, policy: StreamEndPolicy) -> StreamResponse {
+pub(crate) fn normalize_with_policy(
+    mut input: StreamResponse, policy: StreamEndPolicy, expected_choices: u32,
+) -> StreamResponse {
     Box::pin(async_stream::stream! {
         let mut decoder = Decoder::default();
         let mut preamble = Vec::<Bytes>::new();
@@ -276,10 +281,10 @@ pub(crate) fn normalize_with_policy(mut input: StreamResponse, policy: StreamEnd
             }
         }
         let clean_boundary = committed && decoder.line.is_empty() && !decoder.has_data && decoder.event.is_empty();
-        if clean_boundary && policy != StreamEndPolicy::StrictDone && evidence.valid_clean_eof() {
+        if clean_boundary && policy != StreamEndPolicy::StrictDone && evidence.valid_clean_eof(expected_choices) {
             tracing::debug!("Upstream omitted [DONE]; normalized clean EOF after finish_reason");
             yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
-        } else if clean_boundary && !had_unterminated_event && policy == StreamEndPolicy::CleanEofText && evidence.valid_text_only_eof() {
+        } else if clean_boundary && !had_unterminated_event && policy == StreamEndPolicy::CleanEofText && expected_choices == 1 && evidence.valid_text_only_eof() {
             tracing::warn!("Accepted EOF-only text completion under explicit provider policy; completeness is not independently verified");
             yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
         } else {
@@ -294,6 +299,20 @@ mod tests {
     fn source(parts: Vec<Bytes>) -> StreamResponse {
         Box::pin(futures::stream::iter(parts.into_iter().map(Ok)))
     }
+    #[tokio::test]
+    async fn clean_eof_requires_every_requested_choice_index() {
+        let first = "data: {\"choices\":[{\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
+        for (index, expected) in [(None, false), (Some(1), true), (Some(2), false)] {
+            let tail = index.map_or_else(String::new, |index| {
+                format!("data: {{\"choices\":[{{\"index\":{index},\"finish_reason\":\"length\"}}]}}\n\n")
+            });
+            let input = source(vec![Bytes::from(format!("{first}{tail}"))]);
+            let result = normalize_with_policy(input, StreamEndPolicy::FinishOrDone, 2)
+                .collect::<Vec<_>>().await;
+            assert_eq!(result.last().unwrap().is_ok(), expected);
+        }
+    }
+
     #[tokio::test]
     async fn every_byte_split_unicode_crlf_and_multiple_events() {
         let data = concat!(": heartbeat\r\n\r\n", "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\r\n\r\n", "data: {\"choices\":[{\"delta\":{\"content\":\"中文\"}}]}\r\n\r\n", "data: [DONE]\r\n\r\n");
@@ -365,7 +384,7 @@ mod tests {
         let normal: Vec<_> = normalize(source(vec![Bytes::copy_from_slice(text.as_bytes())])).collect().await;
         assert!(normal.last().unwrap().is_err());
         let compatible: Vec<_> = normalize_with_policy(
-            source(vec![Bytes::copy_from_slice(text.as_bytes())]), StreamEndPolicy::CleanEofText,
+            source(vec![Bytes::copy_from_slice(text.as_bytes())]), StreamEndPolicy::CleanEofText, 1,
         ).collect().await;
         assert_eq!(compatible.last().unwrap().as_ref().unwrap().as_ref(), b"data: [DONE]\n\n");
         for input in [
@@ -374,7 +393,7 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {",
         ] {
             let output: Vec<_> = normalize_with_policy(
-                source(vec![Bytes::copy_from_slice(input.as_bytes())]), StreamEndPolicy::CleanEofText,
+                source(vec![Bytes::copy_from_slice(input.as_bytes())]), StreamEndPolicy::CleanEofText, 1,
             ).collect().await;
             assert!(output.last().unwrap().is_err());
         }
@@ -398,20 +417,20 @@ mod tests {
     #[tokio::test]
     async fn truncated_final_frame_and_ambiguous_eof_are_not_key_failures() {
         let input = Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {");
-        let output: Vec<_> = normalize_with_policy(source(vec![input]), StreamEndPolicy::CleanEofText).collect().await;
+        let output: Vec<_> = normalize_with_policy(source(vec![input]), StreamEndPolicy::CleanEofText, 1).collect().await;
         let err = output.last().unwrap().as_ref().unwrap_err();
         assert!(!crate::error_classifier::classify_error(
             err.http_status(), &reqwest::header::HeaderMap::new(), &err.to_string(),
         ).penalizes_key());
         let input = Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}");
-        let output: Vec<_> = normalize_with_policy(source(vec![input]), StreamEndPolicy::CleanEofText).collect().await;
+        let output: Vec<_> = normalize_with_policy(source(vec![input]), StreamEndPolicy::CleanEofText, 1).collect().await;
         assert!(output.last().unwrap().is_err());
     }
 
     #[tokio::test]
     async fn strict_mode_requires_done_even_after_finish_reason() {
         let data = Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n");
-        let output: Vec<_> = normalize_with_policy(source(vec![data]), StreamEndPolicy::StrictDone).collect().await;
+        let output: Vec<_> = normalize_with_policy(source(vec![data]), StreamEndPolicy::StrictDone, 1).collect().await;
         assert!(output.last().unwrap().is_err());
     }
 

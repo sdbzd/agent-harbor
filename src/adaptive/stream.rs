@@ -409,6 +409,7 @@ pub async fn chat_stream(
                     stream_end_policies.get(&selection.provider).copied().unwrap_or_default(),
                     &request,
                 ),
+                request.n.unwrap_or(1),
             ),
             Err(error) => {
                 report_adaptive_failure(
@@ -453,7 +454,8 @@ pub async fn chat_stream(
         let mut quality_issue: Option<quality::QualityIssue> = None;
         let mut stream_finished = false;
 
-        while !guard.is_ready() {
+        // With quality checks disabled, commit as soon as a validated event is available.
+        while buffered.is_empty() || (quality_config.enabled && !guard.is_ready()) {
             if tokio::time::Instant::now() >= deadline {
                 break;
             }
