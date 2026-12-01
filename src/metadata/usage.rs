@@ -45,7 +45,9 @@ impl ModelMetaStore {
         let success_inc = if success { 1 } else { 0 };
         let error_inc = if success { 0 } else { 1 };
 
-        let db = self.db.lock();
+        let mut conn = self.request_write_lock()?;
+        let db = conn.transaction()?;
+        {
         let mut stmt = db.prepare_cached(
             "INSERT INTO model_usage (provider, model_id, date, request_count, prompt_tokens,
                 completion_tokens, reported_prompt_tokens, reported_completion_tokens,
@@ -156,6 +158,8 @@ impl ModelMetaStore {
             now,
         ])?;
 
+        }
+        db.commit()?;
         Ok(())
     }
 
@@ -186,7 +190,10 @@ impl ModelMetaStore {
         let estimated_prompt = if tokens_reported { 0 } else { prompt };
         let estimated_completion = if tokens_reported { 0 } else { completion };
 
-        let db = self.db.lock();
+        let result = (|| -> GatewayResult<()> {
+        let mut conn = self.request_write_lock()?;
+        let db = conn.transaction()?;
+        {
 
         // daily + hourly：SET 用 ?1..?7 累加列，WHERE 用 ?8=provider ?9=model_id ?10=date/hour
         // → 需绑 10 参。
@@ -231,9 +238,7 @@ impl ModelMetaStore {
                 hour,
             ),
         ] {
-            if let Err(e) = apply_full(sql, &where_val) {
-                tracing::warn!("A1 update_usage_tokens daily/hourly failed for {provider}/{model_id}: {e}");
-            }
+            apply_full(sql, &where_val)?;
         }
 
         // lifetime 表：WHERE id = 1 固定，只消费 ?1..?7 → 仅 7 参。
@@ -241,7 +246,7 @@ impl ModelMetaStore {
         // 导致 usage_lifetime 永不累加 → P0-1 根因：state.db 直读少记约 22% token）。
         // 本函数返回 ()（内部 warn 不向上传播），故用 if-let 承接 prepare 的 Result，
         // 不能在外层直接 `?`。
-        if let Ok(mut lifetime_stmt) = db.prepare_cached(
+        let mut lifetime_stmt = db.prepare_cached(
             "UPDATE usage_lifetime SET
                 prompt_tokens = prompt_tokens + ?1,
                 completion_tokens = completion_tokens + ?2,
@@ -251,8 +256,8 @@ impl ModelMetaStore {
                 estimated_completion_tokens = estimated_completion_tokens + ?6,
                 token_reported_requests = token_reported_requests + ?7
              WHERE id = 1",
-        ) {
-            if let Err(e) = lifetime_stmt.execute(params![
+        )?;
+        lifetime_stmt.execute(params![
                 prompt,
                 completion,
                 reported_prompt,
@@ -260,9 +265,13 @@ impl ModelMetaStore {
                 estimated_prompt,
                 estimated_completion,
                 token_reported,
-            ]) {
-                tracing::warn!("A1 update_usage_tokens lifetime failed for {provider}/{model_id}: {e}");
-            }
+            ])?;
+        }
+        db.commit()?;
+        Ok(())
+        })();
+        if let Err(e) = result {
+            tracing::warn!(provider, model_id, error = %e, stage = "sqlite_write_failed", "Atomic late usage update failed");
         }
     }
 
@@ -874,5 +883,30 @@ mod tests {
             130,
             "lifetime completion must accumulate 50→130 (P0-1 regression)"
         );
+    }
+}
+
+#[cfg(test)]
+mod atomic_usage_regression {
+    use super::*;
+    #[test]
+    fn failed_hourly_write_rolls_back_daily_and_lifetime() {
+        let store = ModelMetaStore::open(":memory:").unwrap();
+        store.db.lock().execute_batch(
+            "CREATE TRIGGER reject_hour BEFORE INSERT ON model_usage_hourly
+             BEGIN SELECT RAISE(ABORT, 'injected write error'); END;"
+        ).unwrap();
+        assert!(store.record_usage("test", "model", true, Some(10), Some(2), true, 20).is_err());
+        let db = store.db.lock();
+        for table in ["model_usage", "model_usage_hourly", "usage_lifetime"] {
+            let count: i64 = db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
+    }
+    #[test]
+    fn request_write_lock_has_bounded_wait() {
+        let store = ModelMetaStore::open(":memory:").unwrap();
+        let _held = store.db.lock();
+        assert!(store.record_usage("test", "model", true, Some(1), Some(1), true, 0).is_err());
     }
 }

@@ -22,6 +22,9 @@ impl ModelMetaStore {
     /// Open (or create) the database at the given path and run migrations.
     pub fn open(path: impl AsRef<Path>) -> GatewayResult<Self> {
         let db = Connection::open(path)?;
+        // Bound contention with external SQLite writers. Keep DB failure
+        // visible instead of allowing seconds of hidden request-path waiting.
+        db.busy_timeout(std::time::Duration::from_millis(250))?;
         // ㉔ WAL:高并发下写不阻塞读(账本写入与报表查询解耦)
         db.pragma_update(None, "journal_mode", "WAL")
             .ok();
@@ -33,10 +36,17 @@ impl ModelMetaStore {
         Ok(store)
     }
 
+    /// Bounded wait for request-path telemetry writes. The primary route and
+    /// in-memory quota admission do not depend on a successful telemetry write.
+    pub(super) fn request_write_lock(&self) -> GatewayResult<parking_lot::MutexGuard<'_, Connection>> {
+        self.db.try_lock_for(std::time::Duration::from_millis(100))
+            .ok_or_else(|| crate::error::GatewayError::StateError("SQLite request telemetry lock busy".into()))
+    }
+
     /// Store aggregate compression counts; no input/output text is retained.
     pub fn record_rtk_totals(&self, attempted: usize, replaced: usize, before: usize, after: usize, elapsed_ms: u64) -> GatewayResult<()> {
         if attempted == 0 { return Ok(()); }
-        let db = self.db.lock();
+        let db = self.request_write_lock()?;
         db.execute(
             "INSERT INTO rtk_totals (id,requests,attempted,replaced,before_chars,after_chars,elapsed_ms)
              VALUES (1,1,?1,?2,?3,?4,?5)

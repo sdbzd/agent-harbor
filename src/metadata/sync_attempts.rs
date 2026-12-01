@@ -97,7 +97,8 @@ impl ModelMetaStore {
             .map(|seconds| now + seconds);
         let http_status = http_status.map(i64::from);
 
-        let db = self.db.lock();
+        let mut conn = self.request_write_lock()?;
+        let db = conn.transaction()?;
         db.execute(
             "INSERT INTO request_attempts (
                 request_id, attempt_index, provider, model_id, key_id, success,
@@ -121,6 +122,12 @@ impl ModelMetaStore {
             ],
         )?;
 
+        // These records describe local admission or cancellation, not a
+        // failed deployment. Keep the trace but don't poison routing evidence.
+        if matches!(error_category, Some("no_available_key" | "gateway_deadline" | "stream_dropped" | "client_disconnect" | "circuit_open")) {
+            db.commit()?;
+            return Ok(());
+        }
         if success {
             db.execute(
                 "INSERT INTO deployment_state (
@@ -131,9 +138,9 @@ impl ModelMetaStore {
                  VALUES (?1, ?2, ?3, 1, 0, 0, ?4, NULL, NULL, NULL, NULL, ?4)
                  ON CONFLICT(provider, model_id, key_id) DO UPDATE SET
                     success_count = success_count + 1,
-                    consecutive_failures = 0,
+                    consecutive_failures = CASE WHEN cooldown_until > ?4 THEN consecutive_failures ELSE 0 END,
                     last_success_at = ?4,
-                    cooldown_until = NULL,
+                    cooldown_until = CASE WHEN cooldown_until > ?4 THEN cooldown_until ELSE NULL END,
                     updated_at = ?4",
                 params![provider, model_id, key_id, now],
             )?;
@@ -151,7 +158,10 @@ impl ModelMetaStore {
                     last_error_at = ?4,
                     last_error_category = ?5,
                     last_http_status = ?6,
-                    cooldown_until = COALESCE(?7, cooldown_until),
+                    cooldown_until = CASE
+                        WHEN ?7 IS NULL THEN cooldown_until
+                        WHEN cooldown_until IS NULL THEN ?7
+                        ELSE MAX(cooldown_until, ?7) END,
                     updated_at = ?4",
                 params![
                     provider,
@@ -165,6 +175,7 @@ impl ModelMetaStore {
             )?;
         }
 
+        db.commit()?;
         Ok(())
     }
 
@@ -347,5 +358,34 @@ impl ModelMetaStore {
                 })
                 .unwrap_or(0),
         })
+    }
+}
+
+#[cfg(test)]
+mod attempt_transaction_tests {
+    use super::*;
+    #[test]
+    fn deployment_failure_rolls_back_attempt_insert() {
+        let store = ModelMetaStore::open(":memory:").unwrap();
+        store.db.lock().execute_batch(
+            "CREATE TRIGGER reject_deployment BEFORE INSERT ON deployment_state
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
+        ).unwrap();
+        assert!(store.record_request_attempt("r",1,"p","m","key-id",true,"success",Some(200),None,None,false).is_err());
+        let count: i64 = store.db.lock().query_row("SELECT COUNT(*) FROM request_attempts", [], |r| r.get(0)).unwrap();
+        assert_eq!(count,0);
+    }
+    #[test]
+    fn local_cancellation_is_trace_only_and_late_success_preserves_cooldown() {
+        let store = ModelMetaStore::open(":memory:").unwrap();
+        store.record_request_attempt("r",1,"p","m","key-id",false,"stream_dropped",None,None,None,false).unwrap();
+        store.record_request_attempt("r",2,"p","m","key-id",false,"no_available_key",None,None,None,false).unwrap();
+        assert!(store.get_deployment_states().unwrap().is_empty());
+        assert_eq!(store.get_recent_attempts(10).unwrap().len(),2);
+        store.record_request_attempt("r",3,"p","m","key-id",false,"rate_limited",Some(429),None,Some(600),false).unwrap();
+        let before = store.get_deployment_states().unwrap()[0].cooldown_until;
+        store.record_request_attempt("r",4,"p","m","key-id",true,"success",Some(200),None,None,false).unwrap();
+        store.record_request_attempt("r",5,"p","m","key-id",false,"rate_limited",Some(429),None,Some(5),false).unwrap();
+        assert_eq!(store.get_deployment_states().unwrap()[0].cooldown_until,before);
     }
 }

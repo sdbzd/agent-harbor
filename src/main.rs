@@ -433,13 +433,16 @@ tokio::spawn(async move {
     // 3 条，35s 后 0 条），重启读回=空 → 用户视角「保存重启后丢失」。
     let save_app = state.clone();
     tokio::spawn(async move {
-        let interval = std::time::Duration::from_secs(save_config.state.save_interval_seconds);
+        let interval = std::time::Duration::from_secs(save_config.state.save_interval_seconds.max(1));
         loop {
             tokio::time::sleep(interval).await;
-            if let Err(error) =
-                free_agent_gateway::api::admin::state::persist_state(&save_app)
+            let snapshot = save_app.clone();
+            match tokio::task::spawn_blocking(move ||
+                free_agent_gateway::api::admin::state::persist_state(&snapshot)).await
             {
-                tracing::warn!(%error, "Periodic persisted-state save failed");
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "Periodic persisted-state save failed"),
+                Err(error) => tracing::warn!(%error, "Periodic persisted-state worker failed"),
             }
         }
     });

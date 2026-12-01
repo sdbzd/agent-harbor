@@ -290,7 +290,10 @@ pub fn persist_state(state: &AppState) -> Result<(), String> {
 
 /// POST /admin/save — Persist current state, including routing evidence, to state.json.
 pub async fn admin_save(State(state): State<AppState>) -> Json<serde_json::Value> {
-    match persist_state(&state) {
+    let snapshot = state.clone();
+    let result = tokio::task::spawn_blocking(move || persist_state(&snapshot)).await
+        .map_err(|e| e.to_string()).and_then(|result| result);
+    match result {
         Ok(_) => {
             tracing::info!("State saved to {}", state.config.load().state.state_file);
             Json(json!({ "success": true, "message": "State saved" }))

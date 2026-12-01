@@ -126,3 +126,17 @@ into the key pool. Unknown endpoint-specific token estimates remain unknown.
 Tests added; CI and real provider validation pending. Explicit local caps and
 upstream caps still require separate enforcement when they differ; durable
 reservation recovery and full hot-reload atomicity remain open.
+
+### SQLite consistency and bounded telemetry contention
+
+Daily/hourly/lifetime usage writes and attempt/deployment writes now use atomic
+transactions. Local admission rejection, gateway deadline and cancellation are
+trace-only, not deployment failure evidence. Success cannot clear an active
+SQLite deployment cooldown, and a shorter subsequent cooldown cannot shorten
+it. Request telemetry lock acquisition is bounded at 100 ms and SQLite busy
+wait at 250 ms per operation. Failed telemetry writes are logged; this is not a
+durable asynchronous writer queue and does not guarantee a whole-request latency
+bound. Periodic state save and explicit admin save run on blocking workers.
+No schema change; database templates remain valid. Fault-injection tests cover
+rollback and lock contention. Full crash-safe reservation recovery, all other
+synchronous metadata paths, and actual multi-hour workload tests remain open.
