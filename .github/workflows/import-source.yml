@@ -59,6 +59,10 @@ jobs:
                   dst.write_bytes(z.read(x))
           print("Imported", len(items), "files; existing workflows preserved.")
           PY
+      - name: Apply reviewed streaming memory patch
+        run: |
+          git apply --check patches/0001-bound-stream-memory.patch
+          git apply patches/0001-bound-stream-memory.patch
       - name: Commit imported source
         shell: bash
         run: |
