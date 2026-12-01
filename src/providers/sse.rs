@@ -201,8 +201,29 @@ pub(crate) fn normalize_with_policy(mut input: StreamResponse, policy: StreamEnd
         let mut preamble_bytes = 0usize;
         let mut committed = false;
         let mut evidence = CompletionEvidence::default();
-        while let Some(chunk) = input.next().await {
-            let chunk = match chunk { Ok(chunk) => chunk, Err(error) => { yield Err(error); return; } };
+        let mut reached_eof = false;
+        let mut had_unterminated_event = false;
+        loop {
+            if reached_eof { break; }
+            let chunk = match input.next().await {
+                Some(Ok(chunk)) => chunk,
+                Some(Err(error)) => { yield Err(error); return; }
+                None => {
+                    reached_eof = true;
+                    had_unterminated_event = !decoder.line.is_empty() || decoder.has_data || !decoder.event.is_empty();
+                    if !had_unterminated_event { break; }
+                    // Some compatible implementations omit the final blank line.
+                    // Flush only a recognized SSE field at a clean HTTP EOF; JSON
+                    // and terminal evidence are still validated below.
+                    if !decoder.line.is_empty()
+                        && !decoder.line.starts_with(b"data:")
+                        && !decoder.line.starts_with(b"event:") {
+                        yield Err(protocol_error("incomplete final SSE line"));
+                        return;
+                    }
+                    Bytes::from_static(b"\n\n")
+                }
+            };
             for byte in chunk.iter().copied() {
                 let payload = match decoder.byte(byte) {
                     Ok(Some(payload)) => payload,
@@ -258,7 +279,7 @@ pub(crate) fn normalize_with_policy(mut input: StreamResponse, policy: StreamEnd
         if clean_boundary && policy != StreamEndPolicy::StrictDone && evidence.valid_clean_eof() {
             tracing::debug!("Upstream omitted [DONE]; normalized clean EOF after finish_reason");
             yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
-        } else if clean_boundary && policy == StreamEndPolicy::CleanEofText && evidence.valid_text_only_eof() {
+        } else if clean_boundary && !had_unterminated_event && policy == StreamEndPolicy::CleanEofText && evidence.valid_text_only_eof() {
             tracing::warn!("Accepted EOF-only text completion under explicit provider policy; completeness is not independently verified");
             yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
         } else {
@@ -357,6 +378,34 @@ mod tests {
             ).collect().await;
             assert!(output.last().unwrap().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn final_terminal_frame_without_blank_line_is_accepted() {
+        for suffix in [
+            "data: [DONE]",
+            "data: [DONE]\n",
+            "data: [DONE]\r",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}",
+        ] {
+            let input = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"ok\"}}}}]}}\n\n{suffix}");
+            let output: Vec<_> = normalize(source(vec![Bytes::from(input)])).collect().await;
+            assert!(output.iter().all(Result::is_ok), "{suffix}");
+            assert_eq!(output.last().unwrap().as_ref().unwrap().as_ref(), b"data: [DONE]\n\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_final_frame_and_ambiguous_eof_are_not_key_failures() {
+        let input = Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {");
+        let output: Vec<_> = normalize_with_policy(source(vec![input]), StreamEndPolicy::CleanEofText).collect().await;
+        let err = output.last().unwrap().as_ref().unwrap_err();
+        assert!(!crate::error_classifier::classify_error(
+            err.http_status(), &reqwest::header::HeaderMap::new(), &err.to_string(),
+        ).penalizes_key());
+        let input = Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}");
+        let output: Vec<_> = normalize_with_policy(source(vec![input]), StreamEndPolicy::CleanEofText).collect().await;
+        assert!(output.last().unwrap().is_err());
     }
 
     #[tokio::test]
