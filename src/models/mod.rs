@@ -142,6 +142,17 @@ pub fn content_to_text(content: &serde_json::Value) -> String {
     }
 }
 
+/// Local admission estimate, not a tokenizer or upstream billing record.
+/// Reserve an explicit output ceiling when provided; unknown output is not
+/// assigned a fictitious limit. Include serialized tool/schema definitions.
+pub fn estimate_chat_reservation(request: &ChatCompletionRequest) -> u64 {
+    let input = u64::from(estimate_message_tokens(&request.messages))
+        .saturating_add(u64::from(estimate_text_tokens(&serde_json::Value::Object(request.extra.clone()).to_string())));
+    let output = request.extra.get("max_completion_tokens").and_then(serde_json::Value::as_u64)
+        .or_else(|| request.max_tokens.map(u64::from)).unwrap_or(0);
+    input.saturating_add(output.saturating_mul(u64::from(request.n.unwrap_or(1).max(1))))
+}
+
 pub fn estimate_message_tokens(messages: &[ChatMessage]) -> u32 {
     messages
         .iter()

@@ -613,3 +613,17 @@ through original text rather than waiting. Temporary files use exclusive
 creation, Unix mode 0600, and best-effort cleanup on cancellation. Only
 successful shorter results are cached. Statistics distinguish cache hits,
 process starts and busy skips; character savings are not billing tokens.
+
+### In-flight token admission
+
+Chat admission now reserves estimated input tokens and an explicit output
+ceiling (if present), atomically with request and concurrency counters. A
+known TPM/TPD cap checks settled plus outstanding estimates; an unknown cap
+never blocks by invented token limits. On completion, existing observed or
+estimated consumption is booked and the in-flight reservation is released.
+The estimate is deliberately conservative, can reject a large max_tokens
+request even if it would generate less, and does not include exact provider
+tokenization. In-flight reservations are memory-only; unknown consumption
+on cancellation or process exit is not yet crash-reconciled. Non-chat and
+external usage may not be covered. The admin endpoint exposes
+pending_estimated_tokens separately from settled counters.

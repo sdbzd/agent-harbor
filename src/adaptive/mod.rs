@@ -235,7 +235,7 @@ pub async fn chat(
             last_error = Some(GatewayError::CircuitOpen { circuit: key_cb_key, retry_after_seconds: key_cb.cooldown_remaining_secs() });
             continue;
         };
-        let Some(_in_flight_guard) = state.keyhub.reserve_key_guard(&selection.provider, &selection.api_key) else {
+        let Some(_in_flight_guard) = state.keyhub.reserve_key_with_tokens(&selection.provider, &selection.api_key, crate::models::estimate_chat_reservation(&request)) else {
             // F2（11-14 复盘）：候选因 key 冷却被丢弃也要落 attempt 账本——
             // 否则断链请求在账本里只剩「1 attempt」，考古无法归因（v4 D2'②）。
             record_request_attempt(

@@ -108,9 +108,15 @@ pub fn key_fingerprint(key: &str) -> String {
 
 /// Key pool for a single provider.
 /// ㉔ RAII in-flight guard:Drop 时递减对应 key 的并发计数(含流中断/panic 路径)。
-pub struct InFlightGuard(pub(super) std::sync::Arc<std::sync::atomic::AtomicU32>);
+pub struct InFlightGuard(
+    pub(super) std::sync::Arc<std::sync::atomic::AtomicU32>,
+    pub(super) Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
+);
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
+        if let Some((pending, amount)) = &self.1 {
+            pending.fetch_sub(*amount, std::sync::atomic::Ordering::AcqRel);
+        }
         self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }

@@ -13,6 +13,9 @@ use super::types::*;
 pub struct KeyPool {
     pub(super) provider_name: String,
     pub(super) keys: RwLock<Vec<KeyState>>,
+    // Weak references keep only active reservations alive. Access while
+    // holding keys.write() for admission, including across window rollover.
+    pending_tokens: parking_lot::Mutex<std::collections::HashMap<String, std::sync::Weak<AtomicU64>>>,
     pub(super) routing: RoutingConfig,
     /// R49 消费端（2026-11-18）：渠道规则库句柄 + 平台域名锚。
     /// 缺省 None（既有测试零波及）；main.rs 启动时对每个渠道注入。
@@ -74,6 +77,7 @@ impl KeyPool {
             rules: None,
             base_url: None,
             keys: RwLock::new(key_states),
+            pending_tokens: parking_lot::Mutex::new(std::collections::HashMap::new()),
             max_key_concurrency: routing.max_key_concurrency,
             routing,
             provider_fail_count: AtomicU64::new(0),
@@ -108,14 +112,14 @@ impl KeyPool {
         let keys = self.keys.read();
         let k = keys.iter().find(|k| k.key == key)?;
         k.in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(InFlightGuard(std::sync::Arc::clone(&k.in_flight)))
+        Some(InFlightGuard(std::sync::Arc::clone(&k.in_flight), None))
     }
 
     pub fn bump_in_flight(&self, key_id: &str) -> Option<InFlightGuard> {
         let keys = self.keys.read();
         let k = keys.iter().find(|k| k.key_id == key_id)?;
         k.in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(InFlightGuard(std::sync::Arc::clone(&k.in_flight)))
+        Some(InFlightGuard(std::sync::Arc::clone(&k.in_flight), None))
     }
 
     pub fn acquire_key(&self) -> GatewayResult<String> {
@@ -504,6 +508,12 @@ impl KeyPool {
     /// Atomically reserve a request and an in-flight slot under one lock.
     /// Dropping the guard releases only concurrency, not possibly billed quota.
     pub fn reserve_key_guard(&self, key: &str) -> Option<InFlightGuard> {
+        self.reserve_key_with_tokens(key, 0)
+    }
+
+    /// Admit estimated tokens against known caps together with request count
+    /// and concurrency. Unknown caps remain unknown, not manufactured limits.
+    pub fn reserve_key_with_tokens(&self, key: &str, estimate: u64) -> Option<InFlightGuard> {
         let mut keys = self.keys.write();
         let now = chrono::Utc::now().timestamp() as u64;
         self.recover_expired(&mut keys);
@@ -513,10 +523,34 @@ impl KeyPool {
             (self.max_key_concurrency > 0 && k.in_flight.load(Ordering::Relaxed) >= self.max_key_concurrency) {
             return None;
         }
+        let mut reservations = self.pending_tokens.lock();
+        reservations.retain(|_, weak| weak.strong_count() > 0);
+        let key_id = key_fingerprint(key);
+        let pending = reservations.get(&key_id).and_then(std::sync::Weak::upgrade)
+            .unwrap_or_else(|| std::sync::Arc::new(AtomicU64::new(0)));
+        let outstanding = pending.load(Ordering::Acquire);
+        let projected = outstanding.saturating_add(estimate);
+        let minute = u64::from(k.tpm_prompt_count).saturating_add(u64::from(k.tpm_completion_count)).saturating_add(projected);
+        let day = u64::from(k.tpd_prompt_count).saturating_add(u64::from(k.tpd_completion_count)).saturating_add(projected);
+        if k.tpm_limit.is_some_and(|limit| minute > u64::from(limit))
+            || k.tpd_limit.is_some_and(|limit| day > u64::from(limit)) {
+            tracing::info!(provider = %self.provider_name, key_id, stage = "token_reservation_rejected",
+                estimated_tokens = estimate, outstanding_tokens = outstanding, tpm_limit = ?k.tpm_limit,
+                tpd_limit = ?k.tpd_limit, "Estimated request would exceed configured/observed token cap");
+            return None;
+        }
+        if outstanding.checked_add(estimate).is_none() { return None; }
+        pending.fetch_add(estimate, Ordering::AcqRel);
+        reservations.insert(key_id, std::sync::Arc::downgrade(&pending));
         k.rpm_count = k.rpm_count.saturating_add(1);
         k.rpd_count = k.rpd_count.saturating_add(1);
         k.in_flight.fetch_add(1, Ordering::Relaxed);
-        Some(InFlightGuard(std::sync::Arc::clone(&k.in_flight)))
+        Some(InFlightGuard(std::sync::Arc::clone(&k.in_flight), Some((pending, estimate))))
+    }
+
+    pub fn pending_tokens_for_key_id(&self, key_id: &str) -> u64 {
+        self.pending_tokens.lock().get(key_id).and_then(std::sync::Weak::upgrade)
+            .map_or(0, |p| p.load(Ordering::Acquire))
     }
 
     /// Compatibility alias: model fallback must respect the same key limits.
@@ -1318,5 +1352,33 @@ mod quota_evidence_tests {
         assert_eq!(state.rpm_limit, None);
         assert_eq!(state.rpd_limit, None);
         assert_eq!(state.rpd_count, 2);
+    }
+}
+
+#[cfg(test)]
+mod token_reservation_tests {
+    use super::*;
+    #[test]
+    fn known_cap_checks_combined_pending_and_settled_usage() {
+        let mut pool = KeyPool::new("test", vec![KeyConfig::from("test-key")], RoutingConfig::default());
+        pool.max_key_concurrency = 10;
+        pool.keys.write()[0].tpm_limit = Some(100);
+        let first = pool.reserve_key_with_tokens("test-key", 60).unwrap();
+        let id = key_fingerprint("test-key");
+        assert_eq!(pool.pending_tokens_for_key_id(&id), 60);
+        assert!(pool.reserve_key_with_tokens("test-key", 41).is_none());
+        assert_eq!(pool.snapshot()[0].rpm_count, 1);
+        pool.report_reserved_success("test-key", Some(15), Some(5));
+        drop(first);
+        assert_eq!(pool.pending_tokens_for_key_id(&id), 0);
+        assert!(pool.reserve_key_with_tokens("test-key", 81).is_none());
+        let next = pool.reserve_key_with_tokens("test-key", 80).unwrap();
+        drop(next);
+        assert_eq!(pool.pending_tokens_for_key_id(&id), 0);
+    }
+    #[test]
+    fn unknown_caps_do_not_manufacture_token_limits() {
+        let pool = KeyPool::new("test", vec![KeyConfig::from("test-key")], RoutingConfig::default());
+        assert!(pool.reserve_key_with_tokens("test-key", 1_000_000).is_some());
     }
 }

@@ -170,6 +170,14 @@ impl KeyHub {
         self.pools.get(provider_name)?.reserve_key_guard(key)
     }
 
+    pub fn reserve_key_with_tokens(&self, provider_name: &str, key: &str, estimate: u64) -> Option<InFlightGuard> {
+        self.pools.get(provider_name)?.reserve_key_with_tokens(key, estimate)
+    }
+
+    pub fn pending_tokens_for_key_id(&self, provider_name: &str, key_id: &str) -> u64 {
+        self.pools.get(provider_name).map_or(0, |pool| pool.pending_tokens_for_key_id(key_id))
+    }
+
     pub fn reserve_key(&self, provider_name: &str, key: &str) -> bool {
         self.pools
             .get(provider_name)

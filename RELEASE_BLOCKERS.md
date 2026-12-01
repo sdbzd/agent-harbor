@@ -93,3 +93,10 @@ RTK has opt-in bounded RAM caching and a global process cap. CI and real
 workload replay remain required. Token reservation, precise generation
 throughput, cancellation accounting, and non-chat endpoint budgets remain
 open; do not declare stable until these are validated.
+
+Initial in-process token admission now checks known TPM/TPD against settled
+and in-flight estimated tokens, together with request count and concurrency.
+The new leases release on Drop. This is not a durable quota ledger or
+exactly-once cancellation/crash settlement; cross-process reconciliation,
+provider-specific scope, non-chat admission, and accurate tokenizer usage
+remain open. CI and live replay are required.

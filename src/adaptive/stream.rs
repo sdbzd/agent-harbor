@@ -336,7 +336,7 @@ pub async fn chat_stream(
             last_error = Some(GatewayError::CircuitOpen { circuit: key_cb_key, retry_after_seconds: key_cb.cooldown_remaining_secs() });
             continue;
         };
-        let Some(in_flight_guard) = state.keyhub.reserve_key_guard(&selection.provider, &selection.api_key) else {
+        let Some(in_flight_guard) = state.keyhub.reserve_key_with_tokens(&selection.provider, &selection.api_key, crate::models::estimate_chat_reservation(&request)) else {
             // F2（11-14 复盘）：流式路径同样落账本（与非流式分支语义一致）。
             record_request_attempt(
                 &state.model_meta,

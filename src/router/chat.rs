@@ -319,7 +319,7 @@ impl crate::Router {
                 let Some(_provider_probe) = circuit_breaker.acquire() else { continue; };
                 let Some(_key_probe) = key_circuit_breaker.acquire() else { continue; };
                 // Reserve the key
-                let Some(_in_flight_guard) = self.keyhub.reserve_key_guard(provider_name, &api_key) else {
+                let Some(_in_flight_guard) = self.keyhub.reserve_key_with_tokens(provider_name, &api_key, crate::models::estimate_chat_reservation(request)) else {
                     // F2（11-14 复盘）：预留失败同样落哨兵行——账本可还原完整候选链。
                     record_candidate_dropped(
                         &self.model_meta,

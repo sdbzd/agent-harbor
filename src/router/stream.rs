@@ -95,7 +95,7 @@ pub(super) async fn open_failover_stream(
         let Some(provider_probe) = provider_cb.acquire() else { continue; };
         let Some(key_probe) = key_cb.acquire() else { continue; };
 
-        let Some(in_flight_guard) = keyhub.reserve_key_guard(&candidate.provider_name, &candidate.api_key) else {
+        let Some(in_flight_guard) = keyhub.reserve_key_with_tokens(&candidate.provider_name, &candidate.api_key, crate::models::estimate_chat_reservation(request)) else {
             continue;
         };
 

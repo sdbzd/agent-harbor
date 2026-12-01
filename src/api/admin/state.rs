@@ -383,6 +383,7 @@ pub async fn admin_keys(State(state): State<AppState>) -> Json<serde_json::Value
                     "cooldown_remaining_seconds": k.cooldown_until.map(|until| until.saturating_sub(now_secs)),
                     "observed_at": now_secs,
                     "in_flight": k.in_flight.load(std::sync::atomic::Ordering::Relaxed),
+                    "pending_estimated_tokens": state.keyhub.pending_tokens_for_key_id(&provider_name, &k.key_id),
                     "models": k.models,
                     "rate_limits": {
                         "rpm": { "limit": k.rpm_limit, "used": rpm_used, "percent": rpm_pct, "source": k.rpm_limit_source.clone() },
