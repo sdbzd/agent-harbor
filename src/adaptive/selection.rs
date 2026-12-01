@@ -409,7 +409,8 @@ pub(super) fn collect_candidates(
     // （provider_gates），自动模式在它之上再减一层。默认空 = 放行清单内全部
     // 参与；条目写 `model` 或 `provider/model` 均可。用减法而不是加法：
     // 新增模型默认参与，不会因为忘记勾选而静默消失。
-    let exclude_models = state.config.load().adaptive_routing.exclude_models.clone();
+    let config = state.config.load();
+    let exclude_models = &config.adaptive_routing.exclude_models;
     let mut candidates = Vec::new();
 
     for (provider, keys) in state
@@ -419,8 +420,14 @@ pub(super) fn collect_candidates(
         if !provider_allowed(&provider, constraints) {
             continue;
         }
+        let openrouter = config.providers.get(&provider).is_some_and(|pcfg| {
+            crate::providers::openai_compatible::is_openrouter(&provider, &pcfg.base_url)
+        });
         for key in keys {
             for model in &key.models {
+                if openrouter && !crate::providers::openai_compatible::is_openrouter_free_model(model) {
+                    continue;
+                }
                 if exact_model.is_some_and(|requested| requested != model) {
                     continue;
                 }

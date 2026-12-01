@@ -89,6 +89,13 @@ pub fn create_provider(
     name: &str,
     config: &ProviderConfig,
 ) -> crate::error::GatewayResult<BoxedProvider> {
+    if openai_compatible::is_openrouter(name, &config.base_url)
+        && config.provider_type != crate::config::ProviderType::OpenaiCompatible
+    {
+        return Err(GatewayError::Config(
+            "OpenRouter requires the openai_compatible provider type for free-only routing".into(),
+        ));
+    }
     match config.provider_type {
         crate::config::ProviderType::GithubModels
         | crate::config::ProviderType::Gemini

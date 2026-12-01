@@ -1093,6 +1093,11 @@ impl KeyHub {
             }
         }
 
+        // OpenRouter pricing variants have distinct model IDs.
+        if provider_name.eq_ignore_ascii_case("openrouter") {
+            return None;
+        }
+
         // Normalized equivalence, so `vendor/model:free` can match a provider
         // publishing `model`. Prefer the shortest published name: that is the
         // bare id most providers accept.

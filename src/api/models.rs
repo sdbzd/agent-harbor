@@ -29,10 +29,12 @@ pub async fn list_models(State(state): State<AppState>) -> Json<ModelsResponse> 
         if crate::provider_blocked_by_disabled_group(&state, &provider) {
             continue;
         }
+        let openrouter = crate::providers::openai_compatible::is_openrouter(&provider, &pcfg.base_url);
         let dir: Vec<String> = catalog
             .iter()
             .filter(|(p, _)| p == &provider)
             .map(|(_, m)| m.clone())
+            .filter(|m| !openrouter || crate::providers::openai_compatible::is_openrouter_free_model(m))
             // ⑱ 组闸：模型命中停用模型组 → 不公布
             .filter(|m| !crate::model_blocked_by_disabled_group(&state, m))
             .collect();

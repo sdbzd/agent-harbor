@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use serde_json::{Map, Value, json};
 
 use crate::config::ProviderConfig;
 use crate::error::{GatewayError, GatewayResult, parse_retry_after_value};
@@ -65,12 +66,68 @@ fn clamp_request_limits(provider: &str, request: &mut ChatCompletionRequest) {
     }
 }
 
+pub(crate) fn is_openrouter(name: &str, base_url: &str) -> bool {
+    name.eq_ignore_ascii_case("openrouter")
+        || reqwest::Url::parse(base_url).ok()
+            .and_then(|url| url.host_str().map(|host| host.trim_end_matches('.').to_owned()))
+            .is_some_and(|host| host == "openrouter.ai" || host.ends_with(".openrouter.ai"))
+}
+
+pub(crate) fn is_openrouter_free_model(model: &str) -> bool {
+    if model == "openrouter/free" {
+        return true;
+    }
+    model.strip_suffix(":free").and_then(|id| id.split_once('/'))
+        .is_some_and(|(publisher, slug)| {
+            [publisher, slug].iter().all(|part| !part.is_empty() && part.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.')))
+        })
+}
+
+fn validate_openrouter_model(model: &str) -> GatewayResult<()> {
+    if is_openrouter_free_model(model) {
+        Ok(())
+    } else {
+        Err(GatewayError::PaidModel(model.to_owned()))
+    }
+}
+
+fn protect_openrouter_fields(fields: &mut Map<String, Value>) -> GatewayResult<()> {
+    for field in ["models", "route", "preset", "plugins", "web_search_options", "audio", "image_config"] {
+        if fields.get(field).is_some_and(|value| !value.is_null()) {
+            return Err(GatewayError::InvalidRequest(format!(
+                "{field} is not supported for OpenRouter free-only requests"
+            )));
+        }
+    }
+    if fields.get("tools").is_some_and(|tools| {
+        !tools.is_null() && !tools.as_array().is_some_and(|tools| {
+            tools.iter().all(|tool| tool.get("type").and_then(Value::as_str) == Some("function"))
+        })
+    }) {
+        return Err(GatewayError::InvalidRequest(
+            "OpenRouter free-only requests support client-side function tools only".into(),
+        ));
+    }
+    if fields.get("modalities").is_some_and(|modalities| {
+        !modalities.is_null() && !modalities.as_array().is_some_and(|items| {
+            items.iter().all(|item| item.as_str() == Some("text"))
+        })
+    }) {
+        return Err(GatewayError::InvalidRequest(
+            "OpenRouter free-only requests support text output only".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Generic OpenAI-compatible provider.
 ///
 /// Works with any service that implements the OpenAI chat completions API.
 #[derive(Debug)]
 pub struct OpenAiCompatibleProvider {
     name: String,
+    openrouter: bool,
     base_url: String,
     proxy_url: Option<String>,
     health_check_model: String,
@@ -119,6 +176,7 @@ impl OpenAiCompatibleProvider {
     pub fn new(name: &str, config: &ProviderConfig) -> Self {
         Self {
             name: name.to_string(),
+            openrouter: is_openrouter(name, &config.base_url),
             base_url: config.base_url.clone(),
             proxy_url: config.proxy_url.clone(),
             auth_header: config.auth_header.clone(),
@@ -129,6 +187,20 @@ impl OpenAiCompatibleProvider {
             // 缺省 None = 注入开启（A1：上游实测全绿；个别渠道可显式关）
             request_stream_usage: config.request_stream_usage.unwrap_or(true),
         }
+    }
+
+    fn protect_chat_request(&self, request: &mut ChatCompletionRequest) -> GatewayResult<()> {
+        if self.openrouter {
+            validate_openrouter_model(&request.model)?;
+            protect_openrouter_fields(&mut request.extra)?;
+            // Disable relevant account defaults that would add services or override model choice.
+            request.extra.insert("plugins".into(), json!([
+                {"id": "web", "enabled": false},
+                {"id": "file-parser", "enabled": false},
+                {"id": "pareto-router", "enabled": false}
+            ]));
+        }
+        Ok(())
     }
 }
 
@@ -270,6 +342,7 @@ impl Provider for OpenAiCompatibleProvider {
         api_key: &str,
         mut request: ChatCompletionRequest,
     ) -> GatewayResult<ChatResponse> {
+        self.protect_chat_request(&mut request)?;
         strip_unsupported_extra_fields(&mut request, self.strip_reasoning_content);
         clamp_request_limits(&self.name, &mut request);
         let url = endpoint_url(&self.base_url, "chat/completions");
@@ -309,6 +382,7 @@ impl Provider for OpenAiCompatibleProvider {
         api_key: &str,
         mut request: ChatCompletionRequest,
     ) -> GatewayResult<StreamResponse> {
+        self.protect_chat_request(&mut request)?;
         strip_unsupported_extra_fields(&mut request, self.strip_reasoning_content);
         clamp_request_limits(&self.name, &mut request);
         let mut stream_request = request.clone();
@@ -358,8 +432,18 @@ impl Provider for OpenAiCompatibleProvider {
         &self,
         api_key: &str,
         endpoint: &str,
-        body: serde_json::Value,
+        mut body: serde_json::Value,
     ) -> GatewayResult<ChatResponse> {
+        if self.openrouter {
+            let fields = body.as_object_mut().ok_or_else(|| {
+                GatewayError::InvalidRequest("OpenRouter request body must be an object".into())
+            })?;
+            let model = fields.get("model").and_then(Value::as_str).ok_or_else(|| {
+                GatewayError::InvalidRequest("OpenRouter request requires an explicit model".into())
+            })?;
+            validate_openrouter_model(model)?;
+            protect_openrouter_fields(fields)?;
+        }
         let endpoint = endpoint.trim_start_matches('/');
         let url = endpoint_url(&self.base_url, endpoint);
         let client = http_client(self.timeout_seconds, self.proxy_url.as_deref())?;
@@ -523,6 +607,77 @@ fn cloudflare_requires_paid_plan(model: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn openrouter_blocks_paid_model_and_fallback_before_network() {
+        let mut server = mockito::Server::new_async().await;
+        let config: ProviderConfig = serde_yaml::from_str(&format!(
+            "type: openai_compatible\nbase_url: {}\n", server.url()
+        )).unwrap();
+        let provider = OpenAiCompatibleProvider::new("openrouter", &config);
+        let blocked_chat = server.mock("POST", "/chat/completions").expect(0).create_async().await;
+        let blocked_embedding = server.mock("POST", "/embeddings").expect(0).create_async().await;
+        let chat = |model: &str| -> ChatCompletionRequest {
+            serde_json::from_value(json!({
+                "model": model, "messages": [{"role": "user", "content": "test"}]
+            })).unwrap()
+        };
+        for model in ["vendor/model", "openrouter/auto", "@preset/team", "vendor/model:online:free"] {
+            assert!(matches!(provider.chat("mock-key", chat(model)).await, Err(GatewayError::PaidModel(_))));
+            assert!(matches!(provider.chat_stream("mock-key", chat(model)).await, Err(GatewayError::PaidModel(_))));
+        }
+        for (field, value) in [
+            ("models", json!(["vendor/model"])),
+            ("plugins", json!([{"id":"web"}])),
+            ("tools", json!([{"type":"openrouter:web_search"}])),
+        ] {
+            let mut request = chat("vendor/model:free");
+            request.extra.insert(field.into(), value);
+            assert!(matches!(provider.chat("mock-key", request.clone()).await, Err(GatewayError::InvalidRequest(_))));
+            assert!(matches!(provider.chat_stream("mock-key", request).await, Err(GatewayError::InvalidRequest(_))));
+        }
+        assert!(matches!(
+            provider.post_json("mock-key", "embeddings", json!({"model":"vendor/paid-embed"})).await,
+            Err(GatewayError::PaidModel(_))
+        ));
+        blocked_chat.assert_async().await;
+        blocked_embedding.assert_async().await;
+
+        blocked_chat.remove();
+        let allowed = server.mock("POST", "/chat/completions")
+            .match_body(mockito::Matcher::PartialJson(json!({
+                "model": "vendor/model:free",
+                "tools": [{"type": "function", "function": {"name": "test"}}],
+                "plugins": [
+                    {"id": "web", "enabled": false},
+                    {"id": "file-parser", "enabled": false},
+                    {"id": "pareto-router", "enabled": false}
+                ]
+            })))
+            .with_status(200)
+            .with_body(r#"{"choices":[]}"#)
+            .expect(1)
+            .create_async().await;
+        let mut request = chat("vendor/model:free");
+        request.extra.insert("tools".into(), json!([
+            {"type":"function", "function":{"name":"test"}}
+        ]));
+        assert!(provider.chat("mock-key", request).await.is_ok());
+        allowed.assert_async().await;
+    }
+
+    #[test]
+    fn openrouter_host_and_free_id_are_checked_independently_of_key_tier() {
+        assert!(is_openrouter("my-alias", "https://openrouter.ai/api/v1"));
+        assert!(is_openrouter("openrouter", "http://localhost/v1"));
+        assert!(!is_openrouter("local", "https://openrouter.ai.other.test/v1"));
+        assert!(is_openrouter_free_model("vendor/model-v1.2:free"));
+        assert!(is_openrouter_free_model("openrouter/free"));
+        assert!(!is_openrouter_free_model("vendor/model"));
+        assert!(!is_openrouter_free_model("vendor/model:free:online"));
+        let mut fields = json!({"tools":[{"type":"function","function":{"name":"test"}}]});
+        assert!(protect_openrouter_fields(fields.as_object_mut().unwrap()).is_ok());
+    }
 
     #[test]
     fn cloudflare_discovery_skips_models_that_require_a_paid_plan() {

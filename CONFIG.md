@@ -627,3 +627,21 @@ tokenization. In-flight reservations are memory-only; unknown consumption
 on cancellation or process exit is not yet crash-reconciled. Non-chat and
 external usage may not be covered. The admin endpoint exposes
 pending_estimated_tokens separately from settled counters.
+
+
+### OpenRouter free-only requests
+
+Agent Harbor accepts `openrouter/free` and explicit `publisher/model:free`
+IDs for OpenRouter inference. Configure it as `type: openai_compatible`.
+The rule applies to a provider named
+`openrouter` and to provider base URLs on `openrouter.ai`. For a custom
+OpenRouter proxy, use the provider name `openrouter` so the rule also applies.
+The inventory may still show paid entries for administration. The inference
+catalog and adaptive candidates exclude them. Linking a model alias or
+marking a key Free does not override the inference check.
+
+The adapter rejects upstream model fallback lists, presets, request plugins,
+hosted tools, and non-text output options on this route. Client-side function
+tools remain available. In OpenRouter, verify that the workspace has no enabled
+default preset, routing override, or enforced billable plugin for the key.
+Use OpenRouter Activity to verify historical model and cost records.
