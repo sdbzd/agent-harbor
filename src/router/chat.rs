@@ -877,8 +877,13 @@ impl crate::Router {
                     crate::models::estimate_message_tokens(&request.messages);
                 let route_model = route.model.clone();
                 let attempt_index = candidate.attempt_index;
+                let mut cancellation = crate::router::core::StreamCancellationGuard::new(
+                    keyhub.clone(), model_meta.clone(), &request_id, attempt_index, &provider_name,
+                    &route_model, &api_key, prompt_token_estimate, attempt_started);
+                cancellation.observe(&first);
 
                 let wrapped = async_stream::stream! {
+                    let mut cancellation = cancellation;
                     let _in_flight_guard = in_flight_guard;
                     let _probe_permits = probe_permits;
                     // First chunk was already validated by open_failover_stream.
@@ -925,6 +930,7 @@ impl crate::Router {
                         match chunk {
                             Ok(bytes) => {
                                 if bytes.as_ref() == b"data: [DONE]\n\n" { continue; }
+                                cancellation.observe(&bytes);
                                 // 提取本 chunk 的 usage（若有）；解析失败静默跳过。
                                 // A1 修复：SSE 帧必须剥 data: 前缀再解析（整帧
                                 // from_slice 必败 → usage 永远丢失 → reported 全 0）。
@@ -945,6 +951,8 @@ impl crate::Router {
                                     key_id = %crate::keyhub::key_fingerprint(&api_key), stage = "attempt_end", outcome = "error",
                                     elapsed_ms = attempt_started.elapsed().as_millis() as u64, error_kind = error.category(),
                                     "Upstream stream ended with error");
+                                // Explicit error handling owns settlement from here.
+                                cancellation.disarm();
                                 // A failed stream may still consume upstream tokens.
                                 keyhub.add_stream_token_usage(
                                     &provider_name, &api_key,
@@ -996,6 +1004,7 @@ impl crate::Router {
                         }
                     }
 
+                    cancellation.disarm();
                     // The body completed, so this attempt counts as a success. Booking it
                     // when the first chunk arrived counted a stream that later died
                     // mid-body as both a success and a failure: the key's statistics

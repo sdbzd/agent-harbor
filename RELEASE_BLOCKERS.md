@@ -100,3 +100,16 @@ The new leases release on Drop. This is not a durable quota ledger or
 exactly-once cancellation/crash settlement; cross-process reconciliation,
 provider-specific scope, non-chat admission, and accurate tokenizer usage
 remain open. CI and live replay are required.
+
+### Committed stream cancellation accounting
+
+The ordinary and adaptive committed stream paths now carry an armed Drop guard
+created before the returned generator is polled. It records observed partial
+tokens in local key counters and a stream_dropped attempt event if abandoned,
+without penalizing key or provider health. Explicit completion/error settlement
+disarms the guard. Reported usage is preferred over character estimates; the
+log explicitly marks billing incomplete. This does not account for unseen
+upstream tokens, pre-commit cancellation, process crash or exact window
+attribution. The guard uses the existing synchronous attempt ledger; SQLite
+writer isolation remains a gate. Legacy single-colon breaker identifiers are
+not restored or logged. Old files still require local sanitization.

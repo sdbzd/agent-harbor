@@ -61,6 +61,90 @@ mod attempt_budget_tests {
     }
 }
 
+/// Accounts for already observed usage if a committed stream is dropped.
+/// Created before the returned generator is polled, so even an unpolled
+/// stream with a consumed upstream preamble is covered. Cancellation is not
+/// evidence of provider or key failure. No raw content is retained.
+pub(crate) struct StreamCancellationGuard {
+    keyhub: std::sync::Arc<KeyHub>,
+    model_meta: Option<ModelMetaStore>,
+    request_id: String,
+    attempt_index: i64,
+    provider: String,
+    model: String,
+    api_key: String,
+    prompt_estimate: u32,
+    chars: u32,
+    usage: (Option<u32>, Option<u32>),
+    started: std::time::Instant,
+    armed: bool,
+}
+
+impl StreamCancellationGuard {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        keyhub: std::sync::Arc<KeyHub>, model_meta: Option<ModelMetaStore>,
+        request_id: &str, attempt_index: i64, provider: &str, model: &str,
+        api_key: &str, prompt_estimate: u32, started: std::time::Instant,
+    ) -> Self {
+        Self { keyhub, model_meta, request_id: request_id.into(), attempt_index,
+            provider: provider.into(), model: model.into(), api_key: api_key.into(),
+            prompt_estimate, chars: 0, usage: (None, None), started, armed: true }
+    }
+
+    pub(crate) fn observe(&mut self, frame: &bytes::Bytes) {
+        accumulate_stream_delta_chars(frame, &mut self.chars);
+        let usage = extract_chunk_usage(frame);
+        self.usage = (usage.0.or(self.usage.0), usage.1.or(self.usage.1));
+    }
+
+    pub(crate) fn disarm(&mut self) { self.armed = false; }
+
+    fn observed_usage(&self) -> (Option<u32>, Option<u32>) {
+        (self.usage.0.or(Some(self.prompt_estimate)),
+            self.usage.1.or(Some(self.chars.div_ceil(4))))
+    }
+}
+
+impl Drop for StreamCancellationGuard {
+    fn drop(&mut self) {
+        if !self.armed { return; }
+        let (prompt, completion) = self.observed_usage();
+        // The original dispatch is already counted. Only add partial token
+        // consumption; never mark success or penalize breakers on cancellation.
+        self.keyhub.add_stream_token_usage(&self.provider, &self.api_key, prompt, completion);
+        tracing::info!(request_id = %self.request_id, attempt_index = self.attempt_index,
+            provider = %self.provider, model = %self.model, key_id = %key_fingerprint(&self.api_key),
+            stage = "attempt_end", outcome = "stream_dropped",
+            elapsed_ms = self.started.elapsed().as_millis() as u64,
+            prompt_tokens = ?prompt, completion_tokens = ?completion,
+            prompt_tokens_source = if self.usage.0.is_some() { "reported" } else { "estimated" },
+            completion_tokens_source = if self.usage.1.is_some() { "reported" } else { "estimated" },
+            billing_complete = false, "Committed stream dropped before settlement");
+        record_request_attempt(&self.model_meta, &self.request_id, self.attempt_index,
+            &self.provider, &self.model, &self.api_key, false, "stream_dropped",
+            None, None, None, self.attempt_index > 1);
+    }
+}
+
+#[cfg(test)]
+mod stream_cancellation_tests {
+    use super::*;
+
+    #[test]
+    fn observed_usage_prefers_reported_values_over_estimates() {
+        let mut guard = StreamCancellationGuard::new(
+            std::sync::Arc::new(KeyHub::new(crate::config::RoutingConfig::default())),
+            None, "test", 1, "test", "model", "dummy", 10, std::time::Instant::now());
+        guard.observe(&bytes::Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"abcdefgh\"}}]}\n\n"));
+        assert_eq!(guard.observed_usage(), (Some(10), Some(2)));
+        guard.observe(&bytes::Bytes::from_static(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\n"));
+        assert_eq!(guard.observed_usage(), (Some(12), Some(3)));
+        guard.disarm();
+        assert!(!guard.armed);
+    }
+}
+
 pub static ROUTER_CANDIDATE_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[allow(dead_code)] // Reserved: cross-provider fallback guard
 const ALLOW_UNVERIFIED_CROSS_PROVIDER_FALLBACK: bool = false;

@@ -637,7 +637,14 @@ pub async fn chat_stream(
         // ⑤ 流中停滞判定窗口（config 可配，缺省 90s，中文注释见 RoutingConfig）
         // 注意：`stall_timeout` 已在上面质量闸门缓冲阶段声明，这里不再重复。
 
+        let mut cancellation = crate::router::core::StreamCancellationGuard::new(
+            keyhub.clone(), model_meta.clone(), &stream_request_id, (attempt_index + 1) as i64,
+            &provider_name, &route_model, &api_key, prompt_token_estimate, started);
+        // All buffered frames were already consumed upstream, even when the
+        // client drops the returned stream without polling it.
+        for frame in &buffered { cancellation.observe(frame); }
         let wrapped = async_stream::stream! {
+            let mut cancellation = cancellation;
             let _in_flight_guard = in_flight_guard;
             let probe_permits = (provider_probe, key_probe);
             // 质量闸门已放行：把缓冲的首段一次性提交给客户端。
@@ -664,6 +671,7 @@ pub async fn chat_stream(
                     )))),
                 };
                 let Some(chunk) = next else {
+                    cancellation.disarm();
                     // The normalized stream has validated the terminal event.
                     // Book the request and token usage together, exactly once.
                     let reported = last_usage.0.is_some() && last_usage.1.is_some();
@@ -717,6 +725,7 @@ pub async fn chat_stream(
                 match chunk {
                     Ok(bytes) => {
                         if bytes.as_ref() == b"data: [DONE]\n\n" { continue; }
+                        cancellation.observe(&bytes);
                         crate::router::core::accumulate_stream_delta_chars(
                             &bytes,
                             &mut stream_chars,
@@ -729,6 +738,7 @@ pub async fn chat_stream(
                         yield Ok(bytes)
                     }
                     Err(error) => {
+                        cancellation.disarm();
                         // The upstream may have consumed tokens even on an incomplete response.
                         keyhub.add_stream_token_usage(
                             &provider_name, &api_key,

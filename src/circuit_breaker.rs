@@ -548,7 +548,14 @@ impl CircuitBreakerRegistry {
     /// for future use.
     pub fn restore_from(&self, snapshots: &[CircuitBreakerSnapshot]) {
         let mut discarded = 0usize;
+        let mut discarded_legacy = 0usize;
         for snap in snapshots {
+            // Legacy adaptive identifiers included the raw credential after
+            // a single colon. Never restore or log those identifiers.
+            if !snap.key.contains("::") && snap.key.contains(':') {
+                discarded_legacy += 1;
+                continue;
+            }
             if snap.state != CircuitState::Closed {
                 discarded += 1;
             }
@@ -558,6 +565,7 @@ impl CircuitBreakerRegistry {
         tracing::info!(
             examined = snapshots.len(),
             discarded_open = discarded,
+            discarded_legacy,
             "Circuit breaker restore pass complete (open/half-open states are never restored)"
         );
     }
