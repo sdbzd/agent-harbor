@@ -1,0 +1,103 @@
+diff --git a/src/adaptive/stream.rs b/src/adaptive/stream.rs
+index e3eab5b..1861f1f 100644
+--- a/src/adaptive/stream.rs
++++ b/src/adaptive/stream.rs
+@@ -385,2 +385,3 @@ pub async fn chat_stream(
+         let mut buffered: Vec<bytes::Bytes> = Vec::new();
++        let mut buffered_bytes = 0usize;
+         let mut replaceable: Option<GatewayError> = None;
+@@ -416,2 +417,9 @@ pub async fn chat_stream(
+                     });
++                    buffered_bytes = buffered_bytes.saturating_add(chunk.len());
++                    if buffered_bytes > 4 * 1024 * 1024 {
++                        replaceable = Some(GatewayError::UpstreamError(
++                            "adaptive quality preamble exceeds 4 MiB".into(),
++                        ));
++                        break;
++                    }
+                     if let Some(issue) = guard.push(&chunk) {
+@@ -579,3 +587,3 @@ pub async fn chat_stream(
+             // A1：缓冲首段同样计入可见输出文本与 usage 捕获。
+-            let mut stream_text = String::new();
++            let mut stream_chars = 0u32;
+             let mut last_usage: (Option<u32>, Option<u32>) = (None, None);
+@@ -583,3 +591,3 @@ pub async fn chat_stream(
+                 if chunk.as_ref() == b"data: [DONE]\n\n" { continue; }
+-                crate::router::core::accumulate_stream_delta_text(&chunk, &mut stream_text);
++                crate::router::core::accumulate_stream_delta_chars(&chunk, &mut stream_chars);
+                 let chunk_usage = crate::router::core::extract_chunk_usage(&chunk);
+@@ -609,3 +617,3 @@ pub async fn chat_stream(
+                     let final_completion = last_usage.1.or(Some(
+-                        crate::models::estimate_text_tokens(&stream_text),
++                        stream_chars.div_ceil(4),
+                     ));
+@@ -632,5 +640,5 @@ pub async fn chat_stream(
+                         if bytes.as_ref() == b"data: [DONE]\n\n" { continue; }
+-                        crate::router::core::accumulate_stream_delta_text(
++                        crate::router::core::accumulate_stream_delta_chars(
+                             &bytes,
+-                            &mut stream_text,
++                            &mut stream_chars,
+                         );
+diff --git a/src/router/chat.rs b/src/router/chat.rs
+index 23b1a20..a082a95 100644
+--- a/src/router/chat.rs
++++ b/src/router/chat.rs
+@@ -832,4 +832,4 @@ impl crate::Router {
+                     // 用「prompt 估算 + 累计文本估算」补记账（此前流式 token 约 97% 缺账）。
+-                    let mut stream_text = String::new();
+-                    crate::router::core::accumulate_stream_delta_text(&first, &mut stream_text);
++                    let mut stream_chars = 0u32;
++                    crate::router::core::accumulate_stream_delta_chars(&first, &mut stream_chars);
+                     let first_usage = crate::router::core::extract_chunk_usage(&first);
+@@ -865,3 +865,3 @@ impl crate::Router {
+                             let final_completion = last_usage.1.or(Some(
+-                                crate::models::estimate_text_tokens(&stream_text),
++                                stream_chars.div_ceil(4),
+                             ));
+@@ -882,5 +882,5 @@ impl crate::Router {
+                                 // A1：本 chunk 的可见输出并入估算文本。
+-                                crate::router::core::accumulate_stream_delta_text(
++                                crate::router::core::accumulate_stream_delta_chars(
+                                     &bytes,
+-                                    &mut stream_text,
++                                    &mut stream_chars,
+                                 );
+                                 yield Ok(bytes)
+                             }
+diff --git a/src/router/core.rs b/src/router/core.rs
+index 2ecd555..e0fcfe8 100644
+--- a/src/router/core.rs
++++ b/src/router/core.rs
+@@ -322,2 +322,31 @@ pub fn accumulate_stream_delta_text(bytes: &bytes::Bytes, text: &mut String) {
+ 
++/// Count Unicode characters per complete frame without retaining the whole response.
++pub fn accumulate_stream_delta_chars(bytes: &bytes::Bytes, total: &mut u32) {
++    let mut text = String::new();
++    accumulate_stream_delta_text(bytes, &mut text);
++    *total = total.saturating_add(u32::try_from(text.chars().count()).unwrap_or(u32::MAX));
++}
++
++#[cfg(test)]
++mod stream_character_count_tests {
++    use super::*;
++
++    #[test]
++    fn incremental_estimate_matches_full_text_and_saturates() {
++        let first = bytes::Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"abc\"}}]}\n\n");
++        let second = bytes::Bytes::from("data: {\"choices\":[{\"delta\":{\"content\":\"中文\",\"reasoning_content\":\"d\"}}]}\n\n");
++        let mut count = 0;
++        let mut text = String::new();
++        for frame in [&first, &second] {
++            accumulate_stream_delta_chars(frame, &mut count);
++            accumulate_stream_delta_text(frame, &mut text);
++        }
++        assert_eq!(count, 6);
++        assert_eq!(count.div_ceil(4), crate::models::estimate_text_tokens(&text));
++        count = u32::MAX - 1;
++        accumulate_stream_delta_chars(&first, &mut count);
++        assert_eq!(count, u32::MAX);
++    }
++}
++
+ /// The index of the first tool call whose accumulated arguments are not valid JSON.
