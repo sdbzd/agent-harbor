@@ -42,6 +42,7 @@ pub enum AdaptiveScope {
 
 #[derive(Debug, Clone)]
 pub struct AdaptiveSelection {
+    pub(super) allow_paid: bool,
     pub provider: String,
     pub model: String,
     pub api_key: String,
@@ -223,6 +224,16 @@ pub async fn chat(
             last_error = Some(GatewayError::ProviderNotFound(selection.provider));
             continue;
         };
+        let pricing = {
+            let config = state.config.load();
+            crate::router::core::enforce_model_cost(&config.routing, state.model_meta.as_ref(),
+                &selection.provider, provider.base_url(), &selection.model, selection.allow_paid)
+        };
+        if let Err(error) = pricing {
+            last_error = Some(error);
+            failed_deployments.insert(deployment);
+            continue;
+        }
         let provider_cb_key = format!("{}::{}", selection.provider, selection.model);
         let key_cb_key = format!("{}::{}::{}", selection.provider, selection.model, key_fingerprint(&selection.api_key));
         let provider_cb = state.circuit_breaker_registry.get_or_create(&provider_cb_key);

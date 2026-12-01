@@ -4,6 +4,25 @@ use crate::error::GatewayResult;
 use super::*;
 
 impl ModelMetaStore {
+    /// Check only pricing for the actual provider and model about to receive an inference request.
+    pub(crate) fn model_has_positive_price(&self, provider: &str, model: &str) -> GatewayResult<bool> {
+        let db = self.request_write_lock()?;
+        let mut stmt = db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM model_meta WHERE provider = ?1 AND model_id = ?2
+              AND (pricing_prompt > 0 OR pricing_completion > 0))",
+        )?;
+        Ok(stmt.query_row(params![provider, model], |row| row.get(0))?)
+    }
+
+    pub(crate) fn positive_price_models(&self) -> GatewayResult<std::collections::HashSet<(String, String)>> {
+        let db = self.request_write_lock()?;
+        let mut stmt = db.prepare_cached(
+            "SELECT provider, model_id FROM model_meta WHERE pricing_prompt > 0 OR pricing_completion > 0",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     // ─── CRUD: model_meta ────────────────────────────────────────────
 
     /// Upsert model metadata from any learning source.

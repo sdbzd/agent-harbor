@@ -70,7 +70,10 @@ pub fn score_candidates(
     let mut scored: Vec<ScoredCandidate> = candidates
         .into_iter()
         .filter(|candidate| route_allows(candidate, constraints))
-        .filter(|candidate| constraints.allow_paid || candidate.tier == CandidateTier::Free)
+        .filter(|candidate| {
+            candidate.tier == CandidateTier::Free
+                || (constraints.allow_paid && candidate.tier == CandidateTier::Paid)
+        })
         .filter(|candidate| hard_capabilities_allow(profile, candidate))
         .map(|candidate| {
             let breakdown = score_breakdown(profile, &candidate);

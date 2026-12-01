@@ -351,12 +351,19 @@ fn validation_test_request(model: &str) -> crate::models::ChatCompletionRequest 
 }
 
 pub(crate) async fn send_admin_probe(
+    state: &AppState,
+    provider_name: &str,
     provider: &dyn Provider,
     api_key: &str,
     model: &str,
     timeout_dur: std::time::Duration,
 ) -> Result<(ChatResponse, u64), crate::error::GatewayError> {
     let started = Instant::now();
+    {
+        let config = state.config.load();
+        crate::router::core::enforce_model_cost(&config.routing, state.model_meta.as_ref(),
+            provider_name, provider.base_url(), model, false)?;
+    }
     let request = validation_test_request(model);
     let response = tokio::time::timeout(timeout_dur, provider.chat(api_key, request))
         .await
@@ -509,7 +516,7 @@ pub async fn admin_provider_test(
     );
     let mut skipped_models = Vec::new();
     for (attempt_index, test_model) in candidates.iter().enumerate() {
-        match send_admin_probe(provider.as_ref(), &api_key, test_model, timeout_dur).await {
+        match send_admin_probe(&state, &provider_name, provider.as_ref(), &api_key, test_model, timeout_dur).await {
             Ok((response, latency)) => {
                 record_admin_validation_attempt(
                     &state.model_meta,

@@ -218,6 +218,9 @@ pub enum StreamEndPolicy {
 /// Enhanced routing configuration with strategies, targets, and fallback chains.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RoutingConfig {
+    /// Optional provider-scoped allowlist of exact model IDs confirmed free by the operator.
+    #[serde(default)]
+    pub confirmed_free_models: std::collections::HashMap<String, Vec<String>>,
     #[serde(default = "default_routing_strategy")]
     pub strategy: RoutingStrategy,
     /// ㉔ per-key 并发上限（0=不限）。免费渠道按上游单账号并发限制配置
@@ -490,6 +493,7 @@ fn default_mirror_timeout_secs() -> u64 {
     impl Default for RoutingConfig {
         fn default() -> Self {
             Self {
+                confirmed_free_models: std::collections::HashMap::new(),
                 strategy: default_routing_strategy(),
                 max_key_concurrency: 0,
                 scoring: crate::scoring::ScoringConfig::default(),

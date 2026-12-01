@@ -28,6 +28,7 @@ pub(super) fn select_model_candidates(
         .filter_map(|candidate| {
             let api_key = candidate.candidate.api_key?;
             Some(AdaptiveSelection {
+                allow_paid: constraints.allow_paid && candidate.candidate.tier == CandidateTier::Paid,
                 provider: candidate.candidate.provider,
                 model: candidate.candidate.model,
                 api_key,
@@ -425,6 +426,9 @@ pub(super) fn collect_candidates(
         });
         for key in keys {
             for model in &key.models {
+                if !crate::router::core::model_confirmed_free(&config.routing, &provider, model) {
+                    continue;
+                }
                 if openrouter && !crate::providers::openai_compatible::is_openrouter_free_model(model) {
                     continue;
                 }
@@ -496,14 +500,19 @@ pub(super) fn collect_candidates(
                     .model_meta
                     .as_ref()
                     .and_then(|store| store.try_get_model(&provider, model).ok().flatten());
+                if is_paid_catalog_model(meta.as_ref())
+                    && !(constraints.allow_paid && key.tier == KeyTier::Paid)
+                {
+                    continue;
+                }
                 if exact_model.is_none()
-                    && !auto_candidate_is_trusted(state, &provider, model, meta.as_ref())
+                    && is_non_chat_catalog_model(meta.as_ref(), model)
                 {
                     tracing::debug!(
                         provider = %provider,
                         model = %model,
                         stage = "adaptive_candidate_filter",
-                        "Skipping unverified or paid catalog model for auto routing"
+                        "Skipping non-chat catalog model for auto routing"
                     );
                     continue;
                 }
@@ -577,64 +586,6 @@ pub(super) fn collect_candidates(
     candidates
 }
 
-pub(super) fn auto_candidate_is_trusted(
-    state: &AppState,
-    provider: &str,
-    model: &str,
-    meta: Option<&crate::metadata::ModelMetaRow>,
-) -> bool {
-    // ⚠️ 非对话模型（embedding / rerank / image / tts / whisper …）必须先于
-    // configured_model_points_to 判定。原因：config 的 models.<alias> 只是
-    // 「别名指向」，embedding 别名存在的意义是让 /v1/embeddings 能找到它，
-    // 不代表这个模型能聊天。若把这条判断放在后面，models.embedding 指向的
-    // nvidia/nemotron-3.5-embed-8b 就会绕过过滤进入聊天候选池
-    // （实测白拿 344 次请求、0 次成功，全部 404 page not found）。
-    if is_non_chat_catalog_model(meta, model) {
-        return false;
-    }
-
-    if configured_model_points_to(state, provider, model) {
-        return true;
-    }
-
-    if is_paid_catalog_model(meta) {
-        return false;
-    }
-
-    // A1 解冷启动死锁（2026-11-12 用户裁定）。
-    //
-    // 这里原本还有一道 `try_model_success_count(provider, model) > 0`：
-    // 语义是「先成功过，才允许被自动路由选中」。但模型从没被选中过就永远
-    // 拿不到成功计数，于是冷启动模型被永久锁死（实测 nvidia 8 个已启用模型
-    // 里 5 个被锁死，deepseek-v4.1-flash 在 request_attempts 里 0 条记录）。
-    // 这与「放行清单 provider_gates 是唯一控制点」直接冲突。
-    //
-    // 现在：放行即信任；失败由 reliability 评分、deployment_state 冷却和
-    // 熔断器负责降权，不再在这里二次设闸。
-    // ⚠️ 禁止把 success_count 判定加回来——那会重新制造死锁。
-    true
-}
-
-pub(super) fn configured_model_points_to(state: &AppState, provider: &str, model: &str) -> bool {
-    state.config.load().models.values().any(|alias| {
-        alias.model == model && (alias.provider.is_empty() || alias.provider == provider)
-    }) || state
-        .model_fallbacks
-        .read()
-        .values()
-        .flatten()
-        .any(|alias| alias.model == model && alias.provider == provider)
-}
-
-/// 判断目录里的模型是否**已知收费**。
-///
-/// P2-5 复核结论：`None`（无元数据）返回 false，即「未知价格按免费放行」。
-/// 这是**有意保留**的，不是漏改：
-/// 1. 上游 `score_candidates` 的 `constraints.allow_paid || tier == Free`
-///    已经按 key 免费档过滤，付费 key 上的模型根本进不了；
-/// 2. 放行闸 `provider_gates` 只放用户勾选的模型。
-/// 反过来把 `None` 当收费，会连 modelscope / nvidia / cloudflare 这些
-/// 没有价格字段的免费渠道一起排除——那正是 P2-1 要修的问题。
 pub(super) fn is_paid_catalog_model(meta: Option<&crate::metadata::ModelMetaRow>) -> bool {
     meta.is_some_and(|row| {
         let prompt = row.pricing_prompt.unwrap_or(0.0);

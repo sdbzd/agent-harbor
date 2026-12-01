@@ -5,6 +5,40 @@ use crate::error::GatewayError;
 use crate::keyhub::{KeyHub, key_fingerprint};
 use crate::metadata::{DeploymentStateRow, ModelMetaStore};
 
+pub(crate) fn model_confirmed_free(routing: &crate::config::RoutingConfig, provider: &str, model: &str) -> bool {
+    routing.confirmed_free_models.get(provider)
+        .is_none_or(|models| models.iter().any(|confirmed| confirmed == model))
+}
+
+/// Check eligibility before reserving a key or counting an upstream dispatch.
+pub(crate) fn enforce_model_cost(
+    routing: &crate::config::RoutingConfig,
+    metadata: Option<&ModelMetaStore>,
+    provider: &str,
+    base_url: &str,
+    model: &str,
+    allow_paid: bool,
+) -> Result<(), GatewayError> {
+    use crate::providers::openai_compatible::{is_openrouter, is_openrouter_free_model};
+
+    let denied = if is_openrouter(provider, base_url) && !is_openrouter_free_model(model) {
+        Err(GatewayError::PaidModel(model.into()))
+    } else if !model_confirmed_free(routing, provider, model) {
+        Err(GatewayError::FreeModelUnconfirmed(model.into()))
+    } else if !allow_paid && let Some(store) = metadata
+        && store.model_has_positive_price(provider, model)?
+    {
+        Err(GatewayError::PaidModel(model.into()))
+    } else {
+        Ok(())
+    };
+    if let Err(error) = &denied {
+        tracing::info!(provider, model, stage = "cost_gate", reason = error.category(),
+            "Model blocked before upstream dispatch");
+    }
+    denied
+}
+
 /// One pre-commit budget per logical request, shared by every fallback model.
 pub(crate) struct AttemptBudget {
     deadline: tokio::time::Instant,

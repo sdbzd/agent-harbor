@@ -19,8 +19,19 @@ pub async fn list_models(State(state): State<AppState>) -> Json<ModelsResponse> 
     // 与路由 4a serving 同源（目录 ∧ gates），公布=可被路由。
     let gates = state.provider_gates.read();
     let catalog = state.keyhub.known_free_models();
+    let priced = match &state.model_meta {
+        Some(store) => match store.positive_price_models() {
+            Ok(models) => models,
+            Err(error) => {
+                tracing::warn!(%error, "Cannot read price catalog for inference model list");
+                return Json(ModelsResponse { object: "list".into(), data: Vec::new() });
+            }
+        },
+        None => HashSet::new(),
+    };
+    let config = state.config.load();
     let mut published: Vec<(String, String)> = Vec::new(); // (model, provider)
-    for (provider, pcfg) in state.config.load().providers.iter() {
+    for (provider, pcfg) in config.providers.iter() {
         let provider = provider.clone();
         if !pcfg.enabled {
             continue;
@@ -33,7 +44,9 @@ pub async fn list_models(State(state): State<AppState>) -> Json<ModelsResponse> 
         let dir: Vec<String> = catalog
             .iter()
             .filter(|(p, _)| p == &provider)
+            .filter(|entry| !priced.contains(*entry))
             .map(|(_, m)| m.clone())
+            .filter(|m| crate::router::core::model_confirmed_free(&config.routing, &provider, m))
             .filter(|m| !openrouter || crate::providers::openai_compatible::is_openrouter_free_model(m))
             // ⑱ 组闸：模型命中停用模型组 → 不公布
             .filter(|m| !crate::model_blocked_by_disabled_group(&state, m))

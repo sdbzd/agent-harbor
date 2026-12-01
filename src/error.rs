@@ -44,6 +44,9 @@ pub enum GatewayError {
     #[error("Model requires a paid account: {0}")]
     PaidModel(String),
 
+    #[error("Model not confirmed free for this provider: {0}")]
+    FreeModelUnconfirmed(String),
+
     /// The provider could not be reached at all: its model lookup failed on every key.
     ///
     /// Kept distinct from `NoAvailableKeys`, which says the *key pool* is the problem. An
@@ -159,6 +162,7 @@ impl IntoResponse for GatewayError {
                 (StatusCode::FORBIDDEN, "model_not_allowed", msg.clone())
             }
             Self::PaidModel(msg) => (StatusCode::PAYMENT_REQUIRED, "paid_model", msg.clone()),
+            Self::FreeModelUnconfirmed(msg) => (StatusCode::FORBIDDEN, "free_model_unconfirmed", msg.clone()),
             Self::ProviderUnreachable(msg) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "provider_unreachable",
@@ -303,6 +307,8 @@ impl GatewayError {
             | Self::CircuitOpen { .. }
             | Self::Timeout(_)
             | Self::ModelNotFound(_)
+            | Self::PaidModel(_)
+            | Self::FreeModelUnconfirmed(_)
             | Self::AllProvidersFailed
             | Self::RateLimited
             | Self::UpstreamError(_) => true,
@@ -321,6 +327,7 @@ impl GatewayError {
             // The caller is being told to pay — not that the gateway broke. 500 would
             // hide a deliberate, actionable refusal behind "internal error".
             Self::PaidModel(_) => 402,
+            Self::FreeModelUnconfirmed(_) => 403,
             // The request never reached the provider: a gateway-side reachability fault,
             // not a bad request and not an upstream refusal.
             Self::ProviderUnreachable(_) => 503,
@@ -426,6 +433,7 @@ impl GatewayError {
             Self::NoAvailableKeys { .. } => "no_keys",
             Self::ModelNotAllowed(_) => "model_not_allowed",
             Self::PaidModel(_) => "paid_model",
+            Self::FreeModelUnconfirmed(_) => "free_model_unconfirmed",
             Self::ProviderUnreachable(_) => "provider_unreachable",
             Self::CircuitOpen { .. } => "circuit_open",
             Self::CatalogNotReady { .. } => "catalog_not_ready",

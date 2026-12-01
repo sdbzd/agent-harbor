@@ -38,3 +38,14 @@ fn stream_completion_policies_are_opt_in_and_validated() {
     assert_eq!(cfg.routing.stream_end_policies.get("local"), Some(&StreamEndPolicy::CleanEofText));
     assert!(Config::from_str_yaml(&format!("{BASE}routing:\n  stream_end_policies:\n    local: anything_goes\n")).is_err());
 }
+
+#[test]
+fn confirmed_free_models_rejects_unknown_channels_and_wildcards() {
+    let parse = |entries: &str| {
+        Config::from_str_yaml(&format!("{BASE}routing:\n  confirmed_free_models:\n{entries}\n"))
+    };
+    let config = parse("    local: []").unwrap();
+    assert!(config.routing.confirmed_free_models["local"].is_empty());
+    assert!(parse("    locla: [model]").is_err());
+    assert!(parse("    local: ['*']").is_err());
+}

@@ -124,15 +124,14 @@ async fn adaptive_chat_response(
         .clone()
         .unwrap_or_else(|| "adaptive".to_string());
 
-    let deadline = std::time::Duration::from_secs(state.config.load().server.request_timeout);
     if request.stream.unwrap_or(false) {
-        return match tokio::time::timeout(deadline, adaptive::chat_stream(state, scope, request)).await {
-            Err(_) => crate::error::GatewayError::Timeout("Gateway adaptive stream opening deadline exceeded".into()).into_response(),
-            Ok(Ok(stream)) => crate::api::chat::relay_sse(state, stream.stream, &request_id),
-            Ok(Err(error)) => error.into_response(),
+        return match adaptive::chat_stream(state, scope, request).await {
+            Ok(stream) => crate::api::chat::relay_sse(state, stream.stream, &request_id),
+            Err(error) => error.into_response(),
         };
     }
 
+    let deadline = std::time::Duration::from_secs(state.config.load().server.request_timeout);
     match tokio::time::timeout(deadline, adaptive::chat(state, scope, request)).await {
         Err(_) => crate::error::GatewayError::Timeout("Gateway adaptive request deadline exceeded".into()).into_response(),
         Ok(Ok(response)) => Response::builder()

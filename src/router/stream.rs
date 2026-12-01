@@ -52,6 +52,7 @@ pub(super) enum OpenedStream {
 /// committed (success reported) and returned for relaying.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn open_failover_stream(
+    config: &crate::config::LiveConfig,
     providers: &Arc<DashMap<String, BoxedProvider>>,
     keyhub: &Arc<KeyHub>,
     cb_registry: &Arc<CircuitBreakerRegistry>,
@@ -89,6 +90,15 @@ pub(super) async fn open_failover_stream(
                 )
             });
 
+        let pricing = {
+            let config = config.load();
+            crate::router::core::enforce_model_cost(&config.routing, model_meta.as_ref(),
+                &candidate.provider_name, provider.base_url(), &model_for_provider, false)
+        };
+        if let Err(error) = pricing {
+            last_error = Some(error);
+            continue;
+        }
         // Re-check circuit breakers at attempt time.
         let provider_cb = cb_registry.get_or_create(&candidate.provider_cb_key);
         let key_cb = cb_registry.get_or_create(&candidate.key_cb_key);
@@ -114,6 +124,10 @@ pub(super) async fn open_failover_stream(
             provider.chat_stream(&candidate.api_key, attempt_request)).await {
             Ok(result) => result,
             Err(_) if tokio::time::Instant::now() >= budget.deadline() => {
+                tracing::info!(request_id, attempt_index = candidate.attempt_index,
+                    stage = "stream_open_deadline", phase = "response_headers",
+                    elapsed_ms = attempt_started.elapsed().as_millis() as u64,
+                    "Stream opening exhausted the request budget");
                 let error = budget.error();
                 record_attempt_failure(model_meta, request_id, candidate, &error);
                 return OpenedStream::Failed(error);
@@ -121,6 +135,7 @@ pub(super) async fn open_failover_stream(
             Err(_) => Err(GatewayError::Timeout("upstream stream open timed out".into())),
         };
 
+        let headers_elapsed = attempt_started.elapsed();
         let mut stream = match result {
             Ok(stream) => crate::providers::sse::normalize_with_policy(
                 stream,
@@ -187,7 +202,7 @@ pub(super) async fn open_failover_stream(
                 if stop_siblings { failed_deployments.insert(candidate.provider_cb_key.clone()); }
                 tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
                     key_id = %crate::keyhub::key_fingerprint(&candidate.api_key), attempt_index = candidate.attempt_index,
-                    stage = "attempt_end", outcome = "error", error_kind = ?kind, stop_siblings,
+                    stage = "attempt_end", phase = "response_headers", outcome = "error", error_kind = ?kind, stop_siblings,
                     elapsed_ms = attempt_started.elapsed().as_millis() as u64, "Upstream stream attempt ended before commit");
                 last_error = Some(error);
                 continue;
@@ -208,6 +223,8 @@ pub(super) async fn open_failover_stream(
                 tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
                     key_id = %crate::keyhub::key_fingerprint(&candidate.api_key), attempt_index = candidate.attempt_index,
                     stage = "stream_commit", first_event_ms = attempt_started.elapsed().as_millis() as u64,
+                    response_headers_ms = headers_elapsed.as_millis() as u64,
+                    first_event_wait_ms = attempt_started.elapsed().saturating_sub(headers_elapsed).as_millis() as u64,
                     "First usable upstream event");
                 return OpenedStream::Healthy {
                     stream,
@@ -242,7 +259,7 @@ pub(super) async fn open_failover_stream(
                 if stop_siblings { failed_deployments.insert(candidate.provider_cb_key.clone()); }
                 tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
                     key_id = %crate::keyhub::key_fingerprint(&candidate.api_key), attempt_index = candidate.attempt_index,
-                    stage = "attempt_end", outcome = "error", error_kind = ?kind, stop_siblings,
+                    stage = "attempt_end", phase = "first_event", outcome = "error", error_kind = ?kind, stop_siblings,
                     elapsed_ms = attempt_started.elapsed().as_millis() as u64, "Upstream stream attempt ended before commit");
                 last_error = Some(error);
                 continue;
@@ -266,12 +283,17 @@ pub(super) async fn open_failover_stream(
                 if stop_siblings { failed_deployments.insert(candidate.provider_cb_key.clone()); }
                 tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
                     key_id = %crate::keyhub::key_fingerprint(&candidate.api_key), attempt_index = candidate.attempt_index,
-                    stage = "attempt_end", outcome = "error", error_kind = ?kind, stop_siblings,
+                    stage = "attempt_end", phase = "first_event", outcome = "error", error_kind = ?kind, stop_siblings,
                     elapsed_ms = attempt_started.elapsed().as_millis() as u64, "Upstream stream attempt ended before commit");
                 last_error = Some(error);
                 continue;
             }
             Err(_elapsed) if tokio::time::Instant::now() >= budget.deadline() => {
+                tracing::info!(request_id, attempt_index = candidate.attempt_index,
+                    stage = "stream_open_deadline", phase = "first_event",
+                    response_headers_ms = headers_elapsed.as_millis() as u64,
+                    elapsed_ms = attempt_started.elapsed().as_millis() as u64,
+                    "Stream opening exhausted the request budget");
                 let error = budget.error();
                 record_attempt_failure(model_meta, request_id, candidate, &error);
                 return OpenedStream::Failed(error);
@@ -299,7 +321,7 @@ pub(super) async fn open_failover_stream(
                 if stop_siblings { failed_deployments.insert(candidate.provider_cb_key.clone()); }
                 tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
                     key_id = %crate::keyhub::key_fingerprint(&candidate.api_key), attempt_index = candidate.attempt_index,
-                    stage = "attempt_end", outcome = "error", error_kind = ?kind, stop_siblings,
+                    stage = "attempt_end", phase = "first_event", outcome = "error", error_kind = ?kind, stop_siblings,
                     elapsed_ms = attempt_started.elapsed().as_millis() as u64, "Upstream stream attempt ended before commit");
                 last_error = Some(error);
                 continue;

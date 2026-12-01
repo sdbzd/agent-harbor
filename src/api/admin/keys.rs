@@ -548,7 +548,7 @@ pub async fn admin_provider_key_validate(
     );
     let mut skipped_models = Vec::new();
     for (attempt_index, test_model) in candidates.iter().enumerate() {
-        match send_admin_probe(provider.as_ref(), &api_key, test_model, timeout_dur).await {
+        match send_admin_probe(&state, &provider_name, provider.as_ref(), &api_key, test_model, timeout_dur).await {
             Ok((response, latency)) => {
                 record_admin_validation_attempt(
                     &state.model_meta,

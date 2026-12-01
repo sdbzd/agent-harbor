@@ -298,7 +298,8 @@ pub async fn chat_stream(
     if let Some(reason) = crate::router::core::validate_chat_request_shape(&request) {
         return Err(GatewayError::InvalidRequest(reason));
     }
-    let request = state.router.compress_context_if_enabled(&request).await;
+    let request = tokio::time::timeout_at(deadline, state.router.compress_context_if_enabled(&request))
+        .await.map_err(|_| budget.error())?;
     let route_task = route_task(state, &scope, &request.model);
     let agent = scope_agent(&scope).or(request.agent_name.as_deref());
     let profile = build_task_profile(agent, &request, route_task.as_deref());
@@ -324,6 +325,16 @@ pub async fn chat_stream(
             last_error = Some(GatewayError::ProviderNotFound(selection.provider));
             continue;
         };
+        let pricing = {
+            let config = state.config.load();
+            crate::router::core::enforce_model_cost(&config.routing, state.model_meta.as_ref(),
+                &selection.provider, provider.base_url(), &selection.model, selection.allow_paid)
+        };
+        if let Err(error) = pricing {
+            last_error = Some(error);
+            failed_deployments.insert(deployment);
+            continue;
+        }
         let provider_cb_key = format!("{}::{}", selection.provider, selection.model);
         let key_cb_key = format!("{}::{}::{}", selection.provider, selection.model, key_fingerprint(&selection.api_key));
         let provider_cb = state.circuit_breaker_registry.get_or_create(&provider_cb_key);
@@ -392,6 +403,10 @@ pub async fn chat_stream(
         ).await {
             Ok(result) => result,
             Err(_) if tokio::time::Instant::now() >= deadline => {
+                tracing::info!(request_id = %request_id, attempt_index = dispatch_id,
+                    stage = "stream_open_deadline", phase = "response_headers", route = "adaptive",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Stream opening exhausted the request budget");
                 record_request_attempt(
                     &state.model_meta, &request_id, (attempt_index + 1) as i64,
                     &selection.provider, &selection.model, &selection.api_key,
@@ -402,6 +417,7 @@ pub async fn chat_stream(
             }
             Err(_) => Err(GatewayError::Timeout("adaptive stream open timed out".into())),
         };
+        let headers_elapsed = started.elapsed();
         let mut stream = match opened {
             Ok(stream) => crate::providers::sse::normalize_with_policy(
                 stream,
@@ -412,6 +428,10 @@ pub async fn chat_stream(
                 request.n.unwrap_or(1),
             ),
             Err(error) => {
+                tracing::info!(request_id = %request_id, attempt_index = dispatch_id,
+                    stage = "attempt_end", phase = "response_headers", outcome = "error", route = "adaptive",
+                    elapsed_ms = headers_elapsed.as_millis() as u64, error_kind = error.category(),
+                    "Adaptive stream failed before response headers were accepted");
                 report_adaptive_failure(
                     state,
                     &scope,
@@ -444,6 +464,7 @@ pub async fn chat_stream(
         // `guard` 里一个字都没有，闸门等于没生效。
         let max_wait_ms = quality_config.max_wait_ms;
         let mut guard_deadline: Option<std::time::Instant> = None;
+        let mut first_event_elapsed = None;
         let mut guard = quality::StreamQualityGuard::new(quality_config);
         let mut buffered: Vec<bytes::Bytes> = Vec::new();
         let mut buffered_bytes = 0usize;
@@ -481,6 +502,7 @@ pub async fn chat_stream(
             let timeout = timeout.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
             match tokio::time::timeout(timeout, stream.next()).await {
                 Ok(Some(Ok(chunk))) => {
+                    first_event_elapsed.get_or_insert_with(|| started.elapsed());
                     // 首包到达才开始计时。
                     guard_deadline.get_or_insert_with(|| {
                         std::time::Instant::now()
@@ -535,6 +557,12 @@ pub async fn chat_stream(
         }
 
         if tokio::time::Instant::now() >= deadline {
+            tracing::info!(request_id = %request_id, attempt_index = dispatch_id,
+                stage = "stream_open_deadline", route = "adaptive",
+                phase = if first_event_elapsed.is_some() { "quality_buffer" } else { "first_event" },
+                response_headers_ms = headers_elapsed.as_millis() as u64,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "Stream opening exhausted the request budget");
             record_request_attempt(
                 &state.model_meta, &request_id, (attempt_index + 1) as i64,
                 &selection.provider, &selection.model, &selection.api_key,
@@ -614,6 +642,15 @@ pub async fn chat_stream(
         }
 
         // Commit point only selects the response; success is booked after validated EOF.
+        if let Some(first_event) = first_event_elapsed {
+            tracing::info!(request_id = %request_id, provider = %selection.provider, model = %selection.model,
+                attempt_index = dispatch_id, stage = "stream_commit", route = "adaptive",
+                response_headers_ms = headers_elapsed.as_millis() as u64,
+                first_event_ms = first_event.as_millis() as u64,
+                first_event_wait_ms = first_event.saturating_sub(headers_elapsed).as_millis() as u64,
+                quality_buffer_ms = started.elapsed().saturating_sub(first_event).as_millis() as u64,
+                "Adaptive stream ready to relay");
+        }
         let latency_ms = started.elapsed().as_millis() as u64;
         let outcome_state = AppState::clone(state);
         let outcome_scope = scope.clone();

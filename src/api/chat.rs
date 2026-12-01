@@ -148,9 +148,7 @@ async fn handle_stream(
     request: ChatCompletionRequest,
     request_id: &str,
 ) -> Result<Response, GatewayError> {
-    let deadline = std::time::Duration::from_secs(state.config.load().server.request_timeout);
-    let stream = tokio::time::timeout(deadline, state.router.chat_stream_with_fallbacks(&request))
-        .await.map_err(|_| GatewayError::Timeout("Gateway stream opening deadline exceeded".into()))??;
+    let stream = state.router.chat_stream_with_fallbacks(&request).await?;
     Ok(relay_sse(state, stream, request_id))
 }
 

@@ -3,6 +3,7 @@
 import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import socket
 import sqlite3
@@ -17,11 +18,17 @@ from urllib.request import Request, urlopen
 exe = Path(sys.argv[1]).resolve()
 
 class MockUpstream(BaseHTTPRequestHandler):
+    dispatched_models = []
+    models = ("mock-model", "paid-model", "unconfirmed-model")
+
     def log_message(self, *args):
         pass
 
     def do_GET(self):
-        data = json.dumps({"object": "list", "data": [{"id": "mock-model", "object": "model"}]}).encode()
+        data = json.dumps({
+            "object": "list",
+            "data": [{"id": model, "object": "model"} for model in self.models],
+        }).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -29,6 +36,11 @@ class MockUpstream(BaseHTTPRequestHandler):
 
     def do_POST(self):
         params = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.dispatched_models.append(params["model"])
+        prompt = params.get("messages", [{}])[0].get("content")
+        if prompt == "timeout-headers":
+            time.sleep(3)
+            return
         if not params.get("stream"):
             reply = b'{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}'
             self.send_response(200)
@@ -39,6 +51,9 @@ class MockUpstream(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        if prompt == "timeout-first-event":
+            time.sleep(3)
+            return
         self.wfile.write(b'data: {"choices":[{"index":0,"delta":{"content":"hello"}}]}\n\n')
         self.wfile.flush()
         time.sleep(.1)
@@ -53,14 +68,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), MockUpstream) as upstream:
         port = bind.getsockname()[1]
     with tempfile.TemporaryDirectory(prefix="harbor-stream-test-") as temp:
         root = Path(temp)
-        (root / "config.yaml").write_text(f"""server: {{host: 127.0.0.1, port: {port}, request_timeout: 10}}
+        (root / "config.yaml").write_text(f"""server: {{host: 127.0.0.1, port: {port}, request_timeout: 2}}
 keys_file: ''
 watcher: {{enabled: false, startup_check: true}}
 routing:
   quality_guard: {{enabled: false}}
+  confirmed_free_models:
+    local: [mock-model, paid-model]
 adaptive_routing: {{enabled: true}}
 models:
   mock-model: {{provider: local, model: mock-model}}
+  paid-model: {{provider: local, model: paid-model}}
+  unconfirmed-model: {{provider: local, model: unconfirmed-model}}
 providers:
   local:
     type: openai_compatible
@@ -70,9 +89,12 @@ providers:
     keys: [{{value: local-only, tier: free}}]
 """, encoding="utf-8")
         (root / "state.json").write_text(json.dumps({"version":1, "providers":{},
-            "provider_gates":{"local":["mock-model"]}, "updated_at":0}))
+            "provider_gates":{"local":list(MockUpstream.models)},
+            "fallback_chains":{"cost-test":["paid-model", "unconfirmed-model", "mock-model"]},
+            "updated_at":0}))
         with open(root / "test.log", "w+", encoding="utf-8") as log:
-            app = subprocess.Popen([str(exe)], cwd=root, stdout=log, stderr=subprocess.STDOUT)
+            app = subprocess.Popen([str(exe)], cwd=root, stdout=log, stderr=subprocess.STDOUT,
+                env={**os.environ, "RUST_LOG": "info"})
             try:
                 for _ in range(100):
                     if app.poll() is not None:
@@ -85,6 +107,53 @@ providers:
                         time.sleep(.1)
                 else:
                     raise RuntimeError("gateway not ready")
+                with contextlib.closing(sqlite3.connect(root / "state.db")) as db:
+                    db.execute("""
+                        INSERT INTO model_meta (provider, model_id, pricing_prompt, first_seen_at, last_updated_at)
+                        VALUES ('local', 'paid-model', 0.000001, 1, 1)
+                    """)
+                    db.commit()
+
+                def request(path, body=None):
+                    req = Request(f"http://127.0.0.1:{port}{path}",
+                        data=json.dumps(body).encode() if body is not None else None,
+                        headers={"Content-Type":"application/json"})
+                    try:
+                        with urlopen(req, timeout=10) as res:
+                            return res.status, res.read()
+                    except HTTPError as exc:
+                        return exc.code, exc.read()
+
+                status, body = request("/v1/models")
+                advertised = {entry["id"] for entry in json.loads(body)["data"]}
+                assert status == 200 and advertised == {"mock-model", "auto:cost-test"}, advertised
+
+                seen = len(MockUpstream.dispatched_models)
+                for model, expected_status, error_code in [
+                    ("paid-model", 402, "paid_model"),
+                    ("unconfirmed-model", 403, "free_model_unconfirmed"),
+                ]:
+                    for stream in (False, True):
+                        body = {"model":model, "stream":stream,
+                            "messages":[{"role":"user", "content":"clean"}]}
+                        status, response = request("/v1/chat/completions", body)
+                        assert status == expected_status, (model, stream, status, response)
+                        assert json.loads(response)["error"]["code"] == error_code, response
+                        status, response = request("/auto/v1/chat/completions", body)
+                        assert status >= 400, (model, stream, status, response)
+                    status, response = request("/v1/embeddings", {"model":model, "input":"hello"})
+                    assert status == expected_status, (status, response)
+                assert MockUpstream.dispatched_models[seen:] == [], MockUpstream.dispatched_models
+
+                for stream in (False, True):
+                    status, response = request("/v1/chat/completions", {
+                        "model":"auto:cost-test", "stream":stream,
+                        "messages":[{"role":"user", "content":"clean"}],
+                    })
+                    assert status == 200, (stream, status, response)
+                assert MockUpstream.dispatched_models[seen:] == ["mock-model", "mock-model"]
+                print("Paid and unconfirmed routes blocked before dispatch; free fallback verified")
+
                 def model_usage(db):
                     return db.execute("""
                         SELECT COALESCE(SUM(success_count), 0), COALESCE(SUM(error_count), 0),
@@ -123,6 +192,20 @@ providers:
                                 expected = (1, 0, 7, 3) if prompt == "clean" else (0, 1, 0, 0)
                                 assert delta == expected, (request_id, delta, expected)
                         print(route, prompt, "HTTP, SSE, and SQLite attempt verified")
+                for route in ("/v1/chat/completions", "/auto/v1/chat/completions"):
+                    for prompt, phase in [("timeout-headers", "response_headers"),
+                                          ("timeout-first-event", "first_event")]:
+                        size = (root / "test.log").stat().st_size
+                        status, response = request(route, {
+                            "model":"mock-model", "stream":True,
+                            "messages":[{"role":"user", "content":prompt}],
+                        })
+                        assert status == 504, (route, phase, status, response)
+                        with (root / "test.log").open("rb") as tail:
+                            tail.seek(size)
+                            recent = tail.read()
+                        assert b"stream_open_deadline" in recent and phase.encode() in recent, recent
+                print("Stream opening timeout recorded by phase on both Chat routes")
             except BaseException:
                 log.flush()
                 log.seek(0)

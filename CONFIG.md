@@ -645,3 +645,16 @@ hosted tools, and non-text output options on this route. Client-side function
 tools remain available. In OpenRouter, verify that the workspace has no enabled
 default preset, routing override, or enforced billable plugin for the key.
 Use OpenRouter Activity to verify historical model and cost records.
+
+
+### 模型费用准入
+
+普通推理与管理探测会在发送请求前核对实际渠道和模型。目录中已有正价记录的模型会被拒绝。自动路由只有在显式设置 `allow_paid: true` 且使用手工标记为付费的 Key 时，才允许走已知收费模型。OpenRouter 仍使用上节的免费模型规则。
+
+对不提供可信价格的渠道，可在 `routing.confirmed_free_models` 中填写已确认免费的模型 ID。一个渠道出现在此表后，只允许表内精确模型 ID，空数组表示暂停该渠道的全部推理。模型放行名单仍须独立满足。未配置此项的渠道保留原有未知价格路由行为，未知价格不能当作零费用证据。
+
+```yaml
+routing:
+  confirmed_free_models:
+    modelscope: ["your-confirmed-model-id"]
+```

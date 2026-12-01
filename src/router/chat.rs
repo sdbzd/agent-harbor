@@ -149,7 +149,8 @@ impl crate::Router {
             let cfg = self.config.load();
             crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
         };
-        let request = self.compress_context_if_enabled(&request).await;
+        let request = tokio::time::timeout_at(budget.deadline(), self.compress_context_if_enabled(&request))
+            .await.map_err(|_| budget.error())?;
         let chain = self.model_fallback_chain(&request.model);
         let mut last_error = None;
         for (idx, model) in chain.iter().enumerate() {
@@ -254,6 +255,16 @@ impl crate::Router {
                     continue;
                 }
             };
+
+            let pricing = {
+                let config = self.config.load();
+                crate::router::core::enforce_model_cost(&config.routing, self.model_meta.as_ref(),
+                    provider_name, provider.base_url(), &published_model, false)
+            };
+            if let Err(error) = pricing {
+                last_error = Some(error);
+                continue;
+            }
 
             // Get available keys for this provider, ordered by the configured
             // routing strategy. `free_candidates` is the only entry point that
@@ -837,6 +848,7 @@ impl crate::Router {
         // the stream and only records mid-stream errors.
         let stream_end_policies = self.config.load().routing.stream_end_policies.clone();
         let opened = open_failover_stream(
+            &self.config,
             &self.providers,
             &self.keyhub,
             &self.circuit_breaker_registry,
@@ -1083,7 +1095,17 @@ impl crate::Router {
             let Some(provider) = self.providers.get(&provider_name) else {
                 continue;
             };
-            let upstream_model = crate::router::core::model_for_resolved_provider(&provider_name, &route.model);
+            let upstream_model = self.keyhub.resolve_model_for_provider(&provider_name, &route.model)
+                .unwrap_or_else(|| crate::router::core::model_for_resolved_provider(&provider_name, &route.model));
+            let pricing = {
+                let config = self.config.load();
+                crate::router::core::enforce_model_cost(&config.routing, self.model_meta.as_ref(),
+                    &provider_name, provider.base_url(), &upstream_model, false)
+            };
+            if let Err(error) = pricing {
+                last_error = Some(error);
+                continue;
+            }
             let mut keys = self
                 .keyhub
                 .free_candidates(&provider_name, &upstream_model, agent_name);

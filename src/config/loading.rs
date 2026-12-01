@@ -89,6 +89,19 @@ impl Config {
             ));
         }
 
+        for (provider, models) in &self.routing.confirmed_free_models {
+            if !self.providers.contains_key(provider) {
+                return Err(GatewayError::Config(format!(
+                    "confirmed_free_models references unknown provider '{provider}'"
+                )));
+            }
+            if models.iter().any(|model| model.is_empty() || model.trim() != model || model == "*") {
+                return Err(GatewayError::Config(format!(
+                    "confirmed_free_models for '{provider}' requires exact nonempty model IDs"
+                )));
+            }
+        }
+
         for provider in &self.fallback {
             if !self.providers.contains_key(provider) {
                 return Err(GatewayError::Config(format!(
