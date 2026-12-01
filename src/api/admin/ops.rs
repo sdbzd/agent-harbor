@@ -542,22 +542,40 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn rate_limited_key_usage_display_is_exhausted_even_when_counters_are_low() {
+    fn rate_limited_key_keeps_observed_usage_separate_from_scheduling_block() {
         let now = chrono::Utc::now().timestamp() as u64;
         let mut key = KeyState::with_tier("limited-key".to_string(), KeyTier::Free);
         key.status = KeyStatus::RateLimited;
         key.rpd_limit = Some(100);
+        key.rpd_limit_source = Some("config".into());
         key.rpd_count = 8;
         key.rpd_window_start = now / 86400;
 
         let usage = key_rate_usage_json(&key);
 
         assert_eq!(usage["blocked_by_status"], true);
+        // Legacy combined scheduling indicator is retained for API clients.
         assert_eq!(usage["exhausted"], true);
         assert_eq!(usage["counter_exhausted"], false);
-        assert_eq!(usage["display_percent"].as_f64(), Some(100.0));
+        assert_eq!(usage["display_percent"].as_f64(), Some(8.0));
         assert_eq!(usage["max_percent"].as_f64(), Some(8.0));
-        assert_eq!(usage["headroom_percent"].as_f64(), Some(0.0));
+        assert_eq!(usage["headroom_percent"].as_f64(), Some(92.0));
+        assert_eq!(usage["axes"]["rpd"]["remaining"], 92);
+        assert_eq!(usage["axes"]["rpd"]["limit_source"], "config");
+        assert_eq!(usage["axes"]["rpd"]["remaining_source"], "gateway_calculated");
+    }
+
+    #[test]
+    fn unknown_quota_remains_unknown_during_cooldown() {
+        let mut key = KeyState::with_tier("unknown-key".to_string(), KeyTier::Free);
+        key.status = KeyStatus::Cooldown;
+        let usage = key_rate_usage_json(&key);
+        assert_eq!(usage["blocked_by_status"], true);
+        assert_eq!(usage["counter_exhausted"], false);
+        assert!(usage["display_percent"].is_null());
+        assert!(usage["headroom_percent"].is_null());
+        assert!(usage["axes"]["rpm"]["limit"].is_null());
+        assert!(usage["axes"]["rpm"]["remaining"].is_null());
     }
 
     #[test]
