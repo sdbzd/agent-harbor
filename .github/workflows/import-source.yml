@@ -1,0 +1,75 @@
+name: Import verified Agent Harbor source
+on:
+  push:
+    branches: [main]
+    paths: ['agent-harbor-0.3.0-rc.1.zip']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: agent-harbor-source-import
+  cancel-in-progress: false
+jobs:
+  import:
+    if: github.repository == 'sdbzd/agent-harbor' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and unpack exact candidate archive
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, pathlib, stat, zipfile
+          archive = pathlib.Path("agent-harbor-0.3.0-rc.1.zip")
+          expected = "d81b7281013771dc86eaa85adff35f88b61f3fcf70d6c5d059b43d32689d7ade"
+          if not archive.is_file():
+              raise SystemExit("Upload the original RC1 ZIP to the repository root first.")
+          if archive.stat().st_size > 5_000_000 or hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
+              raise SystemExit("Archive integrity check failed. No files were imported.")
+          allowed_roots = {"src", "tests", "web", "assets", "examples", "docs", "scripts", ".github"}
+          allowed_files = {"Cargo.toml", "Cargo.lock", "LICENSE", ".gitignore", "README.md", "README.en.md", "README.zh-CN.md", "ARCHITECTURE.md", "CONFIG.md", "CONTRIBUTING.md", "CHANGELOG.md", "SECURITY.md", "UPGRADE.md"}
+          items = []
+          seen = set()
+          with zipfile.ZipFile(archive) as z:
+              entries = z.infolist()
+              if len(entries) != 120 or sum(x.file_size for x in entries) > 10_000_000:
+                  raise SystemExit("Unexpected archive layout.")
+              for x in entries:
+                  p = pathlib.PurePosixPath(x.filename)
+                  if p.is_absolute() or len(p.parts) < 2 or p.parts[0] != "agent-harbor" or ".." in p.parts or "\\" in x.filename:
+                      raise SystemExit("Unsafe archive path.")
+                  parts = p.parts[1:]
+                  if any(s in {".git", ".env"} for s in parts) or stat.S_ISLNK(x.external_attr >> 16):
+                      raise SystemExit("Unexpected hidden file or symlink.")
+                  if x.is_dir():
+                      continue
+                  if parts[:2] == (".github", "workflows"):
+                      continue
+                  if (len(parts) == 1 and parts[0] not in allowed_files) or (len(parts) > 1 and parts[0] not in allowed_roots):
+                      raise SystemExit("Unexpected path: " + x.filename)
+                  dst = pathlib.Path(*parts)
+                  if dst in seen or (dst.exists() and dst.name != "README.md"):
+                      raise SystemExit("Refusing duplicate or existing path: " + str(dst))
+                  seen.add(dst)
+                  items.append((x, dst))
+              for x, dst in items:
+                  dst.parent.mkdir(parents=True, exist_ok=True)
+                  dst.write_bytes(z.read(x))
+          print("Imported", len(items), "files; existing workflows preserved.")
+          PY
+      - name: Commit imported source
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -- agent-harbor-0.3.0-rc.1.zip
+          git add -- .
+          git diff --cached --stat
+          git commit -m "Import Agent Harbor v0.3.0-rc.1 source candidate"
+          git push origin HEAD:main
+      - name: Dispatch Windows and Linux CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run ci.yml --ref main --repo "$GITHUB_REPOSITORY"
