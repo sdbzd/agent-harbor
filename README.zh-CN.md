@@ -12,7 +12,17 @@
 
 ## 快速开始
 
-安装 Rust stable，启动本地 OpenAI 兼容模型服务（示例端口 8080），在项目目录执行：
+下载 Windows 构建包后，解压到一个新目录，在该目录打开 PowerShell。先启动本地 OpenAI 兼容服务（示例端口 8080），然后执行：
+
+```powershell
+Copy-Item examples/config.local.yaml config.yaml
+$env:HARBOR_ADMIN_TOKEN = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
+$env:HARBOR_INFERENCE_TOKEN = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
+.\free-agent-gateway.exe --check-config
+.\free-agent-gateway.exe
+```
+
+如从源码构建，安装 Rust stable，启动本地 OpenAI 兼容模型服务（示例端口 8080），在项目目录执行：
 
 ```powershell
 Copy-Item examples/config.local.yaml config.yaml

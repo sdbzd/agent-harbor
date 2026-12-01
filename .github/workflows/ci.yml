@@ -7,6 +7,8 @@ on:
       - 'tests/**'
       - 'scripts/**'
       - 'web/**'
+      - 'README*.md'
+      - 'LICENSE'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'examples/**'
@@ -50,13 +52,21 @@ jobs:
             python scripts/smoke_stream.py target/release/free-agent-gateway
             python scripts/smoke_reload.py target/release/free-agent-gateway
           fi
+      - name: Assemble and validate download package
+        shell: bash
+        run: |
+          set -eu
+          binary=free-agent-gateway
+          if [ "$RUNNER_OS" = Windows ]; then binary+=.exe; fi
+          mkdir -p dist/examples dist/db/templates
+          cp "target/release/$binary" dist/
+          cp examples/config.local.yaml dist/examples/
+          cp db/templates/{state.db,provider-rules.db,README.md} dist/db/templates/
+          cp README.md README.zh-CN.md LICENSE dist/
+          cd dist
+          HARBOR_ADMIN_TOKEN=offline-package-admin HARBOR_INFERENCE_TOKEN=offline-package-inference "./$binary" --check-config examples/config.local.yaml
       - uses: actions/upload-artifact@v4
         with:
           name: gateway-${{ matrix.os }}
-          path: |
-            target/release/free-agent-gateway
-            target/release/free-agent-gateway.exe
-            db/templates/state.db
-            db/templates/provider-rules.db
-            db/templates/README.md
+          path: dist/
           if-no-files-found: error
