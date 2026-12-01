@@ -4,6 +4,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use serde_json::Value;
 use crate::error::GatewayError;
+use crate::config::StreamEndPolicy;
 use crate::providers::traits::StreamResponse;
 
 const MAX_EVENT_BYTES: usize = 2 * 1024 * 1024;
@@ -92,6 +93,9 @@ struct CompletionEvidence {
     choices: std::collections::BTreeMap<i64, bool>,
     tool_arguments: std::collections::BTreeMap<(i64, i64), String>,
     tool_bytes: usize,
+    saw_text: bool,
+    saw_non_text_output: bool,
+    saw_finish_reason: bool,
 }
 
 impl CompletionEvidence {
@@ -103,9 +107,30 @@ impl CompletionEvidence {
                     return Err(protocol_error("too many choices"));
                 }
                 let finished = self.choices.entry(index).or_insert(false);
-                // A nonempty delta after a finish event invalidates that earlier evidence.
-                if meaningful(&serde_json::json!({"choices": [choice]})) {
-                    *finished = choice.get("finish_reason").is_some_and(terminal_reason);
+                let finish = choice.get("finish_reason").filter(|v| !v.is_null());
+                self.saw_finish_reason |= finish.is_some();
+                // Nonempty delta after a finish event invalidates earlier evidence.
+                let mut has_output = false;
+                if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
+                    for (key, value) in delta {
+                        let nonempty = match value {
+                            Value::Null => false,
+                            Value::String(s) => !s.is_empty(),
+                            Value::Array(a) => !a.is_empty(),
+                            Value::Object(o) => !o.is_empty(),
+                            _ => true,
+                        };
+                        if key == "role" || !nonempty { continue; }
+                        has_output = true;
+                        if key == "content" && value.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                            self.saw_text = true;
+                        } else if key != "content" || !value.is_string() {
+                            self.saw_non_text_output = true;
+                        }
+                    }
+                }
+                if has_output || finish.is_some() {
+                    *finished = finish.is_some_and(terminal_reason);
                 }
                 if let Some(calls) = choice.pointer("/delta/tool_calls").and_then(Value::as_array) {
                     for (position, call) in calls.iter().enumerate() {
@@ -139,11 +164,37 @@ impl CompletionEvidence {
         !self.choices.is_empty() && self.choices.values().all(|finished| *finished)
             && self.tool_arguments.values().all(|args| serde_json::from_str::<Value>(args).is_ok_and(|v| v.is_object()))
     }
+
+    fn valid_text_only_eof(&self) -> bool {
+        self.choices.len() == 1 && self.saw_text && !self.saw_non_text_output
+            && !self.saw_finish_reason && self.tool_arguments.is_empty()
+    }
+}
+
+/// A configured EOF-only exception does not apply to tool-capable or multi-choice requests.
+pub(crate) fn request_end_policy(
+    configured: StreamEndPolicy,
+    request: &crate::models::ChatCompletionRequest,
+) -> StreamEndPolicy {
+    if configured == StreamEndPolicy::CleanEofText {
+        let tool_request = ["tools", "functions", "tool_choice", "function_call", "response_format"]
+            .iter().any(|name| request.extra.get(*name).is_some_and(|v| !v.is_null()));
+        let multi_choice = request.extra.get("n").and_then(Value::as_u64).is_some_and(|n| n != 1);
+        if tool_request || multi_choice {
+            return StreamEndPolicy::FinishOrDone;
+        }
+    }
+    configured
 }
 
 /// Reframe upstream events and normalize verified completion to [DONE].
 /// Missing [DONE] alone is not an error when clean EOF and finish evidence agree.
-pub(crate) fn normalize(mut input: StreamResponse) -> StreamResponse {
+#[cfg(test)]
+pub(crate) fn normalize(input: StreamResponse) -> StreamResponse {
+    normalize_with_policy(input, StreamEndPolicy::FinishOrDone)
+}
+
+pub(crate) fn normalize_with_policy(mut input: StreamResponse, policy: StreamEndPolicy) -> StreamResponse {
     Box::pin(async_stream::stream! {
         let mut decoder = Decoder::default();
         let mut preamble = Vec::<Bytes>::new();
@@ -203,9 +254,12 @@ pub(crate) fn normalize(mut input: StreamResponse) -> StreamResponse {
                 }
             }
         }
-        if committed && decoder.line.is_empty() && !decoder.has_data && decoder.event.is_empty()
-            && evidence.valid_clean_eof() {
+        let clean_boundary = committed && decoder.line.is_empty() && !decoder.has_data && decoder.event.is_empty();
+        if clean_boundary && policy != StreamEndPolicy::StrictDone && evidence.valid_clean_eof() {
             tracing::debug!("Upstream omitted [DONE]; normalized clean EOF after finish_reason");
+            yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+        } else if clean_boundary && policy == StreamEndPolicy::CleanEofText && evidence.valid_text_only_eof() {
+            tracing::warn!("Accepted EOF-only text completion under explicit provider policy; completeness is not independently verified");
             yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
         } else {
             yield Err(protocol_error("EOF without completion evidence"));
@@ -282,6 +336,34 @@ mod tests {
             let output: Vec<_> = normalize(source(vec![data])).collect().await;
             assert_eq!(output.last().unwrap().is_ok(), valid);
         }
+    }
+
+    #[tokio::test]
+    async fn eof_only_is_explicit_opt_in_and_text_only() {
+        let text = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+        let normal: Vec<_> = normalize(source(vec![Bytes::copy_from_slice(text.as_bytes())])).collect().await;
+        assert!(normal.last().unwrap().is_err());
+        let compatible: Vec<_> = normalize_with_policy(
+            source(vec![Bytes::copy_from_slice(text.as_bytes())]), StreamEndPolicy::CleanEofText,
+        ).collect().await;
+        assert_eq!(compatible.last().unwrap().as_ref().unwrap().as_ref(), b"data: [DONE]\n\n");
+        for input in [
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\",\"tool_calls\":[{\"function\":{\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {",
+        ] {
+            let output: Vec<_> = normalize_with_policy(
+                source(vec![Bytes::copy_from_slice(input.as_bytes())]), StreamEndPolicy::CleanEofText,
+            ).collect().await;
+            assert!(output.last().unwrap().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_mode_requires_done_even_after_finish_reason() {
+        let data = Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n");
+        let output: Vec<_> = normalize_with_policy(source(vec![data]), StreamEndPolicy::StrictDone).collect().await;
+        assert!(output.last().unwrap().is_err());
     }
 
     #[tokio::test]

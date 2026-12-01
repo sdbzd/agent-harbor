@@ -25,7 +25,16 @@ Or `cargo check --locked --all-targets`, `cargo test --locked --all-targets`, `c
 
 ## Compatibility decisions and limitations
 
-The common stream adapter requires an explicit OpenAI `[DONE]` after useful output. Providers omitting it will now fail instead of silently returning incomplete data; add an adapter-specific verified completion rule if needed. SSE normalization preserves JSON content but not original event formatting. Native Ollama adapter still does not fully translate tools and usage. Inference success after stream commitment cannot be repaired by concatenating a new model output; agent checkpoint/retry is needed. Backup recovery does not infer recent upstream consumption. Existing tests and CI have not been executed here because the build environment has no Cargo/Rust compiler. No actual provider accounts were called, and no real OpenClaw/Hermes compatibility results are claimed.
+The common chat stream adapter accepts explicit OpenAI `[DONE]` or a clean EOF after recognized finish reasons for all observed choices and complete tool arguments. It does not synthesize success after a transport error or partial frame. Provider-specific overrides are available under `routing.stream_end_policies`:
+
+```yaml
+routing:
+  stream_end_policies:
+    verified-eof-only-provider: clean_eof_text
+    strict-provider: strict_done
+```
+
+The default is `finish_or_done`. Use `clean_eof_text` only for a provider verified to end with clean EOF, and only where text completeness risk is acceptable: a clean close without terminal evidence cannot prove that generation completed. The exception is disabled for tool/function calls, structured response formats and multi-choice requests; it also rejects tool deltas, reasoning-only responses, partial frames and transport errors. The policy does not change provider quotas. Native Anthropic and Ollama completion remains governed by their adapters. SSE normalization preserves JSON content but not original event formatting. Native Ollama adapter still does not fully translate tools and usage. Inference success after stream commitment cannot be repaired by concatenating a new model output; agent checkpoint/retry is needed. Backup recovery does not infer recent upstream consumption. Existing tests and CI have not been executed here because the build environment has no Cargo/Rust compiler. No actual provider accounts were called, and no real OpenClaw/Hermes compatibility results are claimed.
 
 ## Release blockers before calling this production-ready
 

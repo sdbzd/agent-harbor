@@ -793,6 +793,7 @@ impl crate::Router {
         // one produces a healthy first chunk. Errors before the first byte are
         // retried on the next candidate; after the first byte the router relays
         // the stream and only records mid-stream errors.
+        let stream_end_policies = self.config.load().routing.stream_end_policies.clone();
         let opened = open_failover_stream(
             &self.providers,
             &self.keyhub,
@@ -805,6 +806,7 @@ impl crate::Router {
             &route.model,
             &request_id,
             allow_rate_limited_keys,
+            &stream_end_policies,
         )
         .await;
 

@@ -296,6 +296,7 @@ pub async fn chat_stream(
     let attempt_count = selections.len();
     // 质量闸门配置：热加载，一次请求只读一次。
     let quality_config = state.config.load().routing.quality_guard;
+    let stream_end_policies = state.config.load().routing.stream_end_policies.clone();
 
     for (attempt_index, selection) in selections.into_iter().enumerate() {
         if tokio::time::Instant::now() >= deadline {
@@ -368,7 +369,13 @@ pub async fn chat_stream(
             }
         };
         let mut stream = match opened {
-            Ok(stream) => crate::providers::sse::normalize(stream),
+            Ok(stream) => crate::providers::sse::normalize_with_policy(
+                stream,
+                crate::providers::sse::request_end_policy(
+                    stream_end_policies.get(&selection.provider).copied().unwrap_or_default(),
+                    &request,
+                ),
+            ),
             Err(error) => {
                 report_adaptive_failure(
                     state,

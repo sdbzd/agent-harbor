@@ -28,3 +28,13 @@ fn rejects_non_http_and_credential_url() {
 fn rejects_zero_save_interval() {
     assert!(Config::from_str_yaml(&format!("{BASE}state:\n  save_interval_seconds: 0\n")).is_err());
 }
+
+#[test]
+fn stream_completion_policies_are_opt_in_and_validated() {
+    use free_agent_gateway::config::StreamEndPolicy;
+    let default_cfg = Config::from_str_yaml(BASE).unwrap();
+    assert!(default_cfg.routing.stream_end_policies.is_empty());
+    let cfg = Config::from_str_yaml(&format!("{BASE}routing:\n  stream_end_policies:\n    local: clean_eof_text\n")).unwrap();
+    assert_eq!(cfg.routing.stream_end_policies.get("local"), Some(&StreamEndPolicy::CleanEofText));
+    assert!(Config::from_str_yaml(&format!("{BASE}routing:\n  stream_end_policies:\n    local: anything_goes\n")).is_err());
+}

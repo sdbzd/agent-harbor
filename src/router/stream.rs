@@ -61,6 +61,7 @@ pub(super) async fn open_failover_stream(
     _model: &str,
     request_id: &str,
     _allow_rate_limited_keys: bool,
+    stream_end_policies: &std::collections::HashMap<String, crate::config::StreamEndPolicy>,
 ) -> OpenedStream {
     let mut last_error: Option<GatewayError> = None;
 
@@ -101,7 +102,13 @@ pub(super) async fn open_failover_stream(
             .await;
 
         let mut stream = match result {
-            Ok(stream) => crate::providers::sse::normalize(stream),
+            Ok(stream) => crate::providers::sse::normalize_with_policy(
+                stream,
+                crate::providers::sse::request_end_policy(
+                    stream_end_policies.get(&candidate.provider_name).copied().unwrap_or_default(),
+                    request,
+                ),
+            ),
             Err(error) => {
                 // 首块之前的失败也必须落 attempt 账本：否则 429 余额不足、
                 // 连接失败这类错误在 UI 的请求轨迹里完全不可见（用户只看到

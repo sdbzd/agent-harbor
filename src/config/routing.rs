@@ -202,6 +202,19 @@ pub struct RoutingTarget {
 fn default_weight() -> u32 { 100 }
 fn default_priority() -> u32 { 100 }
 
+/// Completion evidence expected from an upstream SSE chat adapter.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamEndPolicy {
+    /// Standard or compatible upstream: accept DONE or clean EOF after finish reasons.
+    #[default]
+    FinishOrDone,
+    /// Require an explicit terminal marker.
+    StrictDone,
+    /// Operator opt-in for known EOF-only providers. Plain text only; never tool calls.
+    CleanEofText,
+}
+
 /// Enhanced routing configuration with strategies, targets, and fallback chains.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RoutingConfig {
@@ -231,6 +244,9 @@ pub struct RoutingConfig {
     /// 首包（由 FIRST_CHUNK_TIMEOUT=30s 兜住），流中停滞多半是真卡死。
     #[serde(default = "default_stall_timeout_secs")]
     pub stall_timeout_secs: u64,
+    /// Per-provider stream completion overrides. Absent providers use FinishOrDone.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub stream_end_policies: std::collections::HashMap<String, StreamEndPolicy>,
     /// 输出质量闸门（`/auto` 专用）：`/auto` 的候选池混着低能力免费模型，
     /// 它们死循环 / 空正文时上游仍返回 HTTP 200。没有这道闸门，网关会把
     /// 不可用正文原样透传给客户端。详见 `src/adaptive/quality.rs` 模块头。
@@ -478,6 +494,7 @@ fn default_mirror_timeout_secs() -> u64 {
                 max_key_concurrency: 0,
                 scoring: crate::scoring::ScoringConfig::default(),
                 stall_timeout_secs: default_stall_timeout_secs(),
+                stream_end_policies: std::collections::HashMap::new(),
                 quality_guard: QualityGuardConfig::default(),
                 mirror: MirrorConfig::default(),
                 drift_guard: DriftGuardConfig::default(),
