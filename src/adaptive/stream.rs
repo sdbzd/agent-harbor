@@ -286,7 +286,7 @@ pub async fn chat_stream(
     let request_id = request
         .request_id
         .clone()
-        .unwrap_or_else(|| "adaptive".to_string());
+        .unwrap_or_else(|| format!("req-{}", uuid::Uuid::new_v4()));
     let attempt_count = selections.len();
     // 质量闸门配置：热加载，一次请求只读一次。
     let quality_config = state.config.load().routing.quality_guard;
@@ -517,53 +517,12 @@ pub async fn chat_stream(
             }
         }
 
-        // Commit point: the candidate produced a first chunk.
+        // Commit point only selects the response; success is booked after validated EOF.
         let latency_ms = started.elapsed().as_millis() as u64;
-        crate::router::core::record_model_usage(
-            &state.model_meta,
-            &selection.provider,
-            &selection.model,
-            true,
-            None,
-            None,
-            false,
-            Some(latency_ms),
-        );
-        if let Some(meta) = state.model_meta.as_ref() {
-            for task in &selection.task_kinds {
-                let _ = meta.record_task_usage(
-                    &selection.provider,
-                    &selection.model,
-                    scope_agent(&scope),
-                    &format!("{task:?}").to_lowercase(),
-                    true,
-                    latency_ms as i64,
-                    None,
-                    None,
-                );
-            }
-        }
-        record_profile_observations(
-            state,
-            &selection.provider,
-            &selection.model,
-            &profile,
-            "success",
-        );
-        record_request_attempt(
-            &state.model_meta,
-            &request_id,
-            (attempt_index + 1) as i64,
-            &selection.provider,
-            &selection.model,
-            &selection.api_key,
-            true,
-            "success",
-            Some(200),
-            None,
-            None,
-            false,
-        );
+        let outcome_state = AppState::clone(state);
+        let outcome_scope = scope.clone();
+        let outcome_profile = profile.clone();
+        let outcome_selection = selection.clone();
 
         let keyhub = state.keyhub.clone();
         let cb_registry = state.circuit_breaker_registry.clone();
@@ -607,30 +566,39 @@ pub async fn chat_stream(
                     )))),
                 };
                 let Some(chunk) = next else {
-                    // 上游正常收尾 —— A1（2026-11-16）：流末补记 token。
-                    // 请求计数已在首 chunk 提交点记过（record_model_usage），
-                    // 这里只把 token 写进账本（reported 或估算）与 keyhub 的
-                    // TPM/TPD 窗口，不新增请求计数，避免双记。
-                    let reported =
-                        last_usage.0.is_some() || last_usage.1.is_some();
+                    // The normalized stream has validated the terminal event.
+                    // Book the request and token usage together, exactly once.
+                    let reported = last_usage.0.is_some() && last_usage.1.is_some();
                     let final_prompt = last_usage.0.or(Some(prompt_token_estimate));
-                    let final_completion = last_usage.1.or(Some(
-                        stream_chars.div_ceil(4),
-                    ));
+                    let final_completion = last_usage.1.or(Some(stream_chars.div_ceil(4)));
+                    crate::router::core::record_model_usage(
+                        &model_meta, &provider_name, &route_model, true,
+                        final_prompt, final_completion, reported, Some(latency_ms),
+                    );
                     if let Some(meta) = model_meta.as_ref() {
-                        meta.update_usage_tokens(
-                            &provider_name,
-                            &route_model,
-                            final_prompt.map(i64::from),
-                            final_completion.map(i64::from),
-                            reported,
-                        );
+                        for task in &outcome_selection.task_kinds {
+                            let _ = meta.record_task_usage(
+                                &provider_name,
+                                &route_model,
+                                scope_agent(&outcome_scope),
+                                &format!("{task:?}").to_lowercase(),
+                                true,
+                                latency_ms as i64,
+                                final_prompt.map(i64::from),
+                                final_completion.map(i64::from),
+                            );
+                        }
                     }
-                    keyhub.add_stream_token_usage(
-                        &provider_name,
-                        &api_key,
-                        final_prompt,
-                        final_completion,
+                    record_profile_observations(
+                        &outcome_state, &provider_name, &route_model, &outcome_profile, "success",
+                    );
+                    record_request_attempt(
+                        &model_meta, &stream_request_id, (attempt_index + 1) as i64,
+                        &provider_name, &route_model, &api_key, true, "success",
+                        Some(200), None, None, false,
+                    );
+                    keyhub.report_reserved_success(
+                        &provider_name, &api_key, final_prompt, final_completion,
                     );
                     yield Ok(bytes::Bytes::from_static(b"data: [DONE]\n\n"));
                     break;
@@ -650,6 +618,19 @@ pub async fn chat_stream(
                         yield Ok(bytes)
                     }
                     Err(error) => {
+                        // The upstream may have consumed tokens even on an incomplete response.
+                        keyhub.add_stream_token_usage(
+                            &provider_name, &api_key,
+                            last_usage.0.or(Some(prompt_token_estimate)),
+                            last_usage.1.or(Some(stream_chars.div_ceil(4))),
+                        );
+                        record_request_attempt(
+                            &model_meta, &stream_request_id, (attempt_index + 1) as i64,
+                            &provider_name, &route_model, &api_key, false, error.category(),
+                            Some(error.http_status()),
+                            Some(&crate::error::sanitize_diagnostic(&error.to_string())),
+                            None, false,
+                        );
                         if error.is_client_disconnect() {
                             // The downstream client went away; the upstream is
                             // not at fault, so no state is penalised.
