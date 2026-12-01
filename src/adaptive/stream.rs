@@ -187,8 +187,19 @@ pub(super) fn report_quality_rejection(
     attempt_count: usize,
     request_id: &str,
     started: std::time::Instant,
+    usage: (Option<u32>, Option<u32>),
+    reported: bool,
 ) {
+    state.keyhub.add_stream_token_usage(
+        &selection.provider, &selection.api_key, usage.0, usage.1,
+    );
     if let Some(meta) = state.model_meta.as_ref() {
+        // Record the failed attempt and its consumption in the same usage write.
+        meta.learn_from_request_with_token_source(
+            &selection.provider, &selection.model, false,
+            usage.0.map(i64::from), usage.1.map(i64::from), reported,
+            started.elapsed().as_millis() as i64,
+        );
         for task in &selection.task_kinds {
             let _ = meta.record_task_usage(
                 &selection.provider,
@@ -197,8 +208,8 @@ pub(super) fn report_quality_rejection(
                 &format!("{task:?}").to_lowercase(),
                 false,
                 started.elapsed().as_millis() as i64,
-                None,
-                None,
+                usage.0.map(i64::from),
+                usage.1.map(i64::from),
             );
         }
     }
@@ -206,12 +217,6 @@ pub(super) fn report_quality_rejection(
     // 理由同 `report_adaptive_failure`：不写的话 model_usage 的失败项只有
     // HTTP 错误，`empty_content` / `reasoning_only` 这类「200 但正文为空」
     // 会被完全漏掉，模型看起来 100% 成功。
-    crate::router::core::record_usage_failure(
-        &state.model_meta,
-        &selection.provider,
-        &selection.model,
-        Some(started.elapsed().as_millis() as u64),
-    );
     // 通用准则：能力观测的 `outcome` 只有 `success` / `failure` 两个值，
     // 全仓其它调用点都按这个二元约定统计。质量失败属于 `failure`。
     // 具体的失败类别（empty_content / repetition / thinking_exhausted）走
@@ -399,6 +404,9 @@ pub async fn chat_stream(
         let mut guard = quality::StreamQualityGuard::new(quality_config);
         let mut buffered: Vec<bytes::Bytes> = Vec::new();
         let mut buffered_bytes = 0usize;
+        let mut precommit_chars = 0u32;
+        let mut precommit_usage: (Option<u32>, Option<u32>) = (None, None);
+        let precommit_prompt = crate::models::estimate_message_tokens(&request.messages);
         let mut replaceable: Option<GatewayError> = None;
         let mut quality_issue: Option<quality::QualityIssue> = None;
         let mut stream_finished = false;
@@ -434,6 +442,9 @@ pub async fn chat_stream(
                         std::time::Instant::now()
                             + std::time::Duration::from_millis(max_wait_ms)
                     });
+                    crate::router::core::accumulate_stream_delta_chars(&chunk, &mut precommit_chars);
+                    let usage = crate::router::core::extract_chunk_usage(&chunk);
+                    precommit_usage = (usage.0.or(precommit_usage.0), usage.1.or(precommit_usage.1));
                     buffered_bytes = buffered_bytes.saturating_add(chunk.len());
                     if buffered_bytes > 4 * 1024 * 1024 {
                         replaceable = Some(GatewayError::UpstreamError(
@@ -500,6 +511,11 @@ pub async fn chat_stream(
                 attempt_count,
                 &request_id,
                 started,
+                (
+                    precommit_usage.0.or(Some(precommit_prompt)),
+                    precommit_usage.1.or(Some(precommit_chars.div_ceil(4))),
+                ),
+                precommit_usage.0.is_some() && precommit_usage.1.is_some(),
             );
             last_error = Some(GatewayError::QualityRejected(format!(
                 "{}: {}",
@@ -528,6 +544,11 @@ pub async fn chat_stream(
                     attempt_count,
                     &request_id,
                     started,
+                    (
+                        precommit_usage.0.or(Some(precommit_prompt)),
+                        precommit_usage.1.or(Some(precommit_chars.div_ceil(4))),
+                    ),
+                    precommit_usage.0.is_some() && precommit_usage.1.is_some(),
                 );
                 last_error = Some(GatewayError::QualityRejected(format!(
                     "{}: {}",

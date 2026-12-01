@@ -287,9 +287,6 @@ pub async fn chat(
                     quality::detect_response_quality(&response.body, &quality_config)
                 {
                     let (prompt_tokens, completion_tokens) = crate::models::extract_usage(&response.body);
-                    state.keyhub.add_stream_token_usage(
-                        &selection.provider, &selection.api_key, prompt_tokens, completion_tokens,
-                    );
                     report_quality_rejection(
                         state,
                         &scope,
@@ -300,14 +297,9 @@ pub async fn chat(
                         attempt_count,
                         request_id,
                         started,
+                        (prompt_tokens, completion_tokens),
+                        prompt_tokens.is_some() && completion_tokens.is_some(),
                     );
-                    if let Some(meta) = state.model_meta.as_ref() {
-                        meta.update_usage_tokens(
-                            &selection.provider, &selection.model,
-                            prompt_tokens.map(i64::from), completion_tokens.map(i64::from),
-                            prompt_tokens.is_some() && completion_tokens.is_some(),
-                        );
-                    }
                     last_error = Some(GatewayError::QualityRejected(format!(
                         "{}: {}",
                         selection.model,

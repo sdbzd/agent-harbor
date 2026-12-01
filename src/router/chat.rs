@@ -893,6 +893,12 @@ impl crate::Router {
                                 yield Ok(bytes)
                             }
                             Err(error) => {
+                                // A failed stream may still consume upstream tokens.
+                                keyhub.add_stream_token_usage(
+                                    &provider_name, &api_key,
+                                    last_usage.0.or(Some(prompt_token_estimate)),
+                                    last_usage.1.or(Some(stream_chars.div_ceil(4))),
+                                );
                                 if error.is_client_disconnect() {
                                     // Downstream client went away: the
                                     // upstream is not at fault — do NOT
