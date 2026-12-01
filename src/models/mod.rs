@@ -421,6 +421,55 @@ impl std::fmt::Display for KeyStatus {
     }
 }
 
+/// Independent evidence for one quota axis. All values must describe the
+/// same unit, scope and window. Missing evidence is not an unlimited quota.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QuotaConstraint {
+    pub configured: Option<u32>,
+    pub official: Option<u32>,
+    pub response_header: Option<u32>,
+}
+
+impl QuotaConstraint {
+    pub fn effective(&self) -> (Option<u32>, Option<String>) {
+        let mut selected = (None, None);
+        for (value, source) in [(self.configured, "config"), (self.official, "official_api"), (self.response_header, "response_headers")] {
+            if let Some(value) = value {
+                if selected.0.is_none_or(|current| value < current) {
+                    selected = (Some(value), Some(source.to_string()));
+                }
+            }
+        }
+        selected
+    }
+
+    pub fn observe(&mut self, value: u32, source: &str) {
+        // Zero is ambiguous in generic provider integrations; a verified
+        // explicit zero cap can still be configured by the operator.
+        if value == 0 { return; }
+        match source {
+            "official_api" => {
+                self.official = Some(value);
+                // A fresh authoritative snapshot supersedes older header
+                // evidence for this same axis and scope.
+                self.response_header = None;
+            }
+            "response_headers" => {
+                self.response_header = Some(self.response_header.map_or(value, |old| old.min(value)));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QuotaConstraints {
+    pub rpm: QuotaConstraint,
+    pub rpd: QuotaConstraint,
+    pub tpm: QuotaConstraint,
+    pub tpd: QuotaConstraint,
+}
+
 /// Tracking state for a single API key.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct KeyState {
@@ -481,6 +530,8 @@ pub struct KeyState {
     pub total_fail_count: u64,
 
     // ─── Rate tracking ──────────────────────────────────────────────
+    #[serde(default)]
+    pub quota_constraints: QuotaConstraints,
     /// Max requests per minute (None = unlimited).
     #[serde(default)]
     pub rpm_limit: Option<u32>,
@@ -540,6 +591,39 @@ pub struct KeyState {
 }
 
 impl KeyState {
+    /// Recompute the existing effective fields used by all route selectors.
+    /// Keep a non-authoritative default only when no real constraint exists.
+    pub fn refresh_quota_constraints(&mut self) {
+        let (value, source) = self.quota_constraints.rpm.effective();
+        if value.is_some() || self.rpm_limit_source.as_deref() != Some("provider_default") {
+            self.rpm_limit = value;
+            self.rpm_limit_source = source;
+        }
+        let (value, source) = self.quota_constraints.rpd.effective();
+        if value.is_some() || self.rpd_limit_source.as_deref() != Some("provider_default") {
+            self.rpd_limit = value;
+            self.rpd_limit_source = source;
+        }
+        let (value, source) = self.quota_constraints.tpm.effective();
+        if value.is_some() || self.tpm_limit_source.as_deref() != Some("provider_default") {
+            self.tpm_limit = value;
+            self.tpm_limit_source = source;
+        }
+        let (value, source) = self.quota_constraints.tpd.effective();
+        if value.is_some() || self.tpd_limit_source.as_deref() != Some("provider_default") {
+            self.tpd_limit = value;
+            self.tpd_limit_source = source;
+        }
+    }
+
+    pub fn configure_quota_constraints(&mut self, config: &crate::config::KeyConfig) {
+        self.quota_constraints.rpm.configured = config.rpm_limit();
+        self.quota_constraints.rpd.configured = config.rpd_limit();
+        self.quota_constraints.tpm.configured = config.tpm_limit();
+        self.quota_constraints.tpd.configured = config.tpd_limit();
+        self.refresh_quota_constraints();
+    }
+
     /// Check if this key has exceeded any rate limit based on current time.
     pub fn is_rate_limited(&self, now_secs: u64) -> bool {
         let now_day = ((now_secs as i64 + self.daily_reset_offset_secs).max(0) as u64) / 86400;
@@ -629,6 +713,7 @@ impl Clone for KeyState {
             next_probe_at: self.next_probe_at.clone(),
             success_count: self.success_count.clone(),
             total_fail_count: self.total_fail_count.clone(),
+            quota_constraints: self.quota_constraints.clone(),
             rpm_limit: self.rpm_limit.clone(),
             rpd_limit: self.rpd_limit.clone(),
             rpm_limit_source: self.rpm_limit_source.clone(),
@@ -683,6 +768,7 @@ impl KeyState {
             next_probe_at: None,
             success_count: 0,
             total_fail_count: 0,
+            quota_constraints: QuotaConstraints::default(),
             rpm_limit: None,
             rpd_limit: None,
             rpm_limit_source: None,

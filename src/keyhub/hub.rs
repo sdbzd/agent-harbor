@@ -129,7 +129,8 @@ impl KeyHub {
         // the current window's local count or erase its token counters.
         state.rpd_count = state.rpd_count.max(used);
         if let Some(limit) = limit {
-            set_request_limit(&mut state.rpd_limit, &mut state.rpd_limit_source, limit, "official_api");
+            state.quota_constraints.rpd.observe(limit, "official_api");
+            state.refresh_quota_constraints();
         }
         true
     }
@@ -551,37 +552,45 @@ impl KeyHub {
         let Some(state) = keys.iter_mut().find(|state| state.key == key) else {
             return false;
         };
+        // Explicit provider evidence and operator config constrain independently.
+        // Defaults are only a fallback for a known compatible window.
         if let Some(limit) = rpm_limit
-            && window_meaningful
+            && (window_meaningful || source == "response_headers")
         {
-            set_request_limit(
-                &mut state.rpm_limit,
-                &mut state.rpm_limit_source,
-                limit,
-                source,
-            );
+            if matches!(source, "official_api" | "response_headers") {
+                state.quota_constraints.rpm.observe(limit, source);
+            } else if source == "provider_default" && state.rpm_limit.is_none() {
+                set_request_limit(&mut state.rpm_limit, &mut state.rpm_limit_source, limit, source);
+            }
         }
         if let Some(limit) = rpd_limit
-            && window_meaningful
+            && (window_meaningful || source == "response_headers")
         {
-            set_request_limit(
-                &mut state.rpd_limit,
-                &mut state.rpd_limit_source,
-                limit,
-                source,
-            );
+            if matches!(source, "official_api" | "response_headers") {
+                state.quota_constraints.rpd.observe(limit, source);
+            } else if source == "provider_default" && state.rpd_limit.is_none() {
+                set_request_limit(&mut state.rpd_limit, &mut state.rpd_limit_source, limit, source);
+            }
         }
-        // Token limits — only apply if source is "official_api" (authoritative)
         if let Some(limit) = tpm_limit
-            && (source == "official_api" || state.tpm_limit.is_none())
+            && (window_meaningful || source == "response_headers")
         {
-            set_request_limit(&mut state.tpm_limit, &mut state.tpm_limit_source, limit, source);
+            if matches!(source, "official_api" | "response_headers") {
+                state.quota_constraints.tpm.observe(limit, source);
+            } else if source == "provider_default" && state.tpm_limit.is_none() {
+                set_request_limit(&mut state.tpm_limit, &mut state.tpm_limit_source, limit, source);
+            }
         }
         if let Some(limit) = tpd_limit
-            && (source == "official_api" || state.tpd_limit.is_none())
+            && (window_meaningful || source == "response_headers")
         {
-            set_request_limit(&mut state.tpd_limit, &mut state.tpd_limit_source, limit, source);
+            if matches!(source, "official_api" | "response_headers") {
+                state.quota_constraints.tpd.observe(limit, source);
+            } else if source == "provider_default" && state.tpd_limit.is_none() {
+                set_request_limit(&mut state.tpd_limit, &mut state.tpd_limit_source, limit, source);
+            }
         }
+        state.refresh_quota_constraints();
         true
     }
 
@@ -1538,5 +1547,27 @@ mod quota_sync_tests {
         assert_eq!(snapshot[0].1[0].tpd_completion_count, 3);
         assert!(hub.adopt_provider_daily_usage("test", "dummy", Some(20), Some(50)));
         assert_eq!(hub.snapshot()[0].1[0].rpd_count, 20);
+    }
+}
+
+#[cfg(test)]
+mod dual_constraint_sync_tests {
+    use super::*;
+    #[test]
+    fn official_limits_can_tighten_or_relax_without_removing_operator_cap() {
+        let hub = KeyHub::new(RoutingConfig::default());
+        let config: KeyConfig = serde_yaml::from_str("value: dummy\nrpd_limit: 100\ntpm_limit: 100\n").unwrap();
+        hub.register_provider("p", vec![config]);
+        hub.apply_all_limits("p","dummy",None,Some(20),Some(30),None,"official_api");
+        let state = &hub.snapshot()[0].1[0];
+        assert_eq!(state.rpd_limit, Some(20));
+        assert_eq!(state.tpm_limit, Some(30));
+        assert_eq!(state.quota_constraints.rpd.configured, Some(100));
+        assert!(hub.reserve_key_with_tokens("p","dummy",31).is_none());
+        hub.apply_all_limits("p","dummy",None,Some(200),Some(300),None,"official_api");
+        let state = &hub.snapshot()[0].1[0];
+        assert_eq!(state.rpd_limit, Some(100));
+        assert_eq!(state.tpm_limit, Some(100));
+        assert_eq!(state.quota_constraints.tpm.official, Some(300));
     }
 }

@@ -55,14 +55,7 @@ impl KeyPool {
                     .map(str::trim)
                     .filter(|account_id| !account_id.is_empty())
                     .map(str::to_string);
-                state.rpm_limit = key.rpm_limit();
-                state.rpd_limit = key.rpd_limit();
-                state.rpm_limit_source = key.rpm_limit().map(|_| "config".to_string());
-                state.rpd_limit_source = key.rpd_limit().map(|_| "config".to_string());
-                state.tpm_limit = key.tpm_limit();
-                state.tpd_limit = key.tpd_limit();
-                state.tpm_limit_source = state.tpm_limit.map(|_| "config".into());
-                state.tpd_limit_source = state.tpd_limit.map(|_| "config".into());
+                state.configure_quota_constraints(&key);
                 // ⑯ 控制台停用：直接置 Disabled，`acquire_key` 会跳过它。
                 // 停用是运维动作，不是「失败」——不记 fail_count，不参与冷却。
                 // reason 用 `operator_disabled` 与 401 的 `auth_failed` 区分：
@@ -316,32 +309,18 @@ impl KeyPool {
             configured.next_probe_at = saved.next_probe_at;
             configured.success_count = saved.success_count;
             configured.total_fail_count = saved.total_fail_count;
-            if configured.rpm_limit.is_none() && matches!(saved.rpm_limit_source.as_deref(), Some("official_api" | "response_headers" | "provider_default")) {
-                configured.rpm_limit = saved.rpm_limit;
-                configured.rpm_limit_source = saved.rpm_limit_source.clone();
-            }
-            if configured.rpd_limit.is_none() && matches!(saved.rpd_limit_source.as_deref(), Some("official_api" | "response_headers" | "provider_default")) {
-                configured.rpd_limit = saved.rpd_limit;
-                configured.rpd_limit_source = saved.rpd_limit_source.clone();
-            }
-            // A 429 delay does not establish the quota unit, window or scope.
-            // Discard old inferred limits without discarding observed usage.
-            if configured.rpm_limit_source.as_deref() == Some("runtime_429") {
-                configured.rpm_limit = None;
-                configured.rpm_limit_source = None;
-            }
-            if configured.rpd_limit_source.as_deref() == Some("runtime_429") {
-                configured.rpd_limit = None;
-                configured.rpd_limit_source = None;
-            }
-            if configured.tpm_limit.is_none() && matches!(saved.tpm_limit_source.as_deref(), Some("official_api" | "response_headers")) {
-                configured.tpm_limit = saved.tpm_limit;
-                configured.tpm_limit_source = saved.tpm_limit_source.clone();
-            }
-            if configured.tpd_limit.is_none() && matches!(saved.tpd_limit_source.as_deref(), Some("official_api" | "response_headers")) {
-                configured.tpd_limit = saved.tpd_limit;
-                configured.tpd_limit_source = saved.tpd_limit_source.clone();
-            }
+            // Retain only explicit, separately recorded upstream evidence.
+            // Legacy single-source values may have come from ambiguous headers
+            // or inferred unit conversions, so require fresh sync for those.
+            configured.quota_constraints.rpm.official = saved.quota_constraints.rpm.official;
+            configured.quota_constraints.rpm.response_header = saved.quota_constraints.rpm.response_header;
+            configured.quota_constraints.rpd.official = saved.quota_constraints.rpd.official;
+            configured.quota_constraints.rpd.response_header = saved.quota_constraints.rpd.response_header;
+            configured.quota_constraints.tpm.official = saved.quota_constraints.tpm.official;
+            configured.quota_constraints.tpm.response_header = saved.quota_constraints.tpm.response_header;
+            configured.quota_constraints.tpd.official = saved.quota_constraints.tpd.official;
+            configured.quota_constraints.tpd.response_header = saved.quota_constraints.tpd.response_header;
+            configured.refresh_quota_constraints();
             configured.rpm_count = saved.rpm_count;
             configured.rpd_count = saved.rpd_count;
             configured.tpm_prompt_count = saved.tpm_prompt_count;
@@ -678,35 +657,7 @@ impl KeyPool {
                     .map(str::trim)
                     .filter(|account_id| !account_id.is_empty())
                     .map(str::to_string);
-                // Explicit config wins. A key-list-only reload must not erase learned limits.
-                if let Some(limit) = new_key_config.rpm_limit() {
-                    updated_key.rpm_limit = Some(limit);
-                    updated_key.rpm_limit_source = Some("config".into());
-                } else if updated_key.rpm_limit_source.as_deref() == Some("config") {
-                    updated_key.rpm_limit = None;
-                    updated_key.rpm_limit_source = None;
-                }
-                if let Some(limit) = new_key_config.rpd_limit() {
-                    updated_key.rpd_limit = Some(limit);
-                    updated_key.rpd_limit_source = Some("config".into());
-                } else if updated_key.rpd_limit_source.as_deref() == Some("config") {
-                    updated_key.rpd_limit = None;
-                    updated_key.rpd_limit_source = None;
-                }
-                if let Some(limit) = new_key_config.tpm_limit() {
-                    updated_key.tpm_limit = Some(limit);
-                    updated_key.tpm_limit_source = Some("config".into());
-                } else if updated_key.tpm_limit_source.as_deref() == Some("config") {
-                    updated_key.tpm_limit = None;
-                    updated_key.tpm_limit_source = None;
-                }
-                if let Some(limit) = new_key_config.tpd_limit() {
-                    updated_key.tpd_limit = Some(limit);
-                    updated_key.tpd_limit_source = Some("config".into());
-                } else if updated_key.tpd_limit_source.as_deref() == Some("config") {
-                    updated_key.tpd_limit = None;
-                    updated_key.tpd_limit_source = None;
-                }
+                updated_key.configure_quota_constraints(new_key_config);
                 // Changing the reset offset should not immediately erase quota history.
                 // New offsets apply at restart; existing in-flight/window state is retained here.
                 // ⑯ 控制台开关：停用 → Disabled；解除 → 从 operator_disabled 回 Available。
@@ -740,14 +691,7 @@ impl KeyPool {
                     .map(str::trim)
                     .filter(|account_id| !account_id.is_empty())
                     .map(str::to_string);
-                state.rpm_limit = key_config.rpm_limit();
-                state.rpd_limit = key_config.rpd_limit();
-                state.tpm_limit = key_config.tpm_limit();
-                state.tpd_limit = key_config.tpd_limit();
-                state.tpm_limit_source = state.tpm_limit.map(|_| "config".into());
-                state.tpd_limit_source = state.tpd_limit.map(|_| "config".into());
-                state.rpm_limit_source = key_config.rpm_limit().map(|_| "config".to_string());
-                state.rpd_limit_source = key_config.rpd_limit().map(|_| "config".to_string());
+                state.configure_quota_constraints(&key_config);
                 // ⑯ 控制台停用（新 key 首次出现）
                 if key_config.disabled() {
                     state.status = KeyStatus::Disabled;
@@ -1287,6 +1231,7 @@ impl KeyPool {
                     next_probe_at: k.next_probe_at,
                     success_count: k.success_count,
                     total_fail_count: k.total_fail_count,
+                quota_constraints: k.quota_constraints.clone(),
                 rpm_limit: k.rpm_limit,
                 rpd_limit: k.rpd_limit,
                 rpm_limit_source: k.rpm_limit_source.clone(),
@@ -1367,6 +1312,7 @@ impl KeyPool {
             next_probe_at: key.next_probe_at,
             success_count: key.success_count,
             total_fail_count: key.total_fail_count,
+            quota_constraints: key.quota_constraints.clone(),
             rpm_limit: key.rpm_limit,
             rpd_limit: key.rpd_limit,
             rpm_limit_source: key.rpm_limit_source.clone(),
@@ -1402,41 +1348,21 @@ impl KeyPool {
         };
         let now = chrono::Utc::now().timestamp() as u64;
         k.reset_rate_windows(now);
-        // If provider tells us the absolute limit, tighten to it
-        if let Some(limit) = limits.rpm_limit
-            && can_observed_limit_update(&k.rpm_limit_source)
-        {
-            tighten_observed_limit(&mut k.rpm_limit, limit);
-            if k.rpm_limit.is_some() {
-                k.rpm_limit_source = Some("response_headers".to_string());
-            }
+        // The shared parser admits explicit units/windows only. No remaining
+        // counter or retry delay is converted into a hard cap.
+        if let Some(limit) = limits.rpm_limit {
+            k.quota_constraints.rpm.observe(limit, "response_headers");
         }
-        // Token limits
-        if let Some(limit) = limits.tpm_limit
-            && limit > 0
-            && can_observed_limit_update(&k.tpm_limit_source)
-        {
-            tighten_observed_limit(&mut k.tpm_limit, limit);
-            k.tpm_limit_source = Some("response_headers".into());
+        if let Some(limit) = limits.rpd_limit {
+            k.quota_constraints.rpd.observe(limit, "response_headers");
         }
-        // Remaining allowance is not an absolute limit: requests may have been
-        // made elsewhere, and provider windows need not match local windows.
-        // Never derive RPD from RPM or TPM from remaining token counts.
-        if let Some(limit) = limits.rpd_limit
-            && can_observed_limit_update(&k.rpd_limit_source)
-        {
-            tighten_observed_limit(&mut k.rpd_limit, limit);
-            if k.rpd_limit.is_some() {
-                k.rpd_limit_source = Some("response_headers".to_string());
-            }
+        if let Some(limit) = limits.tpm_limit {
+            k.quota_constraints.tpm.observe(limit, "response_headers");
         }
-        if let Some(limit) = limits.tpd_limit
-            && limit > 0
-            && can_observed_limit_update(&k.tpd_limit_source)
-        {
-            tighten_observed_limit(&mut k.tpd_limit, limit);
-            k.tpd_limit_source = Some("response_headers".into());
+        if let Some(limit) = limits.tpd_limit {
+            k.quota_constraints.tpd.observe(limit, "response_headers");
         }
+        k.refresh_quota_constraints();
 
         tracing::debug!(
             provider = %self.provider_name,
@@ -1581,16 +1507,20 @@ mod state_precedence_tests {
     }
 
     #[test]
-    fn response_headers_do_not_overwrite_configured_token_caps() {
+    fn response_headers_constrain_without_overwriting_configured_token_caps() {
         let config: KeyConfig = serde_yaml::from_str("value: dummy\ntpm_limit: 100\ntpd_limit: 1000\n").unwrap();
         let pool = KeyPool::new("test", vec![config], RoutingConfig::default());
         pool.update_observed_limits("dummy", &crate::providers::traits::RateLimitInfo {
             tpm_limit: Some(20), tpd_limit: Some(200), ..Default::default()
         });
         let snapshot = pool.snapshot();
-        assert_eq!(snapshot[0].tpm_limit, Some(100));
-        assert_eq!(snapshot[0].tpd_limit, Some(1000));
-        assert_eq!(snapshot[0].tpm_limit_source.as_deref(), Some("config"));
+        assert_eq!(snapshot[0].tpm_limit, Some(20));
+        assert_eq!(snapshot[0].tpd_limit, Some(200));
+        assert_eq!(snapshot[0].tpm_limit_source.as_deref(), Some("response_headers"));
+        assert_eq!(snapshot[0].quota_constraints.tpm.configured, Some(100));
+        assert_eq!(snapshot[0].quota_constraints.tpd.configured, Some(1000));
+        assert!(pool.reserve_key_with_tokens("dummy", 21).is_none());
+        assert!(pool.reserve_key_with_tokens("dummy", 20).is_some());
     }
 }
 
@@ -1654,5 +1584,31 @@ mod durable_admission_tests {
         assert_eq!(state.tpd_prompt_count, 10);
         assert_eq!(state.tpd_completion_count, 3);
         assert_eq!(state.recovered_tpd_hold, 0);
+    }
+}
+
+#[cfg(test)]
+mod dual_limit_tests {
+    use super::*;
+    fn config(limit: u32) -> KeyConfig {
+        serde_yaml::from_str(&format!("value: dummy\ntpm_limit: {limit}\n")).unwrap()
+    }
+
+    #[test]
+    fn reload_and_restart_keep_upstream_constraint_separate() {
+        let pool = KeyPool::new("p", vec![config(100)], RoutingConfig::default());
+        pool.update_observed_limits("dummy", &crate::providers::traits::RateLimitInfo {
+            tpm_limit: Some(30), ..Default::default()
+        });
+        pool.update_keys(vec![config(10)]);
+        assert_eq!(pool.snapshot()[0].tpm_limit, Some(10));
+        pool.update_keys(vec![config(200)]);
+        assert_eq!(pool.snapshot()[0].tpm_limit, Some(30));
+        let saved = pool.snapshot();
+        let restarted = KeyPool::new("p", vec![KeyConfig::from("dummy")], RoutingConfig::default());
+        restarted.restore_states(&saved);
+        assert_eq!(restarted.snapshot()[0].tpm_limit, Some(30));
+        assert_eq!(restarted.snapshot()[0].quota_constraints.tpm.configured, None);
+        assert!(restarted.reserve_key_with_tokens("dummy",31).is_none());
     }
 }

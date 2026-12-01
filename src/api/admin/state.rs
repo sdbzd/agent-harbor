@@ -389,10 +389,10 @@ pub async fn admin_keys(State(state): State<AppState>) -> Json<serde_json::Value
                     "pending_estimated_tokens": state.keyhub.pending_tokens_for_key_id(&provider_name, &k.key_id),
                     "models": k.models,
                     "rate_limits": {
-                        "rpm": { "limit": k.rpm_limit, "used": rpm_used, "percent": rpm_pct, "source": k.rpm_limit_source.clone() },
-                        "rpd": { "limit": k.rpd_limit, "used": rpd_used, "percent": rpd_pct, "source": k.rpd_limit_source.clone() },
-                        "tpm": { "limit": k.tpm_limit, "used": tpm_used, "percent": tpm_pct, "source": k.tpm_limit_source.clone() },
-                        "tpd": { "limit": k.tpd_limit, "used": tpd_used, "percent": tpd_pct, "source": k.tpd_limit_source.clone() },
+                        "rpm": { "configured_limit": k.quota_constraints.rpm.configured, "official_limit": k.quota_constraints.rpm.official, "header_limit": k.quota_constraints.rpm.response_header, "limit": k.rpm_limit, "used": rpm_used, "percent": rpm_pct, "source": k.rpm_limit_source.clone() },
+                        "rpd": { "configured_limit": k.quota_constraints.rpd.configured, "official_limit": k.quota_constraints.rpd.official, "header_limit": k.quota_constraints.rpd.response_header, "limit": k.rpd_limit, "used": rpd_used, "percent": rpd_pct, "source": k.rpd_limit_source.clone() },
+                        "tpm": { "configured_limit": k.quota_constraints.tpm.configured, "official_limit": k.quota_constraints.tpm.official, "header_limit": k.quota_constraints.tpm.response_header, "limit": k.tpm_limit, "used": tpm_used, "percent": tpm_pct, "source": k.tpm_limit_source.clone() },
+                        "tpd": { "configured_limit": k.quota_constraints.tpd.configured, "official_limit": k.quota_constraints.tpd.official, "header_limit": k.quota_constraints.tpd.response_header, "limit": k.tpd_limit, "used": tpd_used, "percent": tpd_pct, "source": k.tpd_limit_source.clone() },
                     },
                     "rate_usage": key_rate_usage_json(&k),
                 })
@@ -502,6 +502,13 @@ pub(crate) fn key_rate_usage_json(k: &crate::models::KeyState) -> serde_json::Va
                     "tpd" => k.recovered_tpd_hold,
                     _ => 0,
                 }} else { 0 },
+                "constraint_evidence": match name {
+                    "rpm" => Some(&k.quota_constraints.rpm),
+                    "rpd" => Some(&k.quota_constraints.rpd),
+                    "tpm" => Some(&k.quota_constraints.tpm),
+                    "tpd" => Some(&k.quota_constraints.tpd),
+                    _ => None,
+                },
                 "limit_source": match name {
                     "rpm" => k.rpm_limit_source.as_deref(),
                     "rpd" => k.rpd_limit_source.as_deref(),

@@ -163,3 +163,16 @@ need reconciliation, and concurrent gateway processes sharing a DB are not
 supported. Normal cancellation remains based on observed usage; unobserved
 tokens cannot be recovered exactly. Full crash-process integration tests,
 multi-process exclusion and async writer isolation remain release gates.
+
+### Independent configured and upstream caps
+
+All four quota axes now carry separate configured, official API and explicitly
+named response-header limits. The legacy limit field is the effective minimum.
+Fresh official data supersedes older header evidence on the same axis; header
+observations tighten conservatively. Missing and ambiguous values do not create
+caps; zero-valued generic upstream limits remain untrusted. Configuration reload
+and restart preserve the independent evidence, not the previous configured cap.
+Legacy single-source inferred limits require a fresh observation. The admin API
+exposes both sources and the effective cap. This assumes aligned scope/window;
+shared upstream pools and header expiration remain separate validation gates.
+No SQLite schema change. Regression tests added; CI pending.
