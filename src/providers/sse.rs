@@ -79,18 +79,77 @@ fn meaningful(value: &Value) -> bool {
     })
 }
 
-/// Drop comments/heartbeats, buffer role-only/usage-only preamble until actual
-/// output, re-encode JSON as one complete SSE event per item, and reject EOF
-/// without [DONE]. This intentionally fails closed for nonconforming providers.
-/// The terminal marker is emitted only after it has been received upstream.
+/// A clean EOF after explicit finish reasons for all observed choices is also
+/// a valid completion, even when an OpenAI-compatible upstream omits [DONE].
+/// No terminal event is synthesized for a transport error or ambiguous EOF.
+fn terminal_reason(value: &Value) -> bool {
+    matches!(value.as_str(), Some("stop" | "length" | "tool_calls" | "function_call"
+        | "content_filter" | "end_turn" | "max_tokens" | "stop_sequence"))
+}
+
+#[derive(Default)]
+struct CompletionEvidence {
+    choices: std::collections::BTreeMap<i64, bool>,
+    tool_arguments: std::collections::BTreeMap<(i64, i64), String>,
+    tool_bytes: usize,
+}
+
+impl CompletionEvidence {
+    fn observe(&mut self, value: &Value) -> Result<(), GatewayError> {
+        if let Some(choices) = value.get("choices").and_then(Value::as_array) {
+            for (position, choice) in choices.iter().enumerate() {
+                let index = choice.get("index").and_then(Value::as_i64).unwrap_or(position as i64);
+                if self.choices.len() >= 4096 && !self.choices.contains_key(&index) {
+                    return Err(protocol_error("too many choices"));
+                }
+                let finished = self.choices.entry(index).or_insert(false);
+                // A nonempty delta after a finish event invalidates that earlier evidence.
+                if meaningful(&serde_json::json!({"choices": [choice]})) {
+                    *finished = choice.get("finish_reason").is_some_and(terminal_reason);
+                }
+                if let Some(calls) = choice.pointer("/delta/tool_calls").and_then(Value::as_array) {
+                    for (position, call) in calls.iter().enumerate() {
+                        let call_index = call.get("index").and_then(Value::as_i64).unwrap_or(position as i64);
+                        self.add_tool((index, call_index), call.pointer("/function/arguments").and_then(Value::as_str))?;
+                    }
+                }
+                if let Some(call) = choice.pointer("/delta/function_call").filter(|v| v.is_object()) {
+                    self.add_tool((index, i64::MIN), call.get("arguments").and_then(Value::as_str))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn add_tool(&mut self, id: (i64, i64), fragment: Option<&str>) -> Result<(), GatewayError> {
+        let fragment = fragment.unwrap_or_default();
+        self.tool_bytes = self.tool_bytes.saturating_add(fragment.len());
+        if self.tool_bytes > MAX_EVENT_BYTES || self.tool_arguments.len() >= 4096 && !self.tool_arguments.contains_key(&id) {
+            return Err(protocol_error("tool call accumulation exceeds limit"));
+        }
+        self.tool_arguments.entry(id).or_default().push_str(fragment);
+        Ok(())
+    }
+
+    fn valid_explicit_done(&self) -> bool {
+        self.tool_arguments.values().all(|args| args.trim().is_empty() || serde_json::from_str::<Value>(args).is_ok())
+    }
+
+    fn valid_clean_eof(&self) -> bool {
+        !self.choices.is_empty() && self.choices.values().all(|finished| *finished)
+            && self.tool_arguments.values().all(|args| serde_json::from_str::<Value>(args).is_ok_and(|v| v.is_object()))
+    }
+}
+
+/// Reframe upstream events and normalize verified completion to [DONE].
+/// Missing [DONE] alone is not an error when clean EOF and finish evidence agree.
 pub(crate) fn normalize(mut input: StreamResponse) -> StreamResponse {
     Box::pin(async_stream::stream! {
         let mut decoder = Decoder::default();
         let mut preamble = Vec::<Bytes>::new();
         let mut preamble_bytes = 0usize;
         let mut committed = false;
-        let mut tool_arguments = std::collections::BTreeMap::<(i64, i64), String>::new();
-        let mut tool_bytes = 0usize;
+        let mut evidence = CompletionEvidence::default();
         while let Some(chunk) = input.next().await {
             let chunk = match chunk { Ok(chunk) => chunk, Err(error) => { yield Err(error); return; } };
             for byte in chunk.iter().copied() {
@@ -106,7 +165,7 @@ pub(crate) fn normalize(mut input: StreamResponse) -> StreamResponse {
                         yield Err(protocol_error("terminal marker before useful output"));
                         return;
                     }
-                    if tool_arguments.values().any(|args| !args.trim().is_empty() && serde_json::from_str::<Value>(args).is_err()) {
+                    if !evidence.valid_explicit_done() {
                         yield Err(protocol_error("incomplete tool call arguments"));
                         return;
                     }
@@ -125,24 +184,7 @@ pub(crate) fn normalize(mut input: StreamResponse) -> StreamResponse {
                     yield Err(protocol_error("missing choices or usage"));
                     return;
                 }
-                if let Some(choices) = value.get("choices").and_then(Value::as_array) {
-                    for (position, choice) in choices.iter().enumerate() {
-                        let choice_index = choice.get("index").and_then(Value::as_i64).unwrap_or(position as i64);
-                        if let Some(calls) = choice.pointer("/delta/tool_calls").and_then(Value::as_array) {
-                            for (position, call) in calls.iter().enumerate() {
-                                let call_index = call.get("index").and_then(Value::as_i64).unwrap_or(position as i64);
-                                if let Some(fragment) = call.pointer("/function/arguments").and_then(Value::as_str) {
-                                    tool_bytes = tool_bytes.saturating_add(fragment.len());
-                                    if tool_bytes > MAX_EVENT_BYTES || tool_arguments.len() >= 4096 && !tool_arguments.contains_key(&(choice_index, call_index)) {
-                                        yield Err(protocol_error("tool call accumulation exceeds limit"));
-                                        return;
-                                    }
-                                    tool_arguments.entry((choice_index, call_index)).or_default().push_str(fragment);
-                                }
-                            }
-                        }
-                    }
-                }
+                if let Err(error) = evidence.observe(&value) { yield Err(error); return; }
                 let frame = Bytes::from(format!("data: {value}\n\n"));
                 if !committed {
                     preamble_bytes = preamble_bytes.saturating_add(frame.len());
@@ -161,7 +203,13 @@ pub(crate) fn normalize(mut input: StreamResponse) -> StreamResponse {
                 }
             }
         }
-        yield Err(protocol_error("EOF before terminal marker"));
+        if committed && decoder.line.is_empty() && !decoder.has_data && decoder.event.is_empty()
+            && evidence.valid_clean_eof() {
+            tracing::debug!("Upstream omitted [DONE]; normalized clean EOF after finish_reason");
+            yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+        } else {
+            yield Err(protocol_error("EOF without completion evidence"));
+        }
     })
 }
 
@@ -188,13 +236,54 @@ mod tests {
         assert!(output[0].is_err());
     }
     #[tokio::test]
-    async fn missing_done_is_failure() {
+    async fn eof_without_completion_evidence_is_failure() {
         let data = Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n");
         let output: Vec<_> = normalize(source(vec![data])).collect().await;
         assert_eq!(output.len(), 2);
         assert!(output[0].is_ok());
         assert!(output[1].is_err());
     }
+    #[tokio::test]
+    async fn clean_eof_after_finish_reason_is_normalized() {
+        let data = Bytes::from_static(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1}}\n\n");
+        let output: Vec<_> = normalize(source(vec![data])).collect().await;
+        assert_eq!(output.len(), 4);
+        assert!(output.iter().all(Result::is_ok));
+        assert_eq!(output.last().unwrap().as_ref().unwrap().as_ref(), b"data: [DONE]\n\n");
+    }
+
+    #[tokio::test]
+    async fn unfinished_choice_or_partial_frame_is_not_success() {
+        for input in [
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"},{\"index\":1,\"delta\":{\"content\":\"b\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\ndata: {",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n",
+        ] {
+            let output: Vec<_> = normalize(source(vec![Bytes::copy_from_slice(input.as_bytes())])).collect().await;
+            assert!(output.last().unwrap().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_error_after_finish_reason_is_not_success() {
+        let input: StreamResponse = Box::pin(futures::stream::iter(vec![
+            Ok(Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n")),
+            Err(GatewayError::Timeout("test transport failure".into())),
+        ]));
+        let output: Vec<_> = normalize(input).collect().await;
+        assert!(output.last().unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn inferred_tool_completion_requires_complete_arguments() {
+        for (args, valid) in [("{}", true), ("{", false), ("", false)] {
+            let value = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"test","arguments":args}}]},"finish_reason":"tool_calls"}]});
+            let data = Bytes::from(format!("data: {value}\n\n"));
+            let output: Vec<_> = normalize(source(vec![data])).collect().await;
+            assert_eq!(output.last().unwrap().is_ok(), valid);
+        }
+    }
+
     #[tokio::test]
     async fn multiline_json_and_done_in_single_chunk() {
         let data = Bytes::from_static(b"data: {\"choices\":\n data: ignored\n");
