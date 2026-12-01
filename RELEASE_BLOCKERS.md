@@ -75,3 +75,12 @@ Relay outcome means the event was queued, not acknowledged by the client.
 CI and real workload replay are required. Adaptive admission, global
 cross-model deadlines, stale outcome epochs and model-concurrency semantics
 remain separate release gates.
+
+Additional diagnostics: an attempt_ledger INFO event is independent of SQLite,
+and adaptive stream breaker identifiers use the same provider/model/fingerprint
+format as ordinary routing. Explicit model concurrency errors are treated as
+model/deployment capacity signals instead of whole-key quota exhaustion;
+unknown limit_source values alone are not evidence of a shared cap. The exact
+upstream scope and Retry-After handling still need live validation. Existing
+local legacy breaker snapshots may contain historical credential-bearing
+identifiers: do not upload unredacted state files or old raw logs.

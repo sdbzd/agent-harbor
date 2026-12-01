@@ -87,6 +87,7 @@ pub async fn chat_completions(
             tracing::info!(
                 request_id = %request_id,
                 stage = "request_complete",
+                outcome = if is_stream { "stream_accepted" } else { "nonstream_success" },
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 stream = is_stream,
                 "Chat completion request accepted"

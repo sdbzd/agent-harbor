@@ -84,6 +84,14 @@ pub(crate) fn record_request_attempt(
     cooldown_seconds: Option<i64>,
     fallback: bool,
 ) {
+    // Keep the diagnostic event even when the optional SQLite store is down.
+    tracing::info!(
+        request_id, attempt_index, provider, model,
+        key_id = %key_fingerprint(api_key),
+        stage = "attempt_ledger", success, error_category,
+        http_status = ?http_status, cooldown_seconds = ?cooldown_seconds, fallback,
+        "Upstream attempt accounting"
+    );
     let Some(meta) = model_meta else {
         return;
     };

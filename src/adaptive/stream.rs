@@ -590,9 +590,12 @@ pub async fn chat_stream(
         let provider_name = selection.provider.clone();
         let route_model = selection.model.clone();
         let api_key = selection.api_key.clone();
-        let provider_cb_key = format!("{provider_name}:{route_model}");
-        let key_cb_key = format!("{provider_name}:{api_key}");
+        let provider_cb_key = format!("{provider_name}::{route_model}");
+        let key_cb_key = format!("{provider_name}::{route_model}::{}", crate::keyhub::key_fingerprint(&api_key));
         let stream_request_id = request_id.clone();
+        tracing::info!(request_id = %request_id, provider = %provider_name, model = %route_model,
+            key_id = %crate::keyhub::key_fingerprint(&api_key), stage = "stream_commit",
+            first_usable_buffer_ms = latency_ms, route = "adaptive", "Adaptive stream committed");
         // A1（2026-11-16）：prompt 估算——上游流没回 usage 时补账用。
         let prompt_token_estimate = crate::models::estimate_message_tokens(&request.messages);
         // ⑤ 流中停滞判定窗口（config 可配，缺省 90s，中文注释见 RoutingConfig）
@@ -658,6 +661,11 @@ pub async fn chat_stream(
                     keyhub.report_reserved_success(
                         &provider_name, &api_key, final_prompt, final_completion,
                     );
+                    tracing::info!(request_id = %stream_request_id, provider = %provider_name, model = %route_model,
+                        key_id = %crate::keyhub::key_fingerprint(&api_key), stage = "attempt_end", outcome = "success",
+                        elapsed_ms = started.elapsed().as_millis() as u64, prompt_tokens = ?final_prompt,
+                        completion_tokens = ?final_completion, tokens_reported = reported, route = "adaptive",
+                        "Adaptive stream completed");
                     yield Ok(bytes::Bytes::from_static(b"data: [DONE]\n\n"));
                     break;
                 };
@@ -740,8 +748,8 @@ pub(super) fn report_stream_failure(
         &state.model_meta,
         &state.route_learning,
         &state.disabled_models,
-        &format!("{}:{}", selection.provider, selection.model),
-        &format!("{}:{}", selection.provider, selection.api_key),
+        &format!("{}::{}", selection.provider, selection.model),
+        &format!("{}::{}::{}", selection.provider, selection.model, crate::keyhub::key_fingerprint(&selection.api_key)),
         &selection.provider,
         &selection.api_key,
         &selection.model,

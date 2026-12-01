@@ -242,7 +242,7 @@ pub fn is_upstream_shared_rate_limit(body_lower: &str) -> bool {
     body_lower.contains("upstream_provider_shared_pool")
         || body_lower.contains("shared_pool")
         || body_lower.contains("shared pool")
-        || body_lower.contains("limit_source")
+        || body_lower.contains("model_concurrency_rate_limit_exceeded")
         || body_lower.contains("rate-limited upstream")
 }
 
@@ -857,5 +857,22 @@ mod tests {
         headers.insert("x-ratelimit-reset", future_ts.to_string().parse().unwrap());
         let ra = extract_retry_after(&headers);
         assert_eq!(ra, Some(120));
+    }
+}
+#[cfg(test)]
+mod concurrency_scope_regression {
+    use super::*;
+    #[test]
+    fn explicit_model_capacity_is_not_a_key_quota() {
+        let kind = classify_error(429, &reqwest::header::HeaderMap::new(),
+            "model_concurrency_rate_limit_exceeded: Model is at capacity");
+        assert_eq!(kind, ErrorKind::UpstreamSharedRateLimit);
+        assert!(!kind.penalizes_key());
+    }
+    #[test]
+    fn arbitrary_limit_source_does_not_prove_shared_capacity() {
+        let kind = classify_error(429, &reqwest::header::HeaderMap::new(),
+            r#"{"limit_source":"key"}"#);
+        assert_eq!(kind, ErrorKind::RateLimitTransient);
     }
 }
