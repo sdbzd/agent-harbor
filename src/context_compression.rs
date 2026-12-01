@@ -15,6 +15,29 @@
 use crate::models::{ChatCompletionRequest, ChatMessage};
 use std::sync::Arc;
 use tokio::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+static COMPRESSED: AtomicU64 = AtomicU64::new(0);
+static ORIGINAL_CHARS: AtomicU64 = AtomicU64::new(0);
+static SAVED_CHARS: AtomicU64 = AtomicU64::new(0);
+static TOTAL_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Process-local observations, never exact tokenizer or upstream billing totals.
+pub fn metrics_snapshot() -> serde_json::Value {
+    let original = ORIGINAL_CHARS.load(Ordering::Relaxed);
+    let saved = SAVED_CHARS.load(Ordering::Relaxed);
+    serde_json::json!({
+        "scope": "since_process_start",
+        "attempts": ATTEMPTS.load(Ordering::Relaxed),
+        "compressed_blocks": COMPRESSED.load(Ordering::Relaxed),
+        "original_chars_compressed_blocks": original,
+        "saved_chars": saved,
+        "estimated_saved_tokens_chars_div_4": saved / 4,
+        "saved_percent": if original > 0 { Some(100.0 * saved as f64 / original as f64) } else { None },
+        "total_completed_attempt_ms": TOTAL_MS.load(Ordering::Relaxed),
+    })
+}
 
 /// 内容分类结果：决定喂给 rtk 哪个子命令。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,12 +197,18 @@ pub async fn compress_request(
         }
         let before = text.chars().count();
         attempted += 1;
+        ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        let started = std::time::Instant::now();
         let compressed = compress_text(cfg_command, text, timeout_secs).await;
+        TOTAL_MS.fetch_add(started.elapsed().as_millis().min(u64::MAX as u128) as u64, Ordering::Relaxed);
         let after = compressed.chars().count();
         if after < before {
             before_total += before;
             after_total += after;
             replaced += 1;
+            ORIGINAL_CHARS.fetch_add(before as u64, Ordering::Relaxed);
+            SAVED_CHARS.fetch_add((before - after) as u64, Ordering::Relaxed);
+            COMPRESSED.fetch_add(1, Ordering::Relaxed);
             msg.content = serde_json::Value::String(compressed);
         }
     }

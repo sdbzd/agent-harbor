@@ -195,6 +195,10 @@ pub async fn admin_status(State(state): State<AppState>) -> Json<serde_json::Val
         "exhausted_count": exhausted,
         "total_providers": health_states.len(),
         "routing_strategy": format!("{:?}", state.config.load().routing.strategy),
+        "context_compression": {
+            "enabled": state.config.load().context_compression.enabled,
+            "metrics": crate::context_compression::metrics_snapshot(),
+        },
     }))
 }
 

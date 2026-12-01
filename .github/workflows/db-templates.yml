@@ -14,6 +14,7 @@ permissions:
 concurrency:
   group: database-template-generation
   cancel-in-progress: true
+# Generated files are committed only after the schema and emptiness checks.
 jobs:
   generate:
     if: github.ref == 'refs/heads/main' && github.repository == 'sdbzd/agent-harbor'

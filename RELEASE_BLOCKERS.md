@@ -35,3 +35,15 @@ Keys are manually configured by the operator. A key is the default local schedul
 5. Only then publish a stable tag and checksummed binaries.
 
 No real upstream credentials are required for public CI. Free quotas remain finite; local inference is an optional permitted fallback.
+
+## Quota and compression observability (2026-12-01)
+
+RTK is integrated into ordinary and adaptive routes. The dashboard displays
+process-local compression counters, estimated token savings, per-key fixed-window
+usage, configured/observed limit sources, and next-retry countdowns with
+provenance. Missing or ambiguous quota fields remain unknown. This is not
+a verified provider account balance, a true sliding 60-second throughput
+measurement, or a guaranteed reset time. Persistent RTK counters, exact
+tokenizer estimates, streaming header capture, provider-specific rate parsing,
+TTFT and output token/s remain open. Legacy saved values without trustworthy
+provenance must not be treated as verified upstream caps.
