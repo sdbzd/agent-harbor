@@ -212,12 +212,27 @@ pub async fn chat(
     let attempt_count = selections.len();
     // 质量闸门配置：热加载，一次请求只读一次。
     let quality_config = state.config.load().routing.quality_guard;
+    let mut failed_deployments = std::collections::HashSet::new();
     for (attempt_index, selection) in selections.into_iter().enumerate() {
+        let deployment = (selection.provider.clone(), selection.model.clone());
+        if failed_deployments.contains(&deployment) { continue; }
         if !budget.available() {
             return Err(last_error.unwrap_or_else(|| budget.error()));
         }
         let Some(provider) = state.providers.get(&selection.provider) else {
             last_error = Some(GatewayError::ProviderNotFound(selection.provider));
+            continue;
+        };
+        let provider_cb_key = format!("{}::{}", selection.provider, selection.model);
+        let key_cb_key = format!("{}::{}::{}", selection.provider, selection.model, key_fingerprint(&selection.api_key));
+        let provider_cb = state.circuit_breaker_registry.get_or_create(&provider_cb_key);
+        let key_cb = state.circuit_breaker_registry.get_or_create(&key_cb_key);
+        let Some(provider_probe) = provider_cb.acquire() else {
+            last_error = Some(GatewayError::CircuitOpen { circuit: provider_cb_key, retry_after_seconds: provider_cb.cooldown_remaining_secs() });
+            continue;
+        };
+        let Some(key_probe) = key_cb.acquire() else {
+            last_error = Some(GatewayError::CircuitOpen { circuit: key_cb_key, retry_after_seconds: key_cb.cooldown_remaining_secs() });
             continue;
         };
         let Some(_in_flight_guard) = state.keyhub.reserve_key_guard(&selection.provider, &selection.api_key) else {
@@ -364,6 +379,8 @@ pub async fn chat(
                     None,
                     false,
                 );
+                provider_probe.success();
+                key_probe.success();
                 return Ok(response);
             }
             Err(error) => {
@@ -379,6 +396,7 @@ pub async fn chat(
                     started,
                 )
                 .await;
+                if skip_sibling_deployment(&error) { failed_deployments.insert(deployment.clone()); }
                 last_error = Some(error);
             }
         }
@@ -395,4 +413,10 @@ pub fn select_model(
         .into_iter()
         .next()
         .ok_or_else(|| GatewayError::ModelNotFound(request.model.clone()))
+}
+
+fn skip_sibling_deployment(error: &GatewayError) -> bool {
+    use crate::error_classifier::{classify_error, ErrorKind};
+    matches!(classify_error(error.http_status(), &reqwest::header::HeaderMap::new(), &error.to_string()),
+        ErrorKind::Timeout | ErrorKind::ConnectionError | ErrorKind::ServerError | ErrorKind::UpstreamSharedRateLimit)
 }

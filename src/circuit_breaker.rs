@@ -111,6 +111,13 @@ pub struct CircuitBreaker {
 pub(crate) struct ProbePermit {
     breaker: Arc<CircuitBreaker>,
     epoch: Option<u64>,
+    admitted_epoch: u64,
+}
+impl ProbePermit {
+    /// Old responses must not close a newer circuit or clear its failures.
+    pub(crate) fn success(&self) {
+        self.breaker.success_in_epoch(Some(self.admitted_epoch));
+    }
 }
 
 impl Drop for ProbePermit {
@@ -156,7 +163,7 @@ impl CircuitBreaker {
             self.half_open_requests.fetch_add(1, Ordering::Relaxed);
             Some(self.probe_epoch.load(Ordering::Relaxed))
         } else { None };
-        Some(ProbePermit { breaker: self.clone(), epoch })
+        Some(ProbePermit { breaker: self.clone(), epoch, admitted_epoch: self.probe_epoch.load(Ordering::Relaxed) })
     }
 
     pub fn new(name: impl Into<String>, config: CircuitBreakerConfig) -> Self {
@@ -263,27 +270,25 @@ impl CircuitBreaker {
 
     /// Record a successful request.
     pub fn record_success(&self) {
-        let state = *self.state.read();
+        self.success_in_epoch(None);
+    }
 
-        match state {
-            CircuitState::Closed => {
-                self.failure_count.store(0, Ordering::Relaxed);
-            }
+    fn success_in_epoch(&self, expected: Option<u64>) {
+        let mut state = self.state.write();
+        if expected.is_some_and(|epoch| epoch != self.probe_epoch.load(Ordering::Relaxed)) { return; }
+        match *state {
+            CircuitState::Closed => self.failure_count.store(0, Ordering::Relaxed),
             CircuitState::HalfOpen => {
                 let successes = self.success_count.fetch_add(1, Ordering::Relaxed) + 1;
                 if successes >= self.config.success_threshold {
-                    let mut state_write = self.state.write();
-                    if *state_write == CircuitState::HalfOpen {
-                        *state_write = CircuitState::Closed;
-                        self.failure_count.store(0, Ordering::Relaxed);
-                        self.half_open_requests.store(0, Ordering::Relaxed);
-                        tracing::info!(circuit = %self.name, "Circuit breaker closed after recovery");
-                    }
+                    *state = CircuitState::Closed;
+                    self.failure_count.store(0, Ordering::Relaxed);
+                    self.half_open_requests.store(0, Ordering::Relaxed);
+                    self.probe_epoch.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(circuit = %self.name, "Circuit breaker closed after recovery");
                 }
             }
-            CircuitState::Open => {
-                // Should not happen if check() is used correctly
-            }
+            CircuitState::Open => {}
         }
     }
 
@@ -293,6 +298,15 @@ impl CircuitBreaker {
     /// errors) are dropped entirely: the caller's own request is at fault, so
     /// no breaker may be opened by them.
     pub fn record_failure(&self, kind: ErrorKind) {
+        self.record_failure_with_retry_after(kind, None);
+    }
+
+    pub(crate) fn record_failure_with_retry_after(&self, kind: ErrorKind, retry_after: Option<u64>) {
+        // A confirmed shared-capacity delay is the provider's requested wait,
+        // not an estimate of key quota. Do not cap it at the local 300s ceiling.
+        let explicit_shared_delay = if kind == ErrorKind::UpstreamSharedRateLimit {
+            retry_after.filter(|seconds| *seconds > 0)
+        } else { None };
         if kind.failure_scope() == FailureScope::None {
             tracing::debug!(
                 circuit = %self.name,
@@ -330,49 +344,31 @@ impl CircuitBreaker {
             cooldown
         };
 
+        let cooldown = explicit_shared_delay.unwrap_or(cooldown);
+        let mut state = self.state.write();
+        self.probe_epoch.fetch_add(1, Ordering::Relaxed);
         let failures = self.failure_count.fetch_add(1, Ordering::Relaxed) + 1;
         let now = chrono::Utc::now().timestamp() as u64;
         self.last_failure_time.store(now, Ordering::Relaxed);
-
-        let state = *self.state.read();
-
-        match state {
-            CircuitState::Closed => {
-                if failures >= failure_threshold {
-                    let mut state_write = self.state.write();
-                    if *state_write == CircuitState::Closed {
-                        *state_write = CircuitState::Open;
-                        self.open_until
-                            .store(now.saturating_add(cooldown), Ordering::Relaxed);
-                        tracing::warn!(
-                            circuit = %self.name,
-                            error_kind = ?kind,
-                            failures,
-                            threshold = failure_threshold,
-                            cooldown_seconds = cooldown,
-                            "Circuit breaker opened"
-                        );
-                    }
-                }
+        let next = now.saturating_add(cooldown);
+        match *state {
+            CircuitState::Closed if failures >= failure_threshold || explicit_shared_delay.is_some() => {
+                *state = CircuitState::Open;
+                self.open_until.store(next, Ordering::Relaxed);
+                tracing::warn!(circuit = %self.name, error_kind = ?kind, failures,
+                    cooldown_seconds = cooldown, cooldown_source = if explicit_shared_delay.is_some() { "upstream_retry_after" } else { "local_policy" },
+                    "Circuit breaker opened");
             }
             CircuitState::HalfOpen => {
-                // Any failure in half-open immediately reopens
-                let mut state_write = self.state.write();
-                if *state_write == CircuitState::HalfOpen {
-                    *state_write = CircuitState::Open;
-                    self.open_until
-                        .store(now.saturating_add(cooldown), Ordering::Relaxed);
-                    tracing::warn!(
-                        circuit = %self.name,
-                        error_kind = ?kind,
-                        cooldown_seconds = cooldown,
-                        "Circuit breaker reopened from half-open"
-                    );
-                }
+                *state = CircuitState::Open;
+                self.open_until.store(next, Ordering::Relaxed);
+                tracing::warn!(circuit = %self.name, error_kind = ?kind, cooldown_seconds = cooldown,
+                    "Circuit breaker reopened from half-open");
             }
-            CircuitState::Open => {
-                // Already open, just update last failure time
+            CircuitState::Open if explicit_shared_delay.is_some() => {
+                self.open_until.fetch_max(next, Ordering::Relaxed);
             }
+            _ => {}
         }
     }
 
@@ -385,6 +381,7 @@ impl CircuitBreaker {
     pub fn reset(&self) {
         let mut state = self.state.write();
         *state = CircuitState::Closed;
+        self.probe_epoch.fetch_add(1, Ordering::Relaxed);
         self.failure_count.store(0, Ordering::Relaxed);
         self.success_count.store(0, Ordering::Relaxed);
         self.half_open_requests.store(0, Ordering::Relaxed);
@@ -425,6 +422,7 @@ impl CircuitBreaker {
     pub fn force_open(&self) {
         let mut state = self.state.write();
         *state = CircuitState::Open;
+        self.probe_epoch.fetch_add(1, Ordering::Relaxed);
         let now = chrono::Utc::now().timestamp() as u64;
         self.last_failure_time.store(now, Ordering::Relaxed);
         self.open_until
@@ -795,5 +793,28 @@ mod scoped_probe_tests {
         assert!(cb.acquire().is_none());
         drop(permit);
         assert!(cb.acquire().is_some());
+    }
+}
+
+#[cfg(test)]
+mod outcome_epoch_tests {
+    use super::*;
+    #[test]
+    fn stale_success_cannot_clear_new_failure() {
+        let cb = Arc::new(CircuitBreaker::new("epoch", CircuitBreakerConfig::default()));
+        let older = cb.acquire().unwrap();
+        cb.record_failure(ErrorKind::ServerError);
+        let count = cb.failure_count();
+        older.success();
+        assert_eq!(cb.failure_count(), count);
+    }
+    #[test]
+    fn shared_capacity_uses_explicit_retry_delay() {
+        let cb = CircuitBreaker::new("capacity", CircuitBreakerConfig::default());
+        cb.record_failure_with_retry_after(ErrorKind::UpstreamSharedRateLimit, Some(5));
+        assert_eq!(cb.state(), CircuitState::Open);
+        assert!(cb.cooldown_remaining_secs() <= 5);
+        cb.record_failure_with_retry_after(ErrorKind::UpstreamSharedRateLimit, Some(600));
+        assert!(cb.cooldown_remaining_secs() >= 599);
     }
 }

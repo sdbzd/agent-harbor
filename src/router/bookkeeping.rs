@@ -29,7 +29,7 @@ pub(crate) fn record_stream_failure(
     if error_kind.penalizes_provider() {
         cb_registry
             .get_or_create(provider_cb_key)
-            .record_failure(error_kind);
+            .record_failure_with_retry_after(error_kind, error.retry_after_seconds());
     }
     if error_kind.penalizes_key() {
         cb_registry

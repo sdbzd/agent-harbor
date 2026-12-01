@@ -142,7 +142,7 @@ pub(super) async fn open_failover_stream(
                     &error.to_string(),
                 );
                 if error_kind.penalizes_provider() {
-                    provider_cb.record_failure(error_kind);
+                    provider_cb.record_failure_with_retry_after(error_kind, error.retry_after_seconds());
                 }
                 if error_kind.penalizes_key() {
                     key_cb.record_failure(error_kind);

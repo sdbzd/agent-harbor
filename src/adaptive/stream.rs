@@ -24,6 +24,15 @@ pub(super) async fn report_adaptive_failure(
     started: std::time::Instant,
 ) {
     let status_code = error.http_status();
+    let kind = crate::error_classifier::classify_error(status_code, &reqwest::header::HeaderMap::new(), &error.to_string());
+    if kind.penalizes_provider() {
+        state.circuit_breaker_registry.get_or_create(&format!("{}::{}", selection.provider, selection.model))
+            .record_failure_with_retry_after(kind, error.retry_after_seconds());
+    }
+    if kind.penalizes_key() {
+        state.circuit_breaker_registry.get_or_create(&format!("{}::{}::{}", selection.provider, selection.model, key_fingerprint(&selection.api_key)))
+            .record_failure(kind);
+    }
     let honor_retry_after = state
         .config
         .load()
@@ -304,12 +313,27 @@ pub async fn chat_stream(
     let quality_config = state.config.load().routing.quality_guard;
     let stream_end_policies = state.config.load().routing.stream_end_policies.clone();
 
+    let mut failed_deployments = std::collections::HashSet::new();
     for (attempt_index, selection) in selections.into_iter().enumerate() {
+        let deployment = (selection.provider.clone(), selection.model.clone());
+        if failed_deployments.contains(&deployment) { continue; }
         if !budget.available() {
             return Err(last_error.unwrap_or_else(|| budget.error()));
         }
         let Some(provider) = state.providers.get(&selection.provider) else {
             last_error = Some(GatewayError::ProviderNotFound(selection.provider));
+            continue;
+        };
+        let provider_cb_key = format!("{}::{}", selection.provider, selection.model);
+        let key_cb_key = format!("{}::{}::{}", selection.provider, selection.model, key_fingerprint(&selection.api_key));
+        let provider_cb = state.circuit_breaker_registry.get_or_create(&provider_cb_key);
+        let key_cb = state.circuit_breaker_registry.get_or_create(&key_cb_key);
+        let Some(provider_probe) = provider_cb.acquire() else {
+            last_error = Some(GatewayError::CircuitOpen { circuit: provider_cb_key, retry_after_seconds: provider_cb.cooldown_remaining_secs() });
+            continue;
+        };
+        let Some(key_probe) = key_cb.acquire() else {
+            last_error = Some(GatewayError::CircuitOpen { circuit: key_cb_key, retry_after_seconds: key_cb.cooldown_remaining_secs() });
             continue;
         };
         let Some(in_flight_guard) = state.keyhub.reserve_key_guard(&selection.provider, &selection.api_key) else {
@@ -362,11 +386,12 @@ pub async fn chat_stream(
             "Adaptive route selected streaming candidate"
         );
 
+        let first_event_deadline = deadline.min(tokio::time::Instant::now() + ADAPTIVE_FIRST_CHUNK_TIMEOUT);
         let opened = match tokio::time::timeout_at(
-            deadline, provider.chat_stream(&selection.api_key, attempt_request),
+            first_event_deadline, provider.chat_stream(&selection.api_key, attempt_request),
         ).await {
             Ok(result) => result,
-            Err(_) => {
+            Err(_) if tokio::time::Instant::now() >= deadline => {
                 record_request_attempt(
                     &state.model_meta, &request_id, (attempt_index + 1) as i64,
                     &selection.provider, &selection.model, &selection.api_key,
@@ -375,6 +400,7 @@ pub async fn chat_stream(
                 );
                 return Err(adaptive_budget_error());
             }
+            Err(_) => Err(GatewayError::Timeout("adaptive stream open timed out".into())),
         };
         let mut stream = match opened {
             Ok(stream) => crate::providers::sse::normalize_with_policy(
@@ -397,6 +423,7 @@ pub async fn chat_stream(
                     started,
                 )
                 .await;
+                if skip_sibling_deployment(&error) { failed_deployments.insert(deployment.clone()); }
                 last_error = Some(error);
                 continue;
             }
@@ -431,7 +458,7 @@ pub async fn chat_stream(
                 break;
             }
             let timeout = match guard_deadline {
-                None => ADAPTIVE_FIRST_CHUNK_TIMEOUT,
+                None => first_event_deadline.saturating_duration_since(tokio::time::Instant::now()),
                 Some(deadline) => {
                     // ⚠️ 只有正文有内容时才允许到点提交。
                     // 如果只有 reasoning_content（正文为空），到点提交等于把
@@ -542,6 +569,7 @@ pub async fn chat_stream(
 
         if let Some(error) = replaceable {
             report_stream_failure(state, &selection, &request_id, &error);
+            if skip_sibling_deployment(&error) { failed_deployments.insert(deployment.clone()); }
             last_error = Some(error);
             continue;
         }
@@ -577,6 +605,7 @@ pub async fn chat_stream(
                     "upstream closed stream without data".into(),
                 );
                 report_stream_failure(state, &selection, &request_id, &error);
+                if skip_sibling_deployment(&error) { failed_deployments.insert(deployment.clone()); }
                 last_error = Some(error);
                 continue;
             }
@@ -610,6 +639,7 @@ pub async fn chat_stream(
 
         let wrapped = async_stream::stream! {
             let _in_flight_guard = in_flight_guard;
+            let probe_permits = (provider_probe, key_probe);
             // 质量闸门已放行：把缓冲的首段一次性提交给客户端。
             // A1：缓冲首段同样计入可见输出文本与 usage 捕获。
             let mut stream_chars = 0u32;
@@ -668,6 +698,8 @@ pub async fn chat_stream(
                     keyhub.report_reserved_success(
                         &provider_name, &api_key, final_prompt, final_completion,
                     );
+                    probe_permits.0.success();
+                    probe_permits.1.success();
                     tracing::info!(request_id = %stream_request_id, provider = %provider_name, model = %route_model,
                         key_id = %crate::keyhub::key_fingerprint(&api_key), stage = "attempt_end", outcome = "success",
                         elapsed_ms = started.elapsed().as_millis() as u64, prompt_tokens = ?final_prompt,

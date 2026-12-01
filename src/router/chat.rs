@@ -397,8 +397,8 @@ impl crate::Router {
                         );
 
                         // Record circuit breaker success
-                        circuit_breaker.record_success();
-                        key_circuit_breaker.record_success();
+                        _provider_probe.success();
+                        _key_probe.success();
 
                         // 非流式成功也落 attempt 账本：否则 UI 里完全看不到
                         // 非流式请求（流式路径在转发 loop 收尾处记账）。
@@ -470,7 +470,7 @@ impl crate::Router {
                             }
                         }
                         if error_kind.penalizes_provider() {
-                            circuit_breaker.record_failure(error_kind);
+                            circuit_breaker.record_failure_with_retry_after(error_kind, error.retry_after_seconds());
                         }
                         if error_kind.penalizes_key() {
                             key_circuit_breaker.record_failure(error_kind);
@@ -1013,8 +1013,8 @@ impl crate::Router {
                         usage_final.0,
                         usage_final.1,
                     );
-                    cb_registry.get_or_create(&provider_cb_key).record_success();
-                    cb_registry.get_or_create(&key_cb_key).record_success();
+                    _probe_permits.0.success();
+                    _probe_permits.1.success();
                     // The attempt trace is written here for the same reason: the outcome is
                     // only known once the body finished.
                     crate::router::core::record_request_attempt(
