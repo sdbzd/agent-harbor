@@ -231,7 +231,7 @@ impl KeyPool {
                             // Prefer the key with the smallest max-usage (most headroom).
                             available_indices
                                 .iter()
-                                .min_by_key(|&&i| key_usage_sort_key_for_selection(&keys[i], now))
+                                .min_by_key(|&&i| key_usage_sort_key_for_selection(&keys[i], now, self.pending_for_scoring(&keys[i])))
                                 .copied()
                                 .unwrap_or(available_indices[0])
                         }
@@ -248,7 +248,7 @@ impl KeyPool {
                             // key"排后——11-14「渠道内 key 集合=单元素」的池内根因。
                             available_indices
                                 .iter()
-                                .min_by_key(|&&i| key_usage_sort_key_for_selection(&keys[i], now))
+                                .min_by_key(|&&i| key_usage_sort_key_for_selection(&keys[i], now, self.pending_for_scoring(&keys[i])))
                                 .copied()
                                 .unwrap_or(available_indices[0])
                         }
@@ -258,7 +258,7 @@ impl KeyPool {
                             // use least-rate as proxy for load balancing
                             available_indices
                                 .iter()
-                                .min_by_key(|&&i| key_usage_sort_key_for_selection(&keys[i], now))
+                                .min_by_key(|&&i| key_usage_sort_key_for_selection(&keys[i], now, self.pending_for_scoring(&keys[i])))
                                 .copied()
                                 .unwrap_or(available_indices[0])
                         }
@@ -627,6 +627,11 @@ impl KeyPool {
                     "Settlement checkpoint failed; previous durable checkpoint retained");
             }
         }))
+    }
+
+    pub(super) fn pending_for_scoring(&self, key: &KeyState) -> u32 {
+        if key.tpm_limit.is_none() && key.tpd_limit.is_none() { return 0; }
+        self.pending_tokens_for_key_id(&key_fingerprint(&key.key)).min(u64::from(u32::MAX)) as u32
     }
 
     pub fn pending_tokens_for_key_id(&self, key_id: &str) -> u64 {
