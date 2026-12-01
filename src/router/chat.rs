@@ -1031,10 +1031,19 @@ impl crate::Router {
                         None,
                         attempt_index > 0,
                     );
+                    let elapsed = attempt_started.elapsed();
+                    // End-to-end completion throughput includes connection, prefill and
+                    // relay backpressure. It is not the provider's decoding speed.
+                    let completion_tokens_per_second = usage_final.1
+                        .filter(|_| elapsed.as_millis() > 0)
+                        .map(|tokens| f64::from(tokens) / elapsed.as_secs_f64());
                     tracing::info!(request_id = %request_id, provider = %provider_name, model = %route_model,
-                        key_id = %crate::keyhub::key_fingerprint(&api_key), stage = "attempt_end", outcome = "success",
-                        elapsed_ms = attempt_started.elapsed().as_millis() as u64, prompt_tokens = ?usage_final.0,
+                        key_id = %crate::keyhub::key_fingerprint(&api_key), attempt_index,
+                        stage = "attempt_end", outcome = "success",
+                        elapsed_ms = elapsed.as_millis() as u64, prompt_tokens = ?usage_final.0,
                         completion_tokens = ?usage_final.1, tokens_reported = last_usage.0.is_some() && last_usage.1.is_some(),
+                        completion_tokens_source = if last_usage.1.is_some() { "reported" } else { "estimated" },
+                        completion_tokens_per_second = ?completion_tokens_per_second, rate_scope = "attempt_end_to_end",
                         "Upstream stream completed");
                     yield Ok(bytes::Bytes::from_static(b"data: [DONE]\n\n"));
                 };
