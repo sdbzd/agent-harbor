@@ -21,7 +21,8 @@ pub struct AdaptiveCandidate {
     pub recent_errors: i64,
     pub recent_429s: i64,
     pub recent_timeouts: i64,
-    pub quota_headroom: u32,
+    pub quota_headroom: Option<u32>,
+    pub speed_tiebreak: f64,
     pub quota_capacity: u32,
     pub provider_priority: i32,
     pub prompt_price: Option<f64>,
@@ -91,6 +92,7 @@ pub fn score_candidates(
         right
             .score
             .cmp(&left.score)
+            .then_with(|| right.candidate.speed_tiebreak.total_cmp(&left.candidate.speed_tiebreak))
             .then(left.candidate.provider.cmp(&right.candidate.provider))
             .then(left.candidate.model.cmp(&right.candidate.model))
     });
@@ -152,7 +154,7 @@ fn score_breakdown(profile: &TaskProfile, candidate: &AdaptiveCandidate) -> Scor
         // 没数据只表示中性，不表示优秀。
         5
     };
-    let quota_headroom = (candidate.quota_headroom.min(100) / 10) as i32;
+    let quota_headroom = (candidate.quota_headroom.unwrap_or(50).min(100) / 10) as i32;
     // 配额容量只做「小加分」，不能压过模型能力。
     // 旧值 10/7/4/1 让「1000 次/天」的 key 比「100 次/天」多拿 6 分，
     // 而 openrouter 的 6 把 key 每把 1000 次/天，把 quota 顶到 18 分，

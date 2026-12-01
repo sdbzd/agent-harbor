@@ -78,8 +78,13 @@ pub(super) fn key_capacity_penalty(key: &KeyState) -> u32 {
     u32::MAX.saturating_sub(capacity)
 }
 
-pub(super) fn key_quota_headroom(key: &KeyState, now_secs: u64) -> u32 {
-    100u32.saturating_sub(key_usage_score(key, now_secs).min(100))
+pub(super) fn key_quota_headroom(key: &KeyState, now_secs: u64) -> Option<u32> {
+    if [key.rpm_limit, key.rpd_limit, key.tpm_limit, key.tpd_limit]
+        .iter().all(Option::is_none)
+    {
+        return None;
+    }
+    Some(100u32.saturating_sub(key_usage_score(key, now_secs).min(100)))
 }
 
 pub(super) fn key_request_capacity(key: &KeyState) -> u32 {
@@ -153,3 +158,19 @@ pub(super) fn set_request_limit(
     *source = Some(new_source.to_string());
 }
 
+
+#[cfg(test)]
+mod quota_headroom_tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_unknown_from_unused_and_partially_used() {
+        let mut key = KeyState::new("test".to_owned());
+        assert_eq!(key_quota_headroom(&key, 60), None);
+        key.rpm_limit = Some(20);
+        key.rpm_window_start = 1;
+        assert_eq!(key_quota_headroom(&key, 60), Some(100));
+        key.rpm_count = 15;
+        assert_eq!(key_quota_headroom(&key, 60), Some(25));
+    }
+}

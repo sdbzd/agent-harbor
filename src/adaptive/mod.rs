@@ -77,7 +77,7 @@ pub struct DiagnosticCandidate {
     pub recent_errors: i64,
     pub recent_429s: i64,
     pub recent_timeouts: i64,
-    pub quota_headroom: u32,
+    pub quota_headroom: Option<u32>,
     pub breakdown: DiagnosticScoreBreakdown,
 }
 
