@@ -154,6 +154,19 @@ providers:
                 assert MockUpstream.dispatched_models[seen:] == ["mock-model", "mock-model"]
                 print("Paid and unconfirmed routes blocked before dispatch; free fallback verified")
 
+                # Once the client has received content, replaying the request could
+                # duplicate output or tool actions. Observe the actual upstream calls.
+                seen = len(MockUpstream.dispatched_models)
+                status, response = request("/v1/chat/completions", {
+                    "model": "auto:cost-test", "stream": True,
+                    "messages": [{"role": "user", "content": "truncated"}],
+                })
+                assert status == 200, (status, response)
+                assert b"hello" in response and b'"stream_error"' in response, response
+                assert b"data: [DONE]" not in response, response
+                assert MockUpstream.dispatched_models[seen:] == ["mock-model"]
+                print("Interrupted fallback stream surfaced to client with one upstream dispatch")
+
                 def model_usage(db):
                     return db.execute("""
                         SELECT COALESCE(SUM(success_count), 0), COALESCE(SUM(error_count), 0),
