@@ -78,6 +78,7 @@ impl ModelMetaStore {
     /// Run schema migrations.
     fn migrate(&self) -> GatewayResult<()> {
         let db = self.db.lock();
+        db.execute_batch(crate::keyhub::QUOTA_SCHEMA)?;
         db.execute_batch(
             "
             -- RTK aggregate counts only; never store tool output or request contents.

@@ -17,6 +17,9 @@ mod hub;
 mod pool;
 mod selection;
 mod types;
+mod journal;
+pub use journal::QuotaJournal;
+pub(crate) use journal::QUOTA_SCHEMA;
 
 pub use hub::KeyHub;
 pub use pool::KeyPool;

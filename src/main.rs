@@ -73,7 +73,9 @@ async fn main() -> anyhow::Result<()> {
         // API instead of only the provider instances.
         let live_config = free_agent_gateway::config::LiveConfig::new(config.clone());
         let providers: Arc<DashMap<String, _>> = Arc::new(DashMap::new());
-        let keyhub = Arc::new(KeyHub::new(config.routing.clone()));
+        let meta_db_path = format!("{}.db", config.state.state_file.trim_end_matches(".json"));
+        let quota_journal = free_agent_gateway::keyhub::QuotaJournal::open(&meta_db_path)?;
+        let keyhub = Arc::new(KeyHub::with_quota_journal(config.routing.clone(), quota_journal));
 
         // 渠道规则库（provider-rules.db，与 config.yaml 同目录）：同步间隔/端点/
         // 限额数字/恢复策略全部迁出代码（用户裁定 2026-11-17），admin API 改库即生效。
@@ -269,7 +271,6 @@ async fn main() -> anyhow::Result<()> {
     let disabled_models = Arc::new(RwLock::new(disabled_models));
 
     // ─── Initialize metadata database ───────────────────────────────
-    let meta_db_path = format!("{}.db", config.state.state_file.trim_end_matches(".json"));
     let model_meta = match ModelMetaStore::open(&meta_db_path) {
         Ok(store) => {
             tracing::info!("📚 Model metadata DB opened: {meta_db_path}");

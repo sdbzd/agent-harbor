@@ -140,3 +140,26 @@ bound. Periodic state save and explicit admin save run on blocking workers.
 No schema change; database templates remain valid. Fault-injection tests cover
 rollback and lock contention. Full crash-safe reservation recovery, all other
 synchronous metadata paths, and actual multi-hour workload tests remain open.
+
+### Durable local quota checkpoints (initial implementation)
+
+The existing state.db now contains a schema-only quota_checkpoints table.
+A dedicated SQLite connection with FULL synchronous mode persists guarded
+admission before dispatch and updates current window counters during settlement
+and lease release. Checkpoints carry only provider, key fingerprint, window
+IDs, counters and pending estimate. On restart, unexpired pending estimates
+become separate conservative holds (not billed tokens), and repeated restores
+do not add them again. Known-cap admission fails if a required checkpoint
+cannot be written; unknown-cap admission may continue with error logs.
+Opening the required quota journal at startup fails explicitly on storage
+errors. A corrupt individual checkpoint blocks known-cap admission in its
+pool until restart. The template generation workflow must refresh state.db
+before release CI can pass schema comparison.
+
+This is not an exact provider billing ledger: actual upstream consumption can
+exceed the reservation, partial settlement may race a crash, legacy callers
+without a guard lack exact estimates, external use and reset-scope changes
+need reconciliation, and concurrent gateway processes sharing a DB are not
+supported. Normal cancellation remains based on observed usage; unobserved
+tokens cannot be recovered exactly. Full crash-process integration tests,
+multi-process exclusion and async writer isolation remain release gates.

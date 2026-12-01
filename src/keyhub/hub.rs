@@ -16,6 +16,7 @@ use super::types::*;
 pub struct KeyHub {
     pools: DashMap<String, KeyPool>,
     routing: RoutingConfig,
+    journal: Option<std::sync::Arc<super::QuotaJournal>>,
 }
 
 impl KeyHub {
@@ -24,13 +25,21 @@ impl KeyHub {
         Self {
             pools: DashMap::new(),
             routing,
+            journal: None,
         }
+    }
+
+    pub fn with_quota_journal(routing: RoutingConfig, journal: super::QuotaJournal) -> Self {
+        let mut hub = Self::new(routing);
+        hub.journal = Some(std::sync::Arc::new(journal));
+        hub
     }
 
     /// Register a provider's keys.
     pub fn register_provider(&self, provider_name: &str, keys: Vec<KeyConfig>) {
         let key_count = keys.len();
-        let pool = KeyPool::new(provider_name, keys, self.routing.clone());
+        let mut pool = KeyPool::new(provider_name, keys, self.routing.clone());
+        pool.attach_quota_journal(self.journal.clone());
         self.pools.insert(provider_name.to_string(), pool);
         tracing::info!(provider = %provider_name, keys_count = key_count, "Registered provider keys");
     }

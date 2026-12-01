@@ -12,7 +12,9 @@ use super::types::*;
 
 pub struct KeyPool {
     pub(super) provider_name: String,
-    pub(super) keys: RwLock<Vec<KeyState>>,
+    pub(super) keys: std::sync::Arc<RwLock<Vec<KeyState>>>,
+    journal: Option<std::sync::Arc<super::QuotaJournal>>,
+    recovery_failed: std::sync::atomic::AtomicBool,
     // Weak references keep only active reservations alive. Access while
     // holding keys.write() for admission, including across window rollover.
     pending_tokens: parking_lot::Mutex<std::collections::HashMap<String, std::sync::Weak<AtomicU64>>>,
@@ -76,7 +78,9 @@ impl KeyPool {
             provider_name: provider_name.to_string(),
             rules: None,
             base_url: None,
-            keys: RwLock::new(key_states),
+            keys: std::sync::Arc::new(RwLock::new(key_states)),
+            journal: None,
+            recovery_failed: std::sync::atomic::AtomicBool::new(false),
             pending_tokens: parking_lot::Mutex::new(std::collections::HashMap::new()),
             max_key_concurrency: routing.max_key_concurrency,
             routing,
@@ -84,6 +88,39 @@ impl KeyPool {
             round_robin: AtomicU64::new(0),
             provider_cooldown_until: AtomicU64::new(0),
         }
+    }
+
+    pub(super) fn attach_quota_journal(&mut self, journal: Option<std::sync::Arc<super::QuotaJournal>>) {
+        self.journal = journal;
+        self.restore_quota_checkpoints(&mut self.keys.write());
+    }
+
+    fn restore_quota_checkpoints(&self, keys: &mut [KeyState]) {
+        let Some(journal) = &self.journal else { return; };
+        let now = chrono::Utc::now().timestamp() as u64;
+        for k in keys {
+            if let Err(error) = journal.restore(&self.provider_name, k, now) {
+                self.recovery_failed.store(true, Ordering::Relaxed);
+                tracing::error!(provider = %self.provider_name, key_id = %key_fingerprint(&k.key),
+                    stage = "quota_checkpoint_error", error = %error, "Quota recovery failed; known-limit admission blocked until restart");
+            }
+        }
+    }
+
+    fn known_cap(k: &KeyState) -> bool {
+        k.rpm_limit.is_some() || k.rpd_limit.is_some() || k.tpm_limit.is_some() || k.tpd_limit.is_some()
+    }
+
+    fn checkpoint(&self, k: &KeyState, pending: u64, admitting: bool) -> bool {
+        if admitting && Self::known_cap(k) && self.recovery_failed.load(Ordering::Relaxed) { return false; }
+        if let Some(journal) = &self.journal {
+            if let Err(error) = journal.save(&self.provider_name, k, pending, admitting) {
+                tracing::error!(provider = %self.provider_name, key_id = %key_fingerprint(&k.key),
+                    stage = "quota_checkpoint_error", admitting, error = %error, "Quota checkpoint write failed");
+                return !admitting || !Self::known_cap(k);
+            }
+        }
+        true
     }
 
     /// 取本池轮转的下一个起点偏移（0..len）。
@@ -112,14 +149,14 @@ impl KeyPool {
         let keys = self.keys.read();
         let k = keys.iter().find(|k| k.key == key)?;
         k.in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(InFlightGuard(std::sync::Arc::clone(&k.in_flight), None))
+        Some(InFlightGuard(std::sync::Arc::clone(&k.in_flight), None, None))
     }
 
     pub fn bump_in_flight(&self, key_id: &str) -> Option<InFlightGuard> {
         let keys = self.keys.read();
         let k = keys.iter().find(|k| k.key_id == key_id)?;
         k.in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(InFlightGuard(std::sync::Arc::clone(&k.in_flight), None))
+        Some(InFlightGuard(std::sync::Arc::clone(&k.in_flight), None, None))
     }
 
     pub fn acquire_key(&self) -> GatewayResult<String> {
@@ -311,6 +348,8 @@ impl KeyPool {
             configured.tpm_completion_count = saved.tpm_completion_count;
             configured.tpd_prompt_count = saved.tpd_prompt_count;
             configured.tpd_completion_count = saved.tpd_completion_count;
+            configured.recovered_tpm_hold = saved.recovered_tpm_hold;
+            configured.recovered_tpd_hold = saved.recovered_tpd_hold;
             configured.rpm_window_start = saved.rpm_window_start;
             configured.rpd_window_start = saved.rpd_window_start;
             configured.key_id = configured_id;
@@ -361,6 +400,7 @@ impl KeyPool {
                 );
             }
         }
+        self.restore_quota_checkpoints(&mut keys);
         self.recover_expired(&mut keys);
     }
 
@@ -475,6 +515,7 @@ impl KeyPool {
                 k.tpm_completion_count = k.tpm_completion_count.saturating_add(c);
                 k.tpd_completion_count = k.tpd_completion_count.saturating_add(c);
             }
+            self.checkpoint(k, self.pending_tokens_for_key_id(&key_fingerprint(key)), false);
         }
 
         // Any success resets provider-level failure tracking
@@ -500,6 +541,8 @@ impl KeyPool {
         if !is_request_selectable(k, now) {
             return false;
         }
+        let pending = self.pending_tokens_for_key_id(&key_fingerprint(key));
+        if !self.checkpoint(k, pending, true) { return false; }
         if k.status == KeyStatus::Probing {
             k.status = KeyStatus::Cooldown;
             k.cooldown_until = Some(now.saturating_add(self.routing.transient_key_cooldown_seconds));
@@ -543,8 +586,8 @@ impl KeyPool {
             .unwrap_or_else(|| std::sync::Arc::new(AtomicU64::new(0)));
         let outstanding = pending.load(Ordering::Acquire);
         let projected = outstanding.saturating_add(estimate);
-        let minute = u64::from(k.tpm_prompt_count).saturating_add(u64::from(k.tpm_completion_count)).saturating_add(projected);
-        let day = u64::from(k.tpd_prompt_count).saturating_add(u64::from(k.tpd_completion_count)).saturating_add(projected);
+        let minute = u64::from(k.tpm_prompt_count).saturating_add(u64::from(k.tpm_completion_count)).saturating_add(u64::from(k.recovered_tpm_hold)).saturating_add(projected);
+        let day = u64::from(k.tpd_prompt_count).saturating_add(u64::from(k.tpd_completion_count)).saturating_add(u64::from(k.recovered_tpd_hold)).saturating_add(projected);
         // A caller without a token estimate is not permission to dispatch
         // into a fully reserved window. Keep its estimate unknown (zero)
         // but reject admission when no headroom remains.
@@ -559,12 +602,32 @@ impl KeyPool {
             return None;
         }
         if outstanding.checked_add(estimate).is_none() { return None; }
+        if !self.checkpoint(k, projected, true) { return None; }
         pending.fetch_add(estimate, Ordering::AcqRel);
         reservations.insert(key_id, std::sync::Arc::downgrade(&pending));
         k.rpm_count = k.rpm_count.saturating_add(1);
         k.rpd_count = k.rpd_count.saturating_add(1);
         k.in_flight.fetch_add(1, Ordering::Relaxed);
-        Some(InFlightGuard(std::sync::Arc::clone(&k.in_flight), Some((pending, estimate))))
+        let on_drop = self.journal.as_ref().map(|journal| {
+            let journal = journal.clone();
+            let keys = self.keys.clone();
+            let provider = self.provider_name.clone();
+            let id = key_fingerprint(key);
+            let identity = k.in_flight.clone();
+            let outstanding = pending.clone();
+            Box::new(move || {
+                let mut keys = keys.write();
+                if let Some(k) = keys.iter_mut().find(|k| key_fingerprint(&k.key) == id
+                    && std::sync::Arc::ptr_eq(&k.in_flight, &identity)) {
+                    k.reset_rate_windows(chrono::Utc::now().timestamp() as u64);
+                    if let Err(error) = journal.save(&provider, k, outstanding.load(Ordering::Acquire), false) {
+                        tracing::error!(provider, key_id = %id, stage = "quota_checkpoint_error", error = %error,
+                            "Settlement checkpoint failed; previous durable checkpoint retained");
+                    }
+                }
+            }) as Box<dyn FnOnce() + Send + Sync>
+        });
+        Some(InFlightGuard(std::sync::Arc::clone(&k.in_flight), Some((pending, estimate)), on_drop))
     }
 
     pub fn pending_tokens_for_key_id(&self, key_id: &str) -> u64 {
@@ -690,6 +753,7 @@ impl KeyPool {
                     state.status = KeyStatus::Disabled;
                     state.availability_reason = Some("operator_disabled".to_string());
                 }
+                self.restore_quota_checkpoints(std::slice::from_mut(&mut state));
                 new_key_states.push(state);
             }
         }
@@ -724,6 +788,7 @@ impl KeyPool {
                 k.tpm_completion_count = k.tpm_completion_count.saturating_add(c);
                 k.tpd_completion_count = k.tpd_completion_count.saturating_add(c);
             }
+            self.checkpoint(k, self.pending_tokens_for_key_id(&key_fingerprint(key)), false);
         }
 
         if self.provider_cooldown_until.load(Ordering::Relaxed) <= now {
@@ -758,6 +823,7 @@ impl KeyPool {
                 k.tpm_completion_count = k.tpm_completion_count.saturating_add(c);
                 k.tpd_completion_count = k.tpd_completion_count.saturating_add(c);
             }
+            self.checkpoint(k, self.pending_tokens_for_key_id(&key_fingerprint(key)), false);
         }
     }
 
@@ -1235,6 +1301,8 @@ impl KeyPool {
                 tpm_completion_count: k.tpm_completion_count,
                 tpd_prompt_count: k.tpd_prompt_count,
                 tpd_completion_count: k.tpd_completion_count,
+                recovered_tpm_hold: k.recovered_tpm_hold,
+                recovered_tpd_hold: k.recovered_tpd_hold,
                 rpm_window_start: k.rpm_window_start,
                 rpd_window_start: k.rpd_window_start,
             })
@@ -1313,6 +1381,8 @@ impl KeyPool {
             tpm_completion_count: key.tpm_completion_count,
             tpd_prompt_count: key.tpd_prompt_count,
             tpd_completion_count: key.tpd_completion_count,
+            recovered_tpm_hold: key.recovered_tpm_hold,
+            recovered_tpd_hold: key.recovered_tpd_hold,
             rpm_window_start: key.rpm_window_start,
             rpd_window_start: key.rpd_window_start,
         })
@@ -1562,5 +1632,27 @@ mod late_outcome_tests {
         drop(lease);
         assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), until);
         assert!(pool.reserve_key_with_tokens("dummy", 1).is_none());
+    }
+}
+
+#[cfg(test)]
+mod durable_admission_tests {
+    use super::*;
+    #[test]
+    fn dropped_lease_settles_checkpoint_without_phantom_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let mut pool = KeyPool::new("p", vec![KeyConfig::from("dummy")], RoutingConfig::default());
+        pool.attach_quota_journal(Some(std::sync::Arc::new(super::super::QuotaJournal::open(&path).unwrap())));
+        let guard = pool.reserve_key_with_tokens("dummy", 50).unwrap();
+        pool.report_reserved_success("dummy", Some(10), Some(3));
+        drop(guard);
+        let mut restarted = KeyPool::new("p", vec![KeyConfig::from("dummy")], RoutingConfig::default());
+        restarted.attach_quota_journal(Some(std::sync::Arc::new(super::super::QuotaJournal::open(&path).unwrap())));
+        let state = &restarted.snapshot()[0];
+        assert_eq!(state.rpd_count, 1);
+        assert_eq!(state.tpd_prompt_count, 10);
+        assert_eq!(state.tpd_completion_count, 3);
+        assert_eq!(state.recovered_tpd_hold, 0);
     }
 }

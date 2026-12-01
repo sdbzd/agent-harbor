@@ -111,6 +111,7 @@ pub fn key_fingerprint(key: &str) -> String {
 pub struct InFlightGuard(
     pub(super) std::sync::Arc<std::sync::atomic::AtomicU32>,
     pub(super) Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
+    pub(super) Option<Box<dyn FnOnce() + Send + Sync>>,
 );
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
@@ -118,5 +119,6 @@ impl Drop for InFlightGuard {
             pending.fetch_sub(*amount, std::sync::atomic::Ordering::AcqRel);
         }
         self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(settle) = self.2.take() { settle(); }
     }
 }

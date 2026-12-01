@@ -471,19 +471,25 @@ pub(crate) fn key_rate_usage_json(k: &crate::models::KeyState) -> serde_json::Va
     let mut exhausted = false;
 
     for (name, limit, used, window_active) in axes {
-        let remaining = limit.map(|limit| limit.saturating_sub(used));
+        let hold = if window_active { match name {
+            "tpm" => k.recovered_tpm_hold,
+            "tpd" => k.recovered_tpd_hold,
+            _ => 0,
+        }} else { 0 };
+        let accounted = used.saturating_add(hold);
+        let remaining = limit.map(|limit| limit.saturating_sub(accounted));
         let percent = limit.map(|limit| {
             if limit == 0 {
                 100.0
             } else {
-                ((used as f64 / limit as f64) * 100.0).min(100.0)
+                ((accounted as f64 / limit as f64) * 100.0).min(100.0)
             }
         });
         if let Some(percent) = percent {
             constrained = true;
             max_percent = max_percent.max(percent);
         }
-        let axis_exhausted = limit.is_some_and(|limit| used >= limit);
+        let axis_exhausted = limit.is_some_and(|limit| accounted >= limit);
         exhausted = exhausted || axis_exhausted;
         axis_json.insert(
             name.to_string(),
@@ -491,6 +497,11 @@ pub(crate) fn key_rate_usage_json(k: &crate::models::KeyState) -> serde_json::Va
                 "limit": limit,
                 "used": used,
                 "remaining": remaining,
+                "recovered_uncertain_tokens": if window_active { match name {
+                    "tpm" => k.recovered_tpm_hold,
+                    "tpd" => k.recovered_tpd_hold,
+                    _ => 0,
+                }} else { 0 },
                 "limit_source": match name {
                     "rpm" => k.rpm_limit_source.as_deref(),
                     "rpd" => k.rpd_limit_source.as_deref(),

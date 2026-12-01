@@ -28,13 +28,13 @@ pub(super) fn key_usage_score(key: &KeyState, now_secs: u64) -> u32 {
     let tpm_used = current_minute_count(
         key.rpm_window_start,
         key.tpm_prompt_count
-            .saturating_add(key.tpm_completion_count),
+            .saturating_add(key.tpm_completion_count).saturating_add(key.recovered_tpm_hold),
         now_min,
     );
     let tpd_used = current_day_count(
         key.rpd_window_start,
         key.tpd_prompt_count
-            .saturating_add(key.tpd_completion_count),
+            .saturating_add(key.tpd_completion_count).saturating_add(key.recovered_tpd_hold),
         now_day,
     );
     let tpm_pct = key

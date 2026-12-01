@@ -522,6 +522,11 @@ pub struct KeyState {
     /// Completion tokens used today.
     #[serde(default)]
     pub tpd_completion_count: u32,
+    /// Unsettled estimates recovered from an interrupted process, not billed tokens.
+    #[serde(default)]
+    pub recovered_tpm_hold: u32,
+    #[serde(default)]
+    pub recovered_tpd_hold: u32,
 
     /// Epoch second when the current RPM window started.
     #[serde(default)]
@@ -560,7 +565,7 @@ impl KeyState {
         // Check TPM (tokens per minute)
         if let Some(limit) = self.tpm_limit
             && self.rpm_window_start == now_min
-            && self.tpm_prompt_count.saturating_add(self.tpm_completion_count) >= limit
+            && self.tpm_prompt_count.saturating_add(self.tpm_completion_count).saturating_add(self.recovered_tpm_hold) >= limit
         {
             return true;
         }
@@ -568,7 +573,7 @@ impl KeyState {
         // Check TPD (tokens per day)
         if let Some(limit) = self.tpd_limit
             && self.rpd_window_start == now_day
-            && self.tpd_prompt_count.saturating_add(self.tpd_completion_count) >= limit
+            && self.tpd_prompt_count.saturating_add(self.tpd_completion_count).saturating_add(self.recovered_tpd_hold) >= limit
         {
             return true;
         }
@@ -586,6 +591,7 @@ impl KeyState {
             self.rpm_count = 0;
             self.tpm_prompt_count = 0;
             self.tpm_completion_count = 0;
+            self.recovered_tpm_hold = 0;
         }
 
         if self.rpd_window_start != now_day {
@@ -593,6 +599,7 @@ impl KeyState {
             self.rpd_count = 0;
             self.tpd_prompt_count = 0;
             self.tpd_completion_count = 0;
+            self.recovered_tpd_hold = 0;
         }
     }
 }
@@ -636,6 +643,8 @@ impl Clone for KeyState {
             tpm_completion_count: self.tpm_completion_count.clone(),
             tpd_prompt_count: self.tpd_prompt_count.clone(),
             tpd_completion_count: self.tpd_completion_count.clone(),
+            recovered_tpm_hold: self.recovered_tpm_hold,
+            recovered_tpd_hold: self.recovered_tpd_hold,
             rpm_window_start: self.rpm_window_start.clone(),
             rpd_window_start: self.rpd_window_start.clone(),
             daily_reset_offset_secs: self.daily_reset_offset_secs.clone(),
@@ -688,6 +697,8 @@ impl KeyState {
             tpm_completion_count: 0,
             tpd_prompt_count: 0,
             tpd_completion_count: 0,
+            recovered_tpm_hold: 0,
+            recovered_tpd_hold: 0,
             rpm_window_start: now / 60,
             rpd_window_start: now / 86400,
             daily_reset_offset_secs: 0,
