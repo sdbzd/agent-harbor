@@ -143,6 +143,33 @@ mod stream_cancellation_tests {
         guard.disarm();
         assert!(!guard.armed);
     }
+
+    #[test]
+    fn drop_accounts_partial_tokens_without_penalizing_key_and_disarm_prevents_double_charge() {
+        let hub = std::sync::Arc::new(KeyHub::new(crate::config::RoutingConfig::default()));
+        hub.register_provider("test", vec![crate::config::KeyConfig::from("dummy")]);
+        let lease = hub.reserve_key_with_tokens("test", "dummy", 30).unwrap();
+        let mut guard = StreamCancellationGuard::new(
+            hub.clone(), None, "cancel", 1, "test", "model", "dummy", 10, std::time::Instant::now());
+        guard.observe(&bytes::Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"abcdefgh\"}}]}\n\n"));
+        drop(guard);
+        drop(lease);
+        let snapshot = hub.snapshot();
+        let key = &snapshot[0].1[0];
+        assert_eq!(key.rpd_count, 1);
+        assert_eq!(key.tpd_prompt_count, 10);
+        assert_eq!(key.tpd_completion_count, 2);
+        assert_eq!(key.total_fail_count, 0);
+        assert_eq!(key.success_count, 0);
+        assert_eq!(key.status, crate::models::KeyStatus::Available);
+        assert_eq!(hub.pending_tokens_for_key_id("test", &key_fingerprint("dummy")), 0);
+
+        let mut normal = StreamCancellationGuard::new(
+            hub.clone(), None, "normal", 2, "test", "model", "dummy", 99, std::time::Instant::now());
+        normal.disarm();
+        drop(normal);
+        assert_eq!(hub.snapshot()[0].1[0].tpd_prompt_count, 10);
+    }
 }
 
 pub static ROUTER_CANDIDATE_COUNTER: AtomicU64 = AtomicU64::new(0);
