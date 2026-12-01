@@ -62,7 +62,7 @@ jobs:
           cp "target/release/$binary" dist/
           cp examples/config.local.yaml dist/examples/
           cp db/templates/{state.db,provider-rules.db,README.md} dist/db/templates/
-          cp README.md README.zh-CN.md LICENSE dist/
+          cp README.md README.zh-CN.md LICENSE web/task-report.html dist/
           cd dist
           HARBOR_ADMIN_TOKEN=offline-package-admin HARBOR_INFERENCE_TOKEN=offline-package-inference "./$binary" --check-config examples/config.local.yaml
       - uses: actions/upload-artifact@v4

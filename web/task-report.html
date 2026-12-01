@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent Harbor · 任务日志统计</title>
+<style>body{font:16px/1.55 "Source Sans 3",system-ui,sans-serif;color:#183139;background:#f3f7f7;max-width:1120px;margin:auto;padding:4vw}h1{line-height:1.2}label{display:block;font-weight:650}input{margin:12px 0}section{overflow:auto}table{width:100%;border-collapse:collapse;background:white}td,th{padding:12px;text-align:right;border-bottom:1px solid #cfdcdb;white-space:nowrap}td:first-child,th:first-child{text-align:left}caption{text-align:left;font-weight:bold;margin:16px 0}small{color:#415a60}</style>
+<h1>任务日志统计</h1>
+<label for="files">选择解压后的 gateway 日志，可多选跨日文件</label><input id="files" type="file" multiple>
+<p id="status" role="status">文件仅在本机浏览器中读取。</p><section id="results"></section>
+<small>任务以所选日志中的任务 ID 去重。回报覆盖率包含有冲突的回报。完成率和 P95 只统计结果明确的任务，P95 使用 Agent 回报的端到端耗时，包含工具和重试。分组依据日志中可关联的上游尝试；多条线路共同参与的任务单列。</small>
+<script>
+function newReport() {
+  const tasks = new Map(), owners = new Map(), routes = new Map();
+  function task(id) {
+    if (!tasks.has(id)) tasks.set(id, {reports:new Map(), routes:new Set()});
+    return tasks.get(id);
+  }
+  function ingest(line) {
+    const stage = /\bstage="?(agent_task_request|agent_task_result|attempt_ledger)"?(?=\s|$)/.exec(line)?.[1];
+    if (!stage) return;
+    const fields = Object.create(null);
+    for (const m of line.matchAll(/(?:^|\s)(\w+)=("(?:\\.|[^"\\])*"|[^\s]+)/g)) {
+      try { fields[m[1]] = m[2][0] === '"' ? JSON.parse(m[2]) : m[2]; } catch {}
+    }
+    const {request_id:id, task_id:t, provider, model, outcome, agent_elapsed_ms:ms} = fields;
+    if (stage === 'attempt_ledger' && id && provider && model) {
+      if (!routes.has(id)) routes.set(id, new Set());
+      routes.get(id).add(provider+' / '+model);
+    } else if (stage === 'agent_task_request' && id && t) {
+      task(t);
+      if (!owners.has(id)) owners.set(id,t);
+      else if (owners.get(id)!==t) owners.set(id,null);
+    } else if (stage === 'agent_task_result' && t && ['completed','failed','cancelled'].includes(outcome) && /^\d+$/.test(ms)) {
+      task(t).reports.set(outcome+':'+ms,{outcome, ms:Number(ms)});
+    }
+  }
+  function summarize() {
+    for (const [id,t] of owners) if (t) for (const route of routes.get(id) || []) task(t).routes.add(route);
+    const totals = [...tasks.values()], groups = new Map();
+    for (const item of totals) {
+      const key = item.routes.size > 1 ? '多条线路' : [...item.routes][0] || '无可关联线路';
+      if (!groups.has(key)) groups.set(key,[]);
+      groups.get(key).push(item);
+    }
+    function row(label,items) {
+      const count={completed:0,failed:0,cancelled:0}, times=[];
+      let unknown=0, conflict=0;
+      for (const item of items) {
+        if (!item.reports.size) { unknown++; continue; }
+        if (item.reports.size>1) { conflict++; continue; }
+        const r=item.reports.values().next().value;
+        count[r.outcome]++; times.push(r.ms);
+      }
+      times.sort((a,b)=>a-b);
+      const pct=(a,b)=>b?(100*a/b).toFixed(1)+'%':'—';
+      return [label,items.length,count.completed,count.failed,count.cancelled,unknown,conflict,pct(items.length-unknown,items.length),pct(count.completed,times.length),times.length?times[Math.ceil(times.length*.95)-1]:'—'];
+    }
+    return [row('全部任务',totals), ...[...groups].map(([k,v])=>row(k,v))];
+  }
+  return {ingest,summarize};
+}
+const input=document.querySelector('#files'), statusNode=document.querySelector('#status'), results=document.querySelector('#results');
+input.onchange=async()=>{
+  input.disabled=true; results.replaceChildren();
+  try {
+    const report=newReport();
+    for (const file of input.files) {
+      statusNode.textContent='正在读取 '+file.name;
+      const reader=file.stream().pipeThrough(new TextDecoderStream()).getReader();
+      let tail='';
+      while (true) {
+        const {value,done}=await reader.read();
+        if(done) break;
+        const lines=(tail+value).split('\n'); tail=lines.pop();
+        for(const line of lines) report.ingest(line);
+      }
+      report.ingest(tail);
+    }
+    const rows=report.summarize();
+    const table=document.createElement('table');
+    for(const [index,row] of [['线路','任务','完成','失败','取消','未回报','冲突','回报覆盖率','已知结果完成率','P95 (ms)'],...rows].entries()){
+      const tr=table.insertRow();
+      for(const value of row){const cell=document.createElement(index?'td':'th');cell.textContent=value;tr.append(cell);}
+    }
+    results.append(table);
+    statusNode.textContent=rows[0][1]?'统计完成。':'没有找到带任务 ID 的任务事件，请检查日志时间范围及 Agent 是否已接入。';
+  } catch(error){statusNode.textContent='读取失败：'+error.message;} finally{input.disabled=false;}
+};
+</script></html>
