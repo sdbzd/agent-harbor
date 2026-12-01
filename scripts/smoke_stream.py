@@ -199,6 +199,15 @@ providers:
                 code, result = request("/admin/hot-reload/reload", {})
                 assert code == 200 and json.loads(result)["success"], result
 
+                correlated = Request(f"http://127.0.0.1:{port}/v1/chat/completions",
+                    data=json.dumps(replay).encode(), headers={"Content-Type": "application/json",
+                        "X-Task-Id": "stream-smoke-task", "X-Request-Id": "stream-smoke-request"})
+                with urlopen(correlated, timeout=10) as response:
+                    assert response.headers["X-Request-Id"] == "stream-smoke-request"
+                with (root / "test.log").open(encoding="utf-8") as recorded:
+                    assert any("agent_task_request" in line and "stream-smoke-task" in line
+                               and "stream-smoke-request" in line for line in recorded)
+
                 def model_usage(db):
                     return db.execute("""
                         SELECT COALESCE(SUM(success_count), 0), COALESCE(SUM(error_count), 0),

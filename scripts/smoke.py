@@ -61,6 +61,17 @@ providers:
             assert request('/health', 'smoke-inference')[0] == 401
             assert request('/health', 'smoke-management')[0] == 200
             assert request('/v1/models')[0] == 401
+            report = urllib.request.Request(f'http://127.0.0.1:{port}/v1/task-results',
+                data=b'{"outcome":"completed","elapsed_ms":1234}',
+                headers={'Content-Type':'application/json','X-Task-Id':'smoke-task'})
+            try:
+                urllib.request.urlopen(report, timeout=3)
+                raise AssertionError('anonymous task report accepted')
+            except urllib.error.HTTPError as error:
+                assert error.code == 401
+            report.add_header('Authorization', 'Bearer smoke-inference')
+            with urllib.request.urlopen(report, timeout=3) as response:
+                assert response.status == 204
             # A malformed config must be rejected without dropping live auth.
             config.write_text('not: [valid', encoding='utf-8')
             code, body = request('/admin/hot-reload/reload', 'smoke-management', 'POST')
