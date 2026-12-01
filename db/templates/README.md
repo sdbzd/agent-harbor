@@ -20,3 +20,11 @@ cargo run --locked --example init_databases -- fresh-db-directory
 
 The generator refuses to overwrite existing databases. It verifies SQLite
 integrity and that every application table has zero rows.
+
+## Release validation
+
+Windows and Linux CI verify the committed templates in read-only mode, require
+zero rows in every application table, reject SQLite sidecars and compare the
+schema with freshly generated runtime migrations. Binary artifacts include the
+validated templates. Never run the gateway directly against these files; copy
+them to a separate runtime directory only if manual initialization is desired.

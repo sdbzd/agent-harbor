@@ -10,6 +10,8 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'examples/**'
+      - 'db/templates/**'
+      - '.github/workflows/ci.yml'
   pull_request:
   workflow_dispatch:
 permissions:
@@ -31,6 +33,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Verify checked-in database templates against current migrations
+        shell: bash
+        run: |
+          cargo run --locked --example init_databases -- "$RUNNER_TEMP/ci-empty-gateway-db"
+          python scripts/verify_db_templates.py "$RUNNER_TEMP/ci-empty-gateway-db"
       - name: Runtime smoke test
         shell: bash
         run: |
@@ -45,4 +52,7 @@ jobs:
           path: |
             target/release/free-agent-gateway
             target/release/free-agent-gateway.exe
+            db/templates/state.db
+            db/templates/provider-rules.db
+            db/templates/README.md
           if-no-files-found: error

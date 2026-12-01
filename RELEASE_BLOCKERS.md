@@ -7,8 +7,8 @@ Status snapshot: 2026-12-01. Target: v0.3.0 stable. Current package: 0.3.0-rc.1.
 - Source import and streaming-memory patch: [547142ae](https://github.com/sdbzd/agent-harbor/commit/547142ae9c408b0b91b748370b60ccc4d45e7c6e).
 - [CI 46589354774](https://github.com/sdbzd/agent-harbor/actions/runs/46589354774): Windows and Ubuntu both passed locked check, tests, release build, offline runtime smoke and artifact upload. This proves the baseline only, not every provider or release gate.
 - [CI 46589776846](https://github.com/sdbzd/agent-harbor/actions/runs/46589776846): both platforms passed locked check and tests for deferred adaptive stream success; remaining jobs were still running at the time of this snapshot.
-- [CI 46590221077](https://github.com/sdbzd/agent-harbor/actions/runs/46590221077): adaptive pre-commit time budget, generated request ID reuse, non-stream success usage. Validation in progress.
-- [CI 46590389940](https://github.com/sdbzd/agent-harbor/actions/runs/46590389940): quality rejection consumption and ordinary stream error consumption. Validation in progress.
+- [CI 46590221077](https://github.com/sdbzd/agent-harbor/actions/runs/46590221077): adaptive pre-commit time budget, generated request ID reuse, non-stream success usage. Both platforms passed.
+- [CI 46590389940](https://github.com/sdbzd/agent-harbor/actions/runs/46590389940): quality rejection consumption and ordinary stream error consumption. Both platforms passed.
 
 ## Quota architecture decision
 
@@ -38,12 +38,16 @@ No real upstream credentials are required for public CI. Free quotas remain fini
 
 ## Quota and compression observability (2026-12-01)
 
-RTK is integrated into ordinary and adaptive routes. The dashboard displays
-process-local compression counters, estimated token savings, per-key fixed-window
-usage, configured/observed limit sources, and next-retry countdowns with
-provenance. Missing or ambiguous quota fields remain unknown. This is not
-a verified provider account balance, a true sliding 60-second throughput
-measurement, or a guaranteed reset time. Persistent RTK counters, exact
-tokenizer estimates, streaming header capture, provider-specific rate parsing,
-TTFT and output token/s remain open. Legacy saved values without trustworthy
-provenance must not be treated as verified upstream caps.
+RTK is integrated into ordinary and adaptive routes, with SQLite-backed aggregate
+compression statistics (characters, not exact tokens). The built-in read-only
+console displays per-key RPM/RPD/TPM/TPD, limit source and next-retry countdown.
+Missing or ambiguous limits remain unknown. These are fixed-window counters,
+not a true sliding 60-second throughput measurement or guaranteed upstream
+reset. Live provider compatibility, exact tokenizer estimates, streaming
+header capture and reliable TTFT/output token/s validation remain open.
+
+Schema-only state.db and provider-rules.db are committed under db/templates.
+Generation from runtime migrations passed [CI 46598442879](https://github.com/sdbzd/agent-harbor/actions/runs/46598442879).
+The new read-only verification of the checked-in binaries against current
+migrations and artifact packaging are pending CI. Live databases and sidecars
+remain excluded from Git; the templates must not be opened as live state.

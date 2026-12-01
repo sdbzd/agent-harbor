@@ -14,7 +14,7 @@ const fmt=v=>v==null?'未知':Number(v).toLocaleString('zh-CN');
 function node(tag,text){const n=document.createElement(tag);n.textContent=text;return n}
 function metric(label,value){const el=node('div','');el.className='metric';el.append(node('small',label),node('strong',value));return el}
 function cell(row,text,sub){const td=node('td',text);if(sub)td.append(node('small',sub));row.append(td);return td}
-const sources={config:'用户配置',official_api:'官方 API',response_headers:'响应头',runtime_429:'429 推断（非官方）',provider_rules:'渠道规则',local_escalation:'本地退避',upstream_retry_after:'上游 Retry-After',unknown:'未知'};
+const sources={config:'用户配置',official_api:'官方 API',response_headers:'响应头',runtime_429:'429 推断（非官方）',provider_rules:'渠道规则',local_escalation:'本地退避',local_policy:'本地策略',provider_reset_rule:'渠道重置规则',upstream_retry_after:'上游 Retry-After',unknown:'未知'};
 const sourceLabel=s=>s?(sources[s]||s):'来源未知';
 function clearDashboard(){countdowns=[];$('dashboard').hidden=true;$('rows').replaceChildren();$('metrics').replaceChildren()}
 function tick(){const now=performance.now();for(const item of countdowns){const secs=Math.max(0,Math.ceil(item.seconds-(now-item.at)/1000));item.el.textContent=secs===0?'待验证':Math.floor(secs/3600)+'h '+Math.floor(secs%3600/60)+'m '+secs%60+'s';}}
