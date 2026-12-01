@@ -394,6 +394,8 @@ pub async fn admin_keys(State(state): State<AppState>) -> Json<serde_json::Value
 
     Json(json!({
         "providers": providers,
+        "rtk_enabled": state.config.load().context_compression.enabled,
+        "rtk_totals": state.model_meta.as_ref().and_then(|meta| meta.rtk_totals_json().ok()),
     }))
 }
 

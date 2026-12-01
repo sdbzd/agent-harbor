@@ -33,11 +33,54 @@ impl ModelMetaStore {
         Ok(store)
     }
 
+    /// Store aggregate compression counts; no input/output text is retained.
+    pub fn record_rtk_totals(&self, attempted: usize, replaced: usize, before: usize, after: usize, elapsed_ms: u64) -> GatewayResult<()> {
+        if attempted == 0 { return Ok(()); }
+        let db = self.db.lock();
+        db.execute(
+            "INSERT INTO rtk_totals (id,requests,attempted,replaced,before_chars,after_chars,elapsed_ms)
+             VALUES (1,1,?1,?2,?3,?4,?5)
+             ON CONFLICT(id) DO UPDATE SET requests=requests+1,
+             attempted=attempted+excluded.attempted,replaced=replaced+excluded.replaced,
+             before_chars=before_chars+excluded.before_chars,after_chars=after_chars+excluded.after_chars,
+             elapsed_ms=elapsed_ms+excluded.elapsed_ms",
+            rusqlite::params![attempted as i64,replaced as i64,before as i64,after as i64,elapsed_ms.min(i64::MAX as u64) as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn rtk_totals_json(&self) -> GatewayResult<serde_json::Value> {
+        let db = self.db.lock();
+        let (requests,attempted,replaced,before,after,elapsed): (i64,i64,i64,i64,i64,i64) = db.query_row(
+            "SELECT COALESCE(sum(requests),0),COALESCE(sum(attempted),0),COALESCE(sum(replaced),0),
+             COALESCE(sum(before_chars),0),COALESCE(sum(after_chars),0),COALESCE(sum(elapsed_ms),0) FROM rtk_totals",
+            [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
+        )?;
+        Ok(serde_json::json!({
+            "requests":requests,"attempted":attempted,"replaced":replaced,
+            "unchanged_or_failed":attempted.saturating_sub(replaced),
+            "before_chars":before,"after_chars":after,"saved_chars":before.saturating_sub(after),
+            "elapsed_ms":elapsed,"scope":"lifetime_completed_compression",
+            "unit":"characters_not_tokens"
+        }))
+    }
+
     /// Run schema migrations.
     fn migrate(&self) -> GatewayResult<()> {
         let db = self.db.lock();
         db.execute_batch(
             "
+            -- RTK aggregate counts only; never store tool output or request contents.
+            CREATE TABLE IF NOT EXISTS rtk_totals (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                requests INTEGER NOT NULL DEFAULT 0,
+                attempted INTEGER NOT NULL DEFAULT 0,
+                replaced INTEGER NOT NULL DEFAULT 0,
+                before_chars INTEGER NOT NULL DEFAULT 0,
+                after_chars INTEGER NOT NULL DEFAULT 0,
+                elapsed_ms INTEGER NOT NULL DEFAULT 0
+            );
+
             -- Core model metadata table
             CREATE TABLE IF NOT EXISTS model_meta (
                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -304,5 +347,26 @@ impl ModelMetaStore {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod rtk_aggregate_tests {
+    use super::*;
+    #[test]
+    fn compression_totals_accumulate_and_persist_without_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rtk.db");
+        let store = ModelMetaStore::open(&path).unwrap();
+        assert_eq!(store.rtk_totals_json().unwrap()["requests"], 0);
+        store.record_rtk_totals(2,1,100,40,5).unwrap();
+        store.record_rtk_totals(1,0,0,0,7).unwrap();
+        drop(store);
+        let totals = ModelMetaStore::open(&path).unwrap().rtk_totals_json().unwrap();
+        assert_eq!(totals["requests"], 2);
+        assert_eq!(totals["attempted"], 3);
+        assert_eq!(totals["replaced"], 1);
+        assert_eq!(totals["saved_chars"], 60);
+        assert_eq!(totals["elapsed_ms"], 12);
     }
 }

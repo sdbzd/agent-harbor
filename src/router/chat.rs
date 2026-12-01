@@ -1119,14 +1119,24 @@ impl crate::Router {
         if !cfg.enabled {
             return request.clone();
         }
-        let (compressed, replaced, before, after) =
-            crate::context_compression::compress_request(
+        let started = std::time::Instant::now();
+        let (compressed, attempted, replaced, before, after) =
+            crate::context_compression::compress_request_with_stats(
                 &cfg.command,
                 cfg.min_message_tokens,
                 cfg.timeout_seconds,
                 request,
             )
             .await;
+        if attempted > 0 {
+            if let Some(meta) = self.model_meta.as_ref() {
+                if let Err(error) = meta.record_rtk_totals(
+                    attempted, replaced, before, after, started.elapsed().as_millis() as u64,
+                ) {
+                    tracing::warn!(%error, "RTK aggregate write failed");
+                }
+            }
+        }
         if replaced > 0 {
             tracing::info!(
                 blocks = replaced,

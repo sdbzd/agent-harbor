@@ -174,6 +174,17 @@ pub async fn compress_request(
     timeout_secs: u64,
     request: &ChatCompletionRequest,
 ) -> (ChatCompletionRequest, usize, usize, usize) {
+    let (request, _, replaced, before, after) = compress_request_with_stats(cfg_command, min_tokens, timeout_secs, request).await;
+    (request, replaced, before, after)
+}
+
+/// Includes actual attempts, including unsuccessful or ineffective compression.
+pub async fn compress_request_with_stats(
+    cfg_command: &str,
+    min_tokens: u32,
+    timeout_secs: u64,
+    request: &ChatCompletionRequest,
+) -> (ChatCompletionRequest, usize, usize, usize, usize) {
     // 每请求子进程数量上限：即使 50 个工具块也最多压前 8 个，防极端请求拖满进程表
     const MAX_COMPRESS_PER_REQUEST: usize = 8;
 
@@ -215,7 +226,7 @@ pub async fn compress_request(
 
     let mut new_req = request.clone();
     new_req.messages = msgs;
-    (new_req, replaced, before_total, after_total)
+    (new_req, attempted, replaced, before_total, after_total)
 }
 
 // ─── 测试 ───────────────────────────────────────────────────────────
