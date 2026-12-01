@@ -109,15 +109,18 @@ impl KeyHub {
             return false;
         };
         let mut keys = pool.keys.write();
-        let now_day = chrono::Utc::now().timestamp() as u64 / 86400;
+        let now = chrono::Utc::now().timestamp() as u64;
         let Some(state) = keys.iter_mut().find(|state| state.key == key) else {
             return false;
         };
-        state.rpd_window_start = now_day;
-        state.rpd_count = used;
+        // This API reports a UTC day. Do not mix it with another reset boundary.
+        if state.daily_reset_offset_secs != 0 { return false; }
+        state.reset_rate_windows(now);
+        // An asynchronous snapshot may predate local dispatches. Never reduce
+        // the current window's local count or erase its token counters.
+        state.rpd_count = state.rpd_count.max(used);
         if let Some(limit) = limit {
-            state.rpd_limit = Some(limit);
-            state.rpd_limit_source = Some("official_api".to_string());
+            set_request_limit(&mut state.rpd_limit, &mut state.rpd_limit_source, limit, "official_api");
         }
         true
     }
@@ -563,14 +566,12 @@ impl KeyHub {
         if let Some(limit) = tpm_limit
             && (source == "official_api" || state.tpm_limit.is_none())
         {
-            state.tpm_limit = Some(limit);
-            state.tpm_limit_source = Some(source.to_string());
+            set_request_limit(&mut state.tpm_limit, &mut state.tpm_limit_source, limit, source);
         }
         if let Some(limit) = tpd_limit
             && (source == "official_api" || state.tpd_limit.is_none())
         {
-            state.tpd_limit = Some(limit);
-            state.tpd_limit_source = Some(source.to_string());
+            set_request_limit(&mut state.tpd_limit, &mut state.tpd_limit_source, limit, source);
         }
         true
     }
@@ -1510,3 +1511,23 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
     }
 }
 
+
+#[cfg(test)]
+mod quota_sync_tests {
+    use super::*;
+    #[test]
+    fn stale_daily_snapshot_does_not_erase_local_requests_or_tokens() {
+        let hub = KeyHub::new(RoutingConfig::default());
+        hub.register_provider("test", vec![KeyConfig::from("dummy")]);
+        let guard = hub.reserve_key_guard("test", "dummy").unwrap();
+        hub.report_reserved_success("test", "dummy", Some(10), Some(3));
+        drop(guard);
+        assert!(hub.adopt_provider_daily_usage("test", "dummy", Some(0), Some(50)));
+        let snapshot = hub.snapshot();
+        assert_eq!(snapshot[0].1[0].rpd_count, 1);
+        assert_eq!(snapshot[0].1[0].tpd_prompt_count, 10);
+        assert_eq!(snapshot[0].1[0].tpd_completion_count, 3);
+        assert!(hub.adopt_provider_daily_usage("test", "dummy", Some(20), Some(50)));
+        assert_eq!(hub.snapshot()[0].1[0].rpd_count, 20);
+    }
+}

@@ -113,3 +113,16 @@ upstream tokens, pre-commit cancellation, process crash or exact window
 attribution. The guard uses the existing synchronous attempt ledger; SQLite
 writer isolation remains a gate. Legacy single-colon breaker identifiers are
 not restored or logged. Old files still require local sanitization.
+
+### State reconciliation and generic endpoint budget
+
+Current operator disable takes priority over persisted availability, and removed
+configuration limits no longer reappear from the snapshot. UTC daily usage
+sync is monotonic within the current local window and resets windows together;
+non-UTC reset configurations reject the UTC snapshot. Configured cap provenance
+is preserved consistently across request and token axes. Generic OpenAI JSON
+requests now use the same deadline/dispatch budget and settle reported tokens
+into the key pool. Unknown endpoint-specific token estimates remain unknown.
+Tests added; CI and real provider validation pending. Explicit local caps and
+upstream caps still require separate enforcement when they differ; durable
+reservation recovery and full hot-reload atomicity remain open.

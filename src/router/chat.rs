@@ -1071,6 +1071,10 @@ impl crate::Router {
         mut body: serde_json::Value,
         agent_name: Option<&str>,
     ) -> GatewayResult<ChatResponse> {
+        let mut budget = {
+            let cfg = self.config.load();
+            crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
+        };
         let route = self.resolve(model, agent_name)?;
         let request_id = format!("req-{}", uuid::Uuid::new_v4());
         let mut last_error: Option<GatewayError> = None;
@@ -1091,6 +1095,7 @@ impl crate::Router {
             }
 
             for api_key in keys {
+                if !budget.available() { return Err(last_error.unwrap_or_else(|| budget.error())); }
                 let Some(_in_flight_guard) = self.keyhub.reserve_key_guard(&provider_name, &api_key) else {
                     // F2（11-14 复盘）：generic OpenAI 兼容链同样补哨兵行。
                     record_candidate_dropped(
@@ -1116,35 +1121,34 @@ impl crate::Router {
                     "Starting provider generic OpenAI request"
                 );
 
-                match provider.post_json(&api_key, endpoint, body.clone()).await {
+                let dispatch_id = budget.dispatch();
+                let started = Instant::now();
+                let response = match tokio::time::timeout_at(budget.deadline(),
+                    provider.post_json(&api_key, endpoint, body.clone())).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        crate::router::core::record_request_attempt(&self.model_meta, &request_id, dispatch_id,
+                            &provider_name, &upstream_model, &api_key, false, "gateway_deadline", None, None, None, dispatch_id > 1);
+                        return Err(budget.error());
+                    }
+                };
+                match response {
                     Ok(response) => {
-                        self.keyhub
-                            .report_reserved_success(&provider_name, &api_key, None, None);
-                        // 审查 N2：补 usage 提取（原恒 None——账本 token 缺失）
-                        record_model_usage(
-                            &self.model_meta,
-                            &provider_name,
-                            &upstream_model,
-                            true,
-                            response
-                                .body
-                                .get("usage")
-                                .and_then(|u| u.get("prompt_tokens"))
-                                .and_then(|v| v.as_u64())
-                                .map(|v| v as u32),
-                            response
-                                .body
-                                .get("usage")
-                                .and_then(|u| u.get("completion_tokens"))
-                                .and_then(|v| v.as_u64())
-                                .map(|v| v as u32),
-                            false,
-                            None,
-                        );
+                        let (prompt, completion) = crate::models::extract_usage(&response.body);
+                        self.keyhub.report_reserved_success(&provider_name, &api_key, prompt, completion);
+                        record_model_usage(&self.model_meta, &provider_name, &upstream_model, true,
+                            prompt, completion, prompt.is_some() && completion.is_some(),
+                            Some(started.elapsed().as_millis() as u64));
+                        crate::router::core::record_request_attempt(&self.model_meta, &request_id, dispatch_id,
+                            &provider_name, &upstream_model, &api_key, true, "success", Some(response.status), None, None, dispatch_id > 1);
                         return Ok(response);
                     }
                     Err(error) => {
                         let status_code = error.http_status();
+                        crate::router::core::record_request_attempt(&self.model_meta, &request_id, dispatch_id,
+                            &provider_name, &upstream_model, &api_key, false, error.category(),
+                            Some(status_code), Some(&crate::error::sanitize_diagnostic(&error.to_string())),
+                            crate::router::core::attempt_ledger_cooldown_seconds(&error), dispatch_id > 1);
                         self.keyhub
                             .report_gateway_error(&provider_name, &api_key, &error);
                         if let Some(ref meta) = self.model_meta {

@@ -261,6 +261,7 @@ impl KeyPool {
                 continue;
             };
 
+            let operator_disabled = configured.availability_reason.as_deref() == Some("operator_disabled");
             configured.status = saved.status;
             configured.models = saved.models.clone();
             configured.models_updated_at = saved.models_updated_at;
@@ -278,11 +279,11 @@ impl KeyPool {
             configured.next_probe_at = saved.next_probe_at;
             configured.success_count = saved.success_count;
             configured.total_fail_count = saved.total_fail_count;
-            if configured.rpm_limit.is_none() {
+            if configured.rpm_limit.is_none() && matches!(saved.rpm_limit_source.as_deref(), Some("official_api" | "response_headers" | "provider_default")) {
                 configured.rpm_limit = saved.rpm_limit;
                 configured.rpm_limit_source = saved.rpm_limit_source.clone();
             }
-            if configured.rpd_limit.is_none() {
+            if configured.rpd_limit.is_none() && matches!(saved.rpd_limit_source.as_deref(), Some("official_api" | "response_headers" | "provider_default")) {
                 configured.rpd_limit = saved.rpd_limit;
                 configured.rpd_limit_source = saved.rpd_limit_source.clone();
             }
@@ -333,6 +334,14 @@ impl KeyPool {
             // 鉴权失败是凭据事实（不是临时故障），所以这里按 Disabled 修正。
             // 只认「reason 明确是 auth_failed 且 last_error 是 401/403」这一种组合，
             // 不碰 operator_disabled / 429 / 5xx 等其它原因。
+            if operator_disabled {
+                configured.status = KeyStatus::Disabled;
+                configured.availability_reason = Some("operator_disabled".into());
+                configured.availability_model = None;
+                configured.cooldown_until = None;
+                configured.cooldown_source = None;
+                configured.next_probe_at = None;
+            }
             let old_status = configured.status;
             if configured.availability_reason.as_deref() == Some("auth_failed")
                 && matches!(configured.last_error_status, Some(401) | Some(403))
@@ -1289,9 +1298,10 @@ impl KeyPool {
         }
         // Token limits
         if let Some(limit) = limits.tpm_limit
-            && (k.tpm_limit.is_none() || limit < k.tpm_limit.unwrap())
+            && limit > 0
+            && can_observed_limit_update(&k.tpm_limit_source)
         {
-            k.tpm_limit = Some(limit);
+            tighten_observed_limit(&mut k.tpm_limit, limit);
             k.tpm_limit_source = Some("response_headers".into());
         }
         // Remaining allowance is not an absolute limit: requests may have been
@@ -1306,9 +1316,10 @@ impl KeyPool {
             }
         }
         if let Some(limit) = limits.tpd_limit
-            && (k.tpd_limit.is_none() || limit < k.tpd_limit.unwrap())
+            && limit > 0
+            && can_observed_limit_update(&k.tpd_limit_source)
         {
-            k.tpd_limit = Some(limit);
+            tighten_observed_limit(&mut k.tpd_limit, limit);
             k.tpd_limit_source = Some("response_headers".into());
         }
 
@@ -1431,5 +1442,39 @@ mod token_reservation_tests {
     fn unknown_caps_do_not_manufacture_token_limits() {
         let pool = KeyPool::new("test", vec![KeyConfig::from("test-key")], RoutingConfig::default());
         assert!(pool.reserve_key_with_tokens("test-key", 1_000_000).is_some());
+    }
+}
+
+#[cfg(test)]
+mod state_precedence_tests {
+    use super::*;
+    #[test]
+    fn current_operator_disable_wins_over_saved_available() {
+        let config: KeyConfig = serde_yaml::from_str("value: dummy\ndisabled: true\n").unwrap();
+        let pool = KeyPool::new("test", vec![config], RoutingConfig::default());
+        let mut saved = pool.snapshot();
+        saved[0].status = KeyStatus::Available;
+        saved[0].availability_reason = None;
+        saved[0].rpm_limit = Some(20);
+        saved[0].rpm_limit_source = Some("config".into());
+        pool.restore_states(&saved);
+        let restored = pool.snapshot();
+        assert_eq!(restored[0].status, KeyStatus::Disabled);
+        assert_eq!(restored[0].availability_reason.as_deref(), Some("operator_disabled"));
+        assert_eq!(restored[0].rpm_limit, None);
+        assert!(pool.reserve_key_guard("dummy").is_none());
+    }
+
+    #[test]
+    fn response_headers_do_not_overwrite_configured_token_caps() {
+        let config: KeyConfig = serde_yaml::from_str("value: dummy\ntpm_limit: 100\ntpd_limit: 1000\n").unwrap();
+        let pool = KeyPool::new("test", vec![config], RoutingConfig::default());
+        pool.update_observed_limits("dummy", &crate::providers::traits::RateLimitInfo {
+            tpm_limit: Some(20), tpd_limit: Some(200), ..Default::default()
+        });
+        let snapshot = pool.snapshot();
+        assert_eq!(snapshot[0].tpm_limit, Some(100));
+        assert_eq!(snapshot[0].tpd_limit, Some(1000));
+        assert_eq!(snapshot[0].tpm_limit_source.as_deref(), Some("config"));
     }
 }

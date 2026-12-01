@@ -106,11 +106,11 @@ pub fn extract_usage(body: &serde_json::Value) -> (Option<u32>, Option<u32>) {
     let prompt = usage
         .and_then(|u| u.get("prompt_tokens"))
         .and_then(|v| v.as_u64())
-        .map(|v| v as u32);
+        .and_then(|v| u32::try_from(v).ok());
     let completion = usage
         .and_then(|u| u.get("completion_tokens"))
         .and_then(|v| v.as_u64())
-        .map(|v| v as u32);
+        .and_then(|v| u32::try_from(v).ok());
     (prompt, completion)
 }
 
