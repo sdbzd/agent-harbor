@@ -700,10 +700,16 @@ pub async fn chat_stream(
                     );
                     probe_permits.0.success();
                     probe_permits.1.success();
+                    let elapsed = started.elapsed();
+                    let completion_tokens_per_second = final_completion
+                        .filter(|_| elapsed.as_millis() > 0)
+                        .map(|tokens| f64::from(tokens) / elapsed.as_secs_f64());
                     tracing::info!(request_id = %stream_request_id, provider = %provider_name, model = %route_model,
                         key_id = %crate::keyhub::key_fingerprint(&api_key), stage = "attempt_end", outcome = "success",
-                        elapsed_ms = started.elapsed().as_millis() as u64, prompt_tokens = ?final_prompt,
+                        elapsed_ms = elapsed.as_millis() as u64, prompt_tokens = ?final_prompt,
                         completion_tokens = ?final_completion, tokens_reported = reported, route = "adaptive",
+                        completion_tokens_source = if last_usage.1.is_some() { "reported" } else { "estimated" },
+                        completion_tokens_per_second = ?completion_tokens_per_second, rate_scope = "attempt_end_to_end",
                         "Adaptive stream completed");
                     yield Ok(bytes::Bytes::from_static(b"data: [DONE]\n\n"));
                     break;
