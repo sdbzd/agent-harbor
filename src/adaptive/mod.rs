@@ -139,12 +139,55 @@ pub fn is_reserved_provider_prefix(value: &str) -> bool {
         .any(|reserved| value.eq_ignore_ascii_case(reserved))
 }
 
+/// Bound pre-commit adaptive work by the tighter configured budget.
+fn effective_adaptive_budget(server_secs: u64, adaptive_ms: u64) -> std::time::Duration {
+    let server = std::time::Duration::from_secs(server_secs);
+    if adaptive_ms == 0 {
+        server
+    } else {
+        server.min(std::time::Duration::from_millis(adaptive_ms))
+    }
+}
+
+pub(super) fn adaptive_deadline(state: &AppState) -> tokio::time::Instant {
+    let config = state.config.load();
+    tokio::time::Instant::now() + effective_adaptive_budget(
+        config.server.request_timeout,
+        config.adaptive_routing.max_total_ms,
+    )
+}
+
+pub(super) fn adaptive_budget_error() -> GatewayError {
+    GatewayError::Timeout("Adaptive routing total budget exceeded".into())
+}
+
+#[cfg(test)]
+mod adaptive_budget_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn uses_tighter_budget_and_zero_disables_only_adaptive_override() {
+        assert_eq!(effective_adaptive_budget(60, 1500), Duration::from_millis(1500));
+        assert_eq!(effective_adaptive_budget(2, 5000), Duration::from_secs(2));
+        assert_eq!(effective_adaptive_budget(8, 0), Duration::from_secs(8));
+        assert_eq!(effective_adaptive_budget(0, 200), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn pending_attempt_cannot_outlive_budget() {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+        assert!(tokio::time::timeout_at(deadline, std::future::pending::<()>()).await.is_err());
+    }
+}
+
 pub async fn chat(
     state: &AppState,
     scope: AdaptiveScope,
     request: ChatCompletionRequest,
 ) -> GatewayResult<ChatResponse> {
     ensure_enabled(state)?;
+    let deadline = adaptive_deadline(state);
 
     // C5（2026-11-19）：死请求发前拦截 + null text parts 清洗——与 /v1 入口
     // 同语义（一处策略多消费点同步，勿只修 router 侧）。
@@ -158,31 +201,14 @@ pub async fn chat(
     let profile = build_task_profile(agent, &request, route_task.as_deref());
     let selections = select_model_candidates(state, &scope, &request)?;
     let mut last_error: Option<GatewayError> = None;
-    let request_id = request.request_id.as_deref().unwrap_or("adaptive");
+    let generated_id = format!("req-{}", uuid::Uuid::new_v4());
+    let request_id = request.request_id.as_deref().unwrap_or(&generated_id);
     let attempt_count = selections.len();
     // 质量闸门配置：热加载，一次请求只读一次。
     let quality_config = state.config.load().routing.quality_guard;
-    // 总预算（P1-4）：candidate_limit 只限制「候选数」，不限制「总耗时」。
-    // 20 个候选 × 首包 30s 超时最坏 10 分钟。用户要的是「榨干每个 key」，
-    // 不是「无限等」；所以再加一个总时长上限，到点后剩余候选直接放弃，
-    // 返回最后一个错误（而不是让客户端一直挂着）。
-    let max_total_ms = state.config.load().adaptive_routing.max_total_ms;
-    let deadline = if max_total_ms == 0 {
-        None
-    } else {
-        Some(std::time::Instant::now() + std::time::Duration::from_millis(max_total_ms))
-    };
-
     for (attempt_index, selection) in selections.into_iter().enumerate() {
-        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-            tracing::warn!(
-                request_id,
-                attempt_index,
-                attempt_count,
-                max_total_ms,
-                "adaptive routing total budget exhausted; stopping failover"
-            );
-            break;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(adaptive_budget_error());
         }
         let Some(provider) = state.providers.get(&selection.provider) else {
             last_error = Some(GatewayError::ProviderNotFound(selection.provider));
@@ -237,14 +263,33 @@ pub async fn chat(
             "Adaptive route selected candidate"
         );
 
-        match provider.chat(&selection.api_key, attempt_request).await {
+        let response = match tokio::time::timeout_at(
+            deadline, provider.chat(&selection.api_key, attempt_request),
+        ).await {
+            Ok(result) => result,
+            Err(_) => {
+                // This is a request-wide deadline, not proof the provider or key is unhealthy.
+                record_request_attempt(
+                    &state.model_meta, request_id, (attempt_index + 1) as i64,
+                    &selection.provider, &selection.model, &selection.api_key,
+                    false, "gateway_deadline", None, Some("adaptive total budget expired"),
+                    None, false,
+                );
+                return Err(adaptive_budget_error());
+            }
+        };
+        match response {
             Ok(response) => {
                 // 质量闸门：HTTP 200 不代表内容可用。空正文 / 思考耗尽 /
                 // 重复循环必须换候选——否则客户端拿到的是一段死循环文本。
-                // 这里**不锁 key、不扣额度**：模型能力问题不是渠道问题。
+                // Quality rejection is independent of already consumed provider tokens.
                 if let Some(issue) =
                     quality::detect_response_quality(&response.body, &quality_config)
                 {
+                    let (prompt_tokens, completion_tokens) = crate::models::extract_usage(&response.body);
+                    state.keyhub.add_stream_token_usage(
+                        &selection.provider, &selection.api_key, prompt_tokens, completion_tokens,
+                    );
                     report_quality_rejection(
                         state,
                         &scope,
@@ -256,6 +301,13 @@ pub async fn chat(
                         request_id,
                         started,
                     );
+                    if let Some(meta) = state.model_meta.as_ref() {
+                        meta.update_usage_tokens(
+                            &selection.provider, &selection.model,
+                            prompt_tokens.map(i64::from), completion_tokens.map(i64::from),
+                            prompt_tokens.is_some() && completion_tokens.is_some(),
+                        );
+                    }
                     last_error = Some(GatewayError::QualityRejected(format!(
                         "{}: {}",
                         selection.model,
@@ -272,6 +324,12 @@ pub async fn chat(
                     completion_tokens,
                 );
                 if let Some(meta) = state.model_meta.as_ref() {
+                    meta.learn_from_request_with_token_source(
+                        &selection.provider, &selection.model, true,
+                        prompt_tokens.map(i64::from), completion_tokens.map(i64::from),
+                        prompt_tokens.is_some() && completion_tokens.is_some(),
+                        started.elapsed().as_millis() as i64,
+                    );
                     for task in &selection.task_kinds {
                         let _ = meta.record_task_usage(
                             &selection.provider,

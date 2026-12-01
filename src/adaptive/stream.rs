@@ -271,6 +271,7 @@ pub async fn chat_stream(
     use futures::StreamExt;
 
     ensure_enabled(state)?;
+    let deadline = adaptive_deadline(state);
     // C5（2026-11-19）：死请求发前拦截 + null text parts 清洗——与 /v1 入口
     // 同语义（一处策略多消费点同步，勿只修 router 侧）。
     let mut request = request;
@@ -292,6 +293,9 @@ pub async fn chat_stream(
     let quality_config = state.config.load().routing.quality_guard;
 
     for (attempt_index, selection) in selections.into_iter().enumerate() {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(adaptive_budget_error());
+        }
         let Some(provider) = state.providers.get(&selection.provider) else {
             last_error = Some(GatewayError::ProviderNotFound(selection.provider));
             continue;
@@ -344,10 +348,21 @@ pub async fn chat_stream(
             "Adaptive route selected streaming candidate"
         );
 
-        let mut stream = match provider
-            .chat_stream(&selection.api_key, attempt_request)
-            .await
-        {
+        let opened = match tokio::time::timeout_at(
+            deadline, provider.chat_stream(&selection.api_key, attempt_request),
+        ).await {
+            Ok(result) => result,
+            Err(_) => {
+                record_request_attempt(
+                    &state.model_meta, &request_id, (attempt_index + 1) as i64,
+                    &selection.provider, &selection.model, &selection.api_key,
+                    false, "gateway_deadline", None, Some("adaptive total budget expired"),
+                    None, false,
+                );
+                return Err(adaptive_budget_error());
+            }
+        };
+        let mut stream = match opened {
             Ok(stream) => crate::providers::sse::normalize(stream),
             Err(error) => {
                 report_adaptive_failure(
@@ -389,6 +404,9 @@ pub async fn chat_stream(
         let mut stream_finished = false;
 
         while !guard.is_ready() {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
             let timeout = match guard_deadline {
                 None => ADAPTIVE_FIRST_CHUNK_TIMEOUT,
                 Some(deadline) => {
@@ -408,6 +426,7 @@ pub async fn chat_stream(
                     }
                 }
             };
+            let timeout = timeout.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
             match tokio::time::timeout(timeout, stream.next()).await {
                 Ok(Some(Ok(chunk))) => {
                     // 首包到达才开始计时。
@@ -458,6 +477,16 @@ pub async fn chat_stream(
                     break;
                 }
             }
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            record_request_attempt(
+                &state.model_meta, &request_id, (attempt_index + 1) as i64,
+                &selection.provider, &selection.model, &selection.api_key,
+                false, "gateway_deadline", None, Some("adaptive pre-commit budget expired"),
+                None, false,
+            );
+            return Err(adaptive_budget_error());
         }
 
         if let Some(issue) = quality_issue {

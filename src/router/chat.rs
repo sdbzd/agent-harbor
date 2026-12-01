@@ -91,10 +91,13 @@ impl crate::Router {
         &self,
         request: &ChatCompletionRequest,
     ) -> GatewayResult<ChatResponse> {
+        let request_id = request.request_id.clone()
+            .unwrap_or_else(|| format!("req-{}", Uuid::new_v4()));
         let chain = self.model_fallback_chain(&request.model);
         let mut last_error = None;
         for (idx, model) in chain.iter().enumerate() {
             let mut req = request.clone();
+            req.request_id = Some(request_id.clone());
             req.model = model.clone();
             // 全局降级期间：不再放宽 key 探测（探索预算留给已验证健康的 key）。
             let allow_relaxed = false;
@@ -134,10 +137,13 @@ impl crate::Router {
         if let Some(reason) = crate::router::core::validate_chat_request_shape(&request) {
             return Err(GatewayError::InvalidRequest(reason));
         }
+        let request_id = request.request_id.clone()
+            .unwrap_or_else(|| format!("req-{}", Uuid::new_v4()));
         let chain = self.model_fallback_chain(&request.model);
         let mut last_error = None;
         for (idx, model) in chain.iter().enumerate() {
             let mut req = request.clone();
+            req.request_id = Some(request_id.clone());
             req.model = model.clone();
             // 全局降级期间：不再放宽 key 探测（探索预算留给已验证健康的 key）。
             let allow_relaxed = false;
