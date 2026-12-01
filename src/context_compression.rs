@@ -15,6 +15,7 @@
 use crate::models::{ChatCompletionRequest, ChatMessage};
 use std::sync::Arc;
 use tokio::process::Command;
+use tokio::io::AsyncReadExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
@@ -154,7 +155,7 @@ pub fn est_tokens(text: &str) -> u32 {
 /// `json` 必须给文件路径）——统一策略：写 `%TEMP%` 临时文件、传路径，跑完即删。
 /// 这也顺带规避了 Windows 管道的编码坑。
 pub async fn compress_text(command: &str, text: &str, timeout_secs: u64) -> String {
-    if text.trim().is_empty() {
+    if text.trim().is_empty() || text.len() > CACHE_ITEM_BYTES || classify(text) == ContentKind::Json || is_anchor_like(text) {
         return text.to_string();
     }
     let Ok(_slot) = RTK_SLOTS.try_acquire() else {
@@ -181,37 +182,41 @@ pub async fn compress_text(command: &str, text: &str, timeout_secs: u64) -> Stri
     if file.write_all(text.as_bytes()).is_err() { return text.to_string(); }
     drop(file);
     args.push(temp.0.to_string_lossy().into_owned());
-    PROCESS_STARTS.fetch_add(1, Ordering::Relaxed);
-
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_secs),
-        Command::new(command)
-            .arg(sub)
-            .args(&args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await;
-    drop(temp);
-    let out = match output {
-        Ok(Ok(o)) if o.status.success() => o,
-        Ok(Ok(o)) => {
-            tracing::warn!(status = %o.status, sub, "rtk exited non-zero; passing through");
-            return text.to_string();
-        }
-        Ok(Err(e)) => {
-            tracing::warn!(command = %command, error = %e, "rtk spawn failed; passing through");
-            return text.to_string();
-        }
+    let mut child = match Command::new(command)
+        .arg(sub)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn() {
+        Ok(child) => child,
         Err(_) => {
-            tracing::warn!(timeout_secs, sub, "rtk timed out; passing through");
+            tracing::warn!(stage = "rtk_spawn_failed", "RTK unavailable; passing through");
             return text.to_string();
         }
     };
-    let s = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+    PROCESS_STARTS.fetch_add(1, Ordering::Relaxed);
+    let Some(stdout) = child.stdout.take() else { return text.to_string(); };
+    // Bound child stdout by input size: anything larger cannot save context.
+    let limit = text.len() as u64 + 1;
+    let output = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
+        let mut bytes = Vec::new();
+        stdout.take(limit).read_to_end(&mut bytes).await?;
+        if bytes.len() as u64 >= limit { return Ok::<_, std::io::Error>(None); }
+        let status = child.wait().await?;
+        Ok(status.success().then_some(bytes))
+    }).await;
+    let bytes = match output {
+        Ok(Ok(Some(bytes))) => bytes,
+        _ => {
+            let _ = child.kill().await;
+            tracing::warn!(stage = "rtk_passthrough", "RTK failed, timed out or exceeded output bound");
+            return text.to_string();
+        }
+    };
+    let Ok(s) = String::from_utf8(bytes) else { return text.to_string(); };
+    let s = s.trim_end().to_string();
     // rtk 输出为空或没省任何东西 → 保留原文（压缩必须严格变短才有意义）
     if s.is_empty() || s.len() >= text.len() {
         text.to_string()
@@ -352,6 +357,14 @@ mod tests {
     }
 
     /// 空文本直接返回
+    #[tokio::test]
+    async fn json_values_and_large_blocks_are_never_sent_to_rtk() {
+        let json = r#"{"secret":"value","result":[1,2,3]}"#;
+        assert_eq!(compress_text("rtk", json, 1).await, json);
+        let large = "x".repeat(CACHE_ITEM_BYTES + 1);
+        assert_eq!(compress_text("rtk", &large, 1).await, large);
+    }
+
     #[tokio::test]
     async fn empty_text_noop() {
         let out = compress_text("rtk", "", 2).await;
