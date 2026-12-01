@@ -84,3 +84,12 @@ unknown limit_source values alone are not evidence of a shared cap. The exact
 upstream scope and Retry-After handling still need live validation. Existing
 local legacy breaker snapshots may contain historical credential-bearing
 identifiers: do not upload unredacted state files or old raw logs.
+
+### Remaining reliability work update
+
+Request-wide Chat dispatch budgets, adaptive probe permits, stale-success
+epoch checks and explicit shared-capacity retry delays have been implemented.
+RTK has opt-in bounded RAM caching and a global process cap. CI and real
+workload replay remain required. Token reservation, precise generation
+throughput, cancellation accounting, and non-chat endpoint budgets remain
+open; do not declare stable until these are validated.

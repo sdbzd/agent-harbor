@@ -22,6 +22,55 @@ static COMPRESSED: AtomicU64 = AtomicU64::new(0);
 static ORIGINAL_CHARS: AtomicU64 = AtomicU64::new(0);
 static SAVED_CHARS: AtomicU64 = AtomicU64::new(0);
 static TOTAL_MS: AtomicU64 = AtomicU64::new(0);
+static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static BUSY_SKIPS: AtomicU64 = AtomicU64::new(0);
+static PROCESS_STARTS: AtomicU64 = AtomicU64::new(0);
+static RTK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+// Opt-in, process-local, exact input matching. Count both original and result
+// bytes against the bound; no cache entries or content are written to disk.
+const CACHE_BYTES: usize = 8 * 1024 * 1024;
+const CACHE_ENTRIES: usize = 128;
+const CACHE_ITEM_BYTES: usize = 512 * 1024;
+const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+struct CacheEntry {
+    command: String,
+    input: String,
+    output: String,
+    inserted: std::time::Instant,
+}
+impl CacheEntry {
+    fn bytes(&self) -> usize { self.command.len() + self.input.len() + self.output.len() }
+}
+static CACHE: std::sync::LazyLock<parking_lot::Mutex<std::collections::VecDeque<CacheEntry>>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::VecDeque::new()));
+
+fn cache_get(command: &str, input: &str) -> Option<String> {
+    let mut cache = CACHE.lock();
+    cache.retain(|e| e.inserted.elapsed() < CACHE_TTL);
+    let pos = cache.iter().position(|e| e.command == command && e.input == input)?;
+    let entry = cache.remove(pos)?;
+    let output = entry.output.clone();
+    cache.push_back(entry);
+    Some(output)
+}
+fn cache_put(command: &str, input: &str, output: &str) {
+    if command.len().saturating_add(input.len()).saturating_add(output.len()) > CACHE_ITEM_BYTES
+        || output.is_empty() || output.len() >= input.len() { return; }
+    let mut cache = CACHE.lock();
+    cache.retain(|e| e.inserted.elapsed() < CACHE_TTL && !(e.command == command && e.input == input));
+    let entry = CacheEntry { command: command.into(), input: input.into(), output: output.into(), inserted: std::time::Instant::now() };
+    let mut bytes: usize = cache.iter().map(CacheEntry::bytes).sum();
+    while cache.len() >= CACHE_ENTRIES || bytes + entry.bytes() > CACHE_BYTES {
+        if let Some(old) = cache.pop_front() { bytes -= old.bytes(); } else { break; }
+    }
+    cache.push_back(entry);
+}
+/// Remove a temporary tool-output file even if its request future is cancelled.
+struct TempOutput(std::path::PathBuf);
+impl Drop for TempOutput {
+    fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+}
 
 /// Process-local observations, never exact tokenizer or upstream billing totals.
 pub fn metrics_snapshot() -> serde_json::Value {
@@ -30,6 +79,9 @@ pub fn metrics_snapshot() -> serde_json::Value {
     serde_json::json!({
         "scope": "since_process_start",
         "attempts": ATTEMPTS.load(Ordering::Relaxed),
+        "cache_hits": CACHE_HITS.load(Ordering::Relaxed),
+        "rtk_process_starts": PROCESS_STARTS.load(Ordering::Relaxed),
+        "busy_skips": BUSY_SKIPS.load(Ordering::Relaxed),
         "compressed_blocks": COMPRESSED.load(Ordering::Relaxed),
         "original_chars_compressed_blocks": original,
         "saved_chars": saved,
@@ -105,21 +157,31 @@ pub async fn compress_text(command: &str, text: &str, timeout_secs: u64) -> Stri
     if text.trim().is_empty() {
         return text.to_string();
     }
+    let Ok(_slot) = RTK_SLOTS.try_acquire() else {
+        BUSY_SKIPS.fetch_add(1, Ordering::Relaxed);
+        return text.to_string();
+    };
     let (sub, mut args) = match classify(text) {
         // --keys-only 只留结构不留值：上下文里通常只需要知道「这坨 JSON 长什么样」
         ContentKind::Json => ("json", vec!["--keys-only".to_string()]),
         ContentKind::Log => ("log", vec![]),
     };
-    // 临时文件（系统 TEMP 目录；随机名防并发冲突）
-    let tmp = std::env::temp_dir().join(format!(
-        "fgw_rtk_{}_{}.txt",
-        std::process::id(),
-        chrono_like_now_nanos()
-    ));
-    if std::fs::write(&tmp, text).is_err() {
-        return text.to_string();
+    // Unique exclusive file creation, restricted permissions on Unix.
+    let path = std::env::temp_dir().join(format!("fgw_rtk_{}.txt", uuid::Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    args.push(tmp.to_string_lossy().into_owned());
+    let Ok(mut file) = options.open(&path) else { return text.to_string(); };
+    let temp = TempOutput(path);
+    use std::io::Write;
+    if file.write_all(text.as_bytes()).is_err() { return text.to_string(); }
+    drop(file);
+    args.push(temp.0.to_string_lossy().into_owned());
+    PROCESS_STARTS.fetch_add(1, Ordering::Relaxed);
 
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(timeout_secs),
@@ -133,7 +195,7 @@ pub async fn compress_text(command: &str, text: &str, timeout_secs: u64) -> Stri
             .output(),
     )
     .await;
-    let _ = std::fs::remove_file(&tmp); // 无论成败都清理
+    drop(temp);
     let out = match output {
         Ok(Ok(o)) if o.status.success() => o,
         Ok(Ok(o)) => {
@@ -158,14 +220,6 @@ pub async fn compress_text(command: &str, text: &str, timeout_secs: u64) -> Stri
     }
 }
 
-/// 粗纳米时间戳：临时文件名唯一化（避免引入 chrono 依赖）。
-fn chrono_like_now_nanos() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
-}
-
 /// 压缩请求的 messages（就地替换满足条件的 tool 文本块）。
 /// 返回 (新请求, 压缩统计: 替换块数, 原始 chars, 压缩后 chars)。
 pub async fn compress_request(
@@ -185,9 +239,20 @@ pub async fn compress_request_with_stats(
     timeout_secs: u64,
     request: &ChatCompletionRequest,
 ) -> (ChatCompletionRequest, usize, usize, usize, usize) {
+    compress_request_with_cache(cfg_command, min_tokens, timeout_secs, false, request).await
+}
+
+pub async fn compress_request_with_cache(
+    cfg_command: &str,
+    min_tokens: u32,
+    timeout_secs: u64,
+    cache_enabled: bool,
+    request: &ChatCompletionRequest,
+) -> (ChatCompletionRequest, usize, usize, usize, usize) {
     // 每请求子进程数量上限：即使 50 个工具块也最多压前 8 个，防极端请求拖满进程表
     const MAX_COMPRESS_PER_REQUEST: usize = 8;
 
+    if !cache_enabled { CACHE.lock().clear(); }
     let mut msgs = request.messages.clone();
     let mut replaced = 0usize;
     let mut attempted = 0usize;
@@ -210,7 +275,15 @@ pub async fn compress_request_with_stats(
         attempted += 1;
         ATTEMPTS.fetch_add(1, Ordering::Relaxed);
         let started = std::time::Instant::now();
-        let compressed = compress_text(cfg_command, text, timeout_secs).await;
+        let cached = if cache_enabled { cache_get(cfg_command, text) } else { None };
+        let compressed = if let Some(hit) = cached {
+            CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            hit
+        } else {
+            let result = compress_text(cfg_command, text, timeout_secs).await;
+            if cache_enabled { cache_put(cfg_command, text, &result); }
+            result
+        };
         TOTAL_MS.fetch_add(started.elapsed().as_millis().min(u64::MAX as u128) as u64, Ordering::Relaxed);
         let after = compressed.chars().count();
         if after < before {
@@ -313,5 +386,19 @@ mod tests {
         assert_eq!(replaced, 0);
         assert_eq!(out.messages.len(), 3);
         assert_eq!(out.messages[0].content.as_str().unwrap(), "you are helpful");
+    }
+}
+
+#[cfg(test)]
+mod bounded_cache_tests {
+    use super::*;
+    #[test]
+    fn exact_cache_matching_and_bounds() {
+        cache_put("test-rtk-cache", "abcabc", "abc");
+        assert_eq!(cache_get("test-rtk-cache", "abcabc").as_deref(), Some("abc"));
+        assert!(cache_get("test-rtk-cache-other", "abcabc").is_none());
+        assert!(cache_get("test-rtk-cache", "abcabd").is_none());
+        cache_put("test-rtk-cache", &"x".repeat(CACHE_ITEM_BYTES), "x");
+        assert!(cache_get("test-rtk-cache", &"x".repeat(CACHE_ITEM_BYTES)).is_none());
     }
 }

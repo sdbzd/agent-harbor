@@ -594,3 +594,22 @@ share a maximum 30-second candidate interval, bounded by remaining total time.
 Already committed streams continue under the existing stall policy. A global
 deadline is not upstream failure evidence. Other endpoint types are not yet
 covered by this shared budget.
+
+### Optional RTK cache and process protection
+
+```yaml
+context_compression:
+  enabled: true
+  command: rtk
+  cache_enabled: true
+```
+
+The opt-in cache matches exact input and executable setting, is limited to
+8 MiB/128 entries and 512 KiB per entry, and expires entries after five
+minutes on cache access. It is RAM only and never included in SQLite or
+logs. Disable caching on shared/sensitive gateways; restarting clears it.
+Two RTK processes may run concurrently across the service; contention passes
+through original text rather than waiting. Temporary files use exclusive
+creation, Unix mode 0600, and best-effort cleanup on cancellation. Only
+successful shorter results are cached. Statistics distinguish cache hits,
+process starts and busy skips; character savings are not billing tokens.

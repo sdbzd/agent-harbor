@@ -1178,10 +1178,11 @@ impl crate::Router {
         }
         let started = std::time::Instant::now();
         let (compressed, attempted, replaced, before, after) =
-            crate::context_compression::compress_request_with_stats(
+            crate::context_compression::compress_request_with_cache(
                 &cfg.command,
                 cfg.min_message_tokens,
                 cfg.timeout_seconds,
+                cfg.cache_enabled,
                 request,
             )
             .await;
@@ -1194,9 +1195,14 @@ impl crate::Router {
                 }
             }
         }
-        if replaced > 0 {
+        if attempted > 0 {
             tracing::info!(
+                request_id = ?request.request_id,
+                stage = "rtk_request",
+                attempts = attempted,
                 blocks = replaced,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                process_metrics = %crate::context_compression::metrics_snapshot(),
                 before_chars = before,
                 after_chars = after,
                 saved_pct = (100.0 * (before - after) as f64 / before.max(1) as f64) as u32,

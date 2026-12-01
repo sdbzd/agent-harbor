@@ -13,6 +13,9 @@ pub struct ContextCompressionConfig {
     pub min_message_tokens: u32,
     #[serde(default = "default_context_compression_timeout_seconds")]
     pub timeout_seconds: u64,
+    /// Opt-in exact-content cache in RAM only (bounded to 8 MiB).
+    #[serde(default)]
+    pub cache_enabled: bool,
 }
 
 impl Default for ContextCompressionConfig {
@@ -22,6 +25,7 @@ impl Default for ContextCompressionConfig {
             command: default_context_compression_command(),
             min_message_tokens: default_context_compression_min_message_tokens(),
             timeout_seconds: default_context_compression_timeout_seconds(),
+            cache_enabled: false,
         }
     }
 }
