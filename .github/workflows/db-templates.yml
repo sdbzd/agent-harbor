@@ -1,0 +1,42 @@
+name: Generate empty SQLite templates
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'examples/init_databases.rs'
+      - 'src/metadata/store.rs'
+      - 'src/provider_rules.rs'
+      - '.github/workflows/db-templates.yml'
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: database-template-generation
+  cancel-in-progress: true
+jobs:
+  generate:
+    if: github.ref == 'refs/heads/main' && github.repository == 'sdbzd/agent-harbor'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Generate schema-only databases from Rust migrations
+        run: |
+          cargo run --locked --example init_databases -- "$RUNNER_TEMP/empty-gateway-db"
+          cargo test --locked --example init_databases
+          mkdir -p db/templates
+          cp "$RUNNER_TEMP/empty-gateway-db/state.db" db/templates/state.db
+          cp "$RUNNER_TEMP/empty-gateway-db/provider-rules.db" db/templates/provider-rules.db
+      - name: Publish verified empty templates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git add db/templates/state.db db/templates/provider-rules.db
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "build: refresh schema-only SQLite database templates"
+          git push origin HEAD:main
+          gh workflow run ci.yml --ref main --repo "$GITHUB_REPOSITORY"
