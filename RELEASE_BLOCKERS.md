@@ -10,11 +10,15 @@ Status snapshot: 2026-12-01. Target: v0.3.0 stable. Current package: 0.3.0-rc.1.
 - [CI 46590221077](https://github.com/sdbzd/agent-harbor/actions/runs/46590221077): adaptive pre-commit time budget, generated request ID reuse, non-stream success usage. Validation in progress.
 - [CI 46590389940](https://github.com/sdbzd/agent-harbor/actions/runs/46590389940): quality rejection consumption and ordinary stream error consumption. Validation in progress.
 
+## Quota architecture decision
+
+Keys are manually configured by the operator. A key is the default local scheduling, health and accounting unit, with operator-configured RPM/RPD/TPM/TPD and reset settings. An independent quota pack is assumed only when the provider actually grants an independent entitlement. Multiple credentials sharing an upstream limit must not multiply that entitlement: the operator must respect the shared cap (for example, use one credential per shared entitlement or configure conservative allocations); known shared limits must be honored. If needed, a small explicit shared-cap guard may be added later without building an account or organization management subsystem. Unknown limits are not proof of unlimited or free usage. Preserve the existing provider-specific account_id connection field; do not reinterpret it as a quota identity. Prioritize atomic per-key token reservations, settlement and recovery over new account abstractions.
+
 ## Release blockers
 
 | ID | State | Implementation and acceptance gate |
 |---|---|---|
-| P0-01 | Open | Account/org/provider/model shared quota ledger and atomic token reservation. Test simultaneous credentials sharing a quota, resets, conservative handling of unknown consumption, and restart recovery. |
+| P0-01 | Open | Key-centric quota accounting and atomic token reservation, reusing existing KeyConfig/KeyPool. Test concurrent reservations against each configured entitlement, reset boundaries, reported/estimated/unknown usage, cancellation, and restart recovery. Honor known shared upstream limits; do not infer independent entitlement from key count. Full account/org management is out of scope. |
 | P0-02 | Partial | Adaptive candidate work now has a configured pre-commit time limit. Generated request IDs are reused across ordinary fallback chains. Still need a common hard attempt budget across all endpoint layers, unique attempt IDs, scope-aware errors, and versioned key state. |
 | P0-03 | Partial | Stream memory bounding passed baseline CI. Deferred adaptive success, quality rejection accounting and ordinary error-path consumption have been changed. Still need targeted fault injection, exactly-once accounting including generator drop/cancellation, adapter coverage, reported versus estimated token handling and multi-hour tests. |
 | P1-01 | Open | Atomic runtime configuration snapshot, SQLite writer isolation, reservation journal, database lock/disk-full/process-exit recovery on Windows and Linux. |
