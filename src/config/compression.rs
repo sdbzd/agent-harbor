@@ -27,7 +27,7 @@ impl Default for ContextCompressionConfig {
 }
 
 fn default_context_compression_command() -> String {
-    "G:\\ai\\AgentsTools\\rtk.exe".into()
+    "rtk".into()
 }
 
 fn default_context_compression_min_message_tokens() -> u32 {

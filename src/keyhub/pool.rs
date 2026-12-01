@@ -1251,11 +1251,6 @@ impl KeyPool {
         };
         let now = chrono::Utc::now().timestamp() as u64;
         k.reset_rate_windows(now);
-        let now_min = now / 60;
-        let now_day = now / 86400;
-        let rpm_sent = current_minute_count(k.rpm_window_start, k.rpm_count, now_min);
-        let _rpd_sent = current_day_count(k.rpd_window_start, k.rpd_count, now_day);
-
         // If provider tells us the absolute limit, tighten to it
         if let Some(limit) = limits.rpm_limit
             && can_observed_limit_update(&k.rpm_limit_source)
@@ -1265,37 +1260,27 @@ impl KeyPool {
                 k.rpm_limit_source = Some("response_headers".to_string());
             }
         }
-        // If provider tells us remaining, infer limit = remaining + sent
-        if let Some(remaining) = limits.rpm_remaining
-            && can_observed_limit_update(&k.rpm_limit_source)
-        {
-            let inferred = rpm_sent.saturating_add(remaining);
-            tighten_observed_limit(&mut k.rpm_limit, inferred);
-            if k.rpm_limit.is_some() {
-                k.rpm_limit_source = Some("response_headers".to_string());
-            }
-        }
-
         // Token limits
         if let Some(limit) = limits.tpm_limit
             && (k.tpm_limit.is_none() || limit < k.tpm_limit.unwrap())
         {
             k.tpm_limit = Some(limit);
         }
-        if let Some(remaining) = limits.tpm_remaining {
-            let current_tpm = k.tpm_prompt_count.saturating_add(k.tpm_completion_count);
-            let inferred = current_tpm.saturating_add(remaining);
-            if k.tpm_limit.is_none() || inferred < k.tpm_limit.unwrap() {
-                k.tpm_limit = Some(inferred);
-            }
-        }
-
-        // Infer daily limit when remaining is near-zero and we've sent a lot
-        if limits.rpm_remaining.is_some_and(|r| r <= 2) && rpm_sent >= 5 {
-            tighten_observed_limit(&mut k.rpd_limit, rpm_sent);
+        // Remaining allowance is not an absolute limit: requests may have been
+        // made elsewhere, and provider windows need not match local windows.
+        // Never derive RPD from RPM or TPM from remaining token counts.
+        if let Some(limit) = limits.rpd_limit
+            && can_observed_limit_update(&k.rpd_limit_source)
+        {
+            tighten_observed_limit(&mut k.rpd_limit, limit);
             if k.rpd_limit.is_some() {
                 k.rpd_limit_source = Some("response_headers".to_string());
             }
+        }
+        if let Some(limit) = limits.tpd_limit
+            && (k.tpd_limit.is_none() || limit < k.tpd_limit.unwrap())
+        {
+            k.tpd_limit = Some(limit);
         }
 
         tracing::debug!(

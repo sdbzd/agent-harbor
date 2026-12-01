@@ -93,6 +93,7 @@ impl crate::Router {
     ) -> GatewayResult<ChatResponse> {
         let request_id = request.request_id.clone()
             .unwrap_or_else(|| format!("req-{}", Uuid::new_v4()));
+        let request = self.compress_context_if_enabled(&request).await;
         let chain = self.model_fallback_chain(&request.model);
         let mut last_error = None;
         for (idx, model) in chain.iter().enumerate() {
@@ -139,6 +140,7 @@ impl crate::Router {
         }
         let request_id = request.request_id.clone()
             .unwrap_or_else(|| format!("req-{}", Uuid::new_v4()));
+        let request = self.compress_context_if_enabled(&request).await;
         let chain = self.model_fallback_chain(&request.model);
         let mut last_error = None;
         for (idx, model) in chain.iter().enumerate() {
@@ -178,6 +180,7 @@ impl crate::Router {
         if let Some(reason) = crate::router::core::validate_chat_request_shape(&request) {
             return Err(GatewayError::InvalidRequest(reason));
         }
+        let request = self.compress_context_if_enabled(&request).await;
         self.chat_inner(&request, false).await
     }
 
@@ -191,9 +194,6 @@ impl crate::Router {
         let model = &request.model;
         let agent_name = request.agent_name.clone();
         let request_id = request.request_id.clone().unwrap_or_else(|| format!("req-{}", uuid::Uuid::new_v4()));
-
-        // Compress context if enabled
-        let request = self.compress_context_if_enabled(request).await;
 
         // Resolve the model
         let route = self.resolve(model, agent_name.as_deref())?;
@@ -634,7 +634,8 @@ impl crate::Router {
         &self,
         request: &ChatCompletionRequest,
     ) -> GatewayResult<StreamResponse> {
-        self.chat_stream_inner(request, false).await
+        let request = self.compress_context_if_enabled(request).await;
+        self.chat_stream_inner(&request, false).await
     }
 
     /// 实际执行体（流式）。`allow_rate_limited_keys` 供跨模型 fallback 的备选
@@ -653,9 +654,6 @@ impl crate::Router {
             .request_id
             .clone()
             .unwrap_or_else(|| format!("req-{}", Uuid::new_v4()));
-
-        // Compress context if enabled
-        let request = self.compress_context_if_enabled(request).await;
 
         // Resolve the model
         let route = self.resolve(model, agent_name.as_deref())?;
@@ -1113,7 +1111,7 @@ impl crate::Router {
     /// `src/context_compression.rs` 模块注释）。配置来自 config.yaml 的
     /// `context_compression`（enabled / command / min_message_tokens /
     /// timeout_seconds），热加载即时生效；任何压缩失败原样透传。
-    async fn compress_context_if_enabled(
+    pub(crate) async fn compress_context_if_enabled(
         &self,
         request: &ChatCompletionRequest,
     ) -> ChatCompletionRequest {

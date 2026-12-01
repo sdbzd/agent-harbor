@@ -112,41 +112,26 @@ pub async fn sync_cloudflare_key_rules_once(
         let limits_url = template.replace("{account_id}", &account_id);
         match fetch_cloudflare_limits(client, &limits_url, &key).await {
             Ok(limits) => {
-                // DERIVED, NOT OFFICIAL. The endpoint reports a *monthly*
-                // remaining allowance expressed in tokens; dividing by 30 is a
-                // convenience proxy for a daily share. Cloudflare's actual daily
-                // constraint is the Neuron allocation (free tier: 10,000
-                // Neurons/day, reset 00:00 UTC) and Neurons are not tokens, so
-                // this number is an approximation in the right direction, not the
-                // provider's own limit. It is installed with source
-                // "official_api" below only because the sync signature carries a
-                // single source for all four limits; a per-limit source would let
-                // it be marked as derived so that observed 429s could correct it.
-                let tpd_limit = limits.remaining_tokens.map(|r| {
-                    // Monthly remaining → daily budget estimate (÷30)
-                    (r / 30).min(u32::MAX as u64) as u32
-                });
-                let tpm_limit = limits.rpm;
-
-                if keyhub.apply_all_limits(
+                // Only apply fields with the same unit and window as the source.
+                // Monthly remaining allowance is informational, not a daily cap;
+                // requests_per_minute is not tokens_per_minute.
+                keyhub.apply_all_limits(
                     CLOUDFLARE_PROVIDER,
                     &key,
-                    tpm_limit,
-                    None,      // RPD from headers/429 learning, not from monthly quota
-                    tpm_limit, // TPM ≈ RPM for token-based rate limiting
-                    tpd_limit,
+                    limits.rpm,
+                    None,
+                    None,
+                    None,
                     "official_api",
-                ) {
-                    tracing::info!(
-                        provider = CLOUDFLARE_PROVIDER,
-                        key_id = %key_fingerprint(&key),
-                        tpm_limit = ?tpm_limit,
-                        tpd_limit = ?tpd_limit,
-                        monthly_remaining = ?limits.remaining_tokens,
-                        stage = "rate_rule_sync",
-                        "Cloudflare key limits synced"
-                    );
-                }
+                );
+                tracing::info!(
+                    provider = CLOUDFLARE_PROVIDER,
+                    key_id = %key_fingerprint(&key),
+                    rpm_limit = ?limits.rpm,
+                    monthly_remaining = ?limits.remaining_tokens,
+                    stage = "rate_rule_sync",
+                    "Cloudflare limits observed without deriving token caps"
+                );
             }
             Err(error) => {
                 tracing::warn!(
@@ -183,7 +168,7 @@ async fn fetch_cloudflare_limits(
 
     Ok(CloudflareLimits {
         remaining_tokens: monthly_remaining,
-        rpm: requests_per_minute.map(|r| r as u32),
+        rpm: requests_per_minute.and_then(|r| u32::try_from(r).ok()),
     })
 }
 

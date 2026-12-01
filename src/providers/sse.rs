@@ -179,7 +179,7 @@ pub(crate) fn request_end_policy(
     if configured == StreamEndPolicy::CleanEofText {
         let tool_request = ["tools", "functions", "tool_choice", "function_call", "response_format"]
             .iter().any(|name| request.extra.get(*name).is_some_and(|v| !v.is_null()));
-        let multi_choice = request.extra.get("n").and_then(Value::as_u64).is_some_and(|n| n != 1);
+        let multi_choice = request.n.is_some_and(|n| n != 1);
         if tool_request || multi_choice {
             return StreamEndPolicy::FinishOrDone;
         }

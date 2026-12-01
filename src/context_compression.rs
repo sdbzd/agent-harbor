@@ -156,11 +156,12 @@ pub async fn compress_request(
 
     let mut msgs = request.messages.clone();
     let mut replaced = 0usize;
+    let mut attempted = 0usize;
     let mut before_total = 0usize;
     let mut after_total = 0usize;
 
     for msg in msgs.iter_mut() {
-        if replaced >= MAX_COMPRESS_PER_REQUEST {
+        if attempted >= MAX_COMPRESS_PER_REQUEST {
             break;
         }
         if msg.role != "tool" {
@@ -168,10 +169,11 @@ pub async fn compress_request(
         }
         // 只处理纯文本 content（string 形态）；数组/多模态 content 不碰
         let Some(text) = msg.content.as_str() else { continue };
-        if est_tokens(text) < min_tokens || is_anchor_like(text) {
+        if est_tokens(text) < min_tokens || is_anchor_like(text) || classify(text) == ContentKind::Json {
             continue;
         }
         let before = text.chars().count();
+        attempted += 1;
         let compressed = compress_text(cfg_command, text, timeout_secs).await;
         let after = compressed.chars().count();
         if after < before {
