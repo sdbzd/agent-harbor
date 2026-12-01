@@ -435,6 +435,8 @@ pub struct KeyState {
     pub fail_count: u32,
     /// Timestamp (epoch seconds) when cooldown expires. None if not in cooldown.
     pub cooldown_until: Option<u64>,
+    #[serde(default)]
+    pub cooldown_source: Option<String>,
     /// Last successful request time (epoch seconds).
     #[serde(default)]
     pub last_success_at: Option<u64>,
@@ -486,6 +488,10 @@ pub struct KeyState {
     /// Max tokens per day (None = unlimited).
     #[serde(default)]
     pub tpd_limit: Option<u32>,
+    #[serde(default)]
+    pub tpm_limit_source: Option<String>,
+    #[serde(default)]
+    pub tpd_limit_source: Option<String>,
 
     /// Request count in current minute window.
     #[serde(default)]
@@ -593,6 +599,7 @@ impl Clone for KeyState {
             status: self.status.clone(),
             fail_count: self.fail_count.clone(),
             cooldown_until: self.cooldown_until.clone(),
+            cooldown_source: self.cooldown_source.clone(),
             last_success_at: self.last_success_at.clone(),
             last_error_at: self.last_error_at.clone(),
             last_error_status: self.last_error_status.clone(),
@@ -609,7 +616,9 @@ impl Clone for KeyState {
             rpm_limit_source: self.rpm_limit_source.clone(),
             rpd_limit_source: self.rpd_limit_source.clone(),
             tpm_limit: self.tpm_limit.clone(),
+            tpm_limit_source: self.tpm_limit_source.clone(),
             tpd_limit: self.tpd_limit.clone(),
+            tpd_limit_source: self.tpd_limit_source.clone(),
             rpm_count: self.rpm_count.clone(),
             rpd_count: self.rpd_count.clone(),
             tpm_prompt_count: self.tpm_prompt_count.clone(),
@@ -643,6 +652,7 @@ impl KeyState {
             status: KeyStatus::Available,
             fail_count: 0,
             cooldown_until: None,
+            cooldown_source: None,
             last_success_at: None,
             last_error_at: None,
             last_error_status: None,
@@ -658,7 +668,9 @@ impl KeyState {
             rpm_limit_source: None,
             rpd_limit_source: None,
             tpm_limit: None,
+            tpm_limit_source: None,
             tpd_limit: None,
+            tpd_limit_source: None,
             rpm_count: 0,
             rpd_count: 0,
             tpm_prompt_count: 0,

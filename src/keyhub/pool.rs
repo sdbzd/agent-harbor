@@ -56,6 +56,8 @@ impl KeyPool {
                 state.rpd_limit_source = key.rpd_limit().map(|_| "config".to_string());
                 state.tpm_limit = key.tpm_limit();
                 state.tpd_limit = key.tpd_limit();
+                state.tpm_limit_source = state.tpm_limit.map(|_| "config".into());
+                state.tpd_limit_source = state.tpd_limit.map(|_| "config".into());
                 // ⑯ 控制台停用：直接置 Disabled，`acquire_key` 会跳过它。
                 // 停用是运维动作，不是「失败」——不记 fail_count，不参与冷却。
                 // reason 用 `operator_disabled` 与 401 的 `auth_failed` 区分：
@@ -261,6 +263,7 @@ impl KeyPool {
             configured.models_last_error = saved.models_last_error.clone();
             configured.fail_count = saved.fail_count;
             configured.cooldown_until = saved.cooldown_until;
+            configured.cooldown_source = saved.cooldown_source.clone();
             configured.last_success_at = saved.last_success_at;
             configured.last_error_at = saved.last_error_at;
             configured.last_error_status = saved.last_error_status;
@@ -304,6 +307,14 @@ impl KeyPool {
                     configured.rpd_limit_source = None;
                 }
             }
+            if configured.tpm_limit.is_none() && matches!(saved.tpm_limit_source.as_deref(), Some("official_api" | "response_headers")) {
+                configured.tpm_limit = saved.tpm_limit;
+                configured.tpm_limit_source = saved.tpm_limit_source.clone();
+            }
+            if configured.tpd_limit.is_none() && matches!(saved.tpd_limit_source.as_deref(), Some("official_api" | "response_headers")) {
+                configured.tpd_limit = saved.tpd_limit;
+                configured.tpd_limit_source = saved.tpd_limit_source.clone();
+            }
             configured.rpm_count = saved.rpm_count;
             configured.rpd_count = saved.rpd_count;
             configured.tpm_prompt_count = saved.tpm_prompt_count;
@@ -340,6 +351,7 @@ impl KeyPool {
             {
                 configured.status = KeyStatus::Disabled;
                 configured.cooldown_until = None;
+                configured.cooldown_source = None;
                 configured.next_probe_at = None;
                 configured.status_updated_at = Some(chrono::Utc::now().timestamp() as u64);
                 tracing::warn!(
@@ -384,6 +396,7 @@ impl KeyPool {
                         key.status = KeyStatus::Available;
                         key.fail_count = 0;
                         key.cooldown_until = None;
+                        key.cooldown_source = None;
                         key.next_probe_at = None;
                         key.availability_reason = None;
                         key.availability_model = None;
@@ -412,6 +425,7 @@ impl KeyPool {
                         // 保留——再 429 直接跳更高档，无需中间 Probing 态。
                         key.status = KeyStatus::Available;
                         key.cooldown_until = None;
+                        key.cooldown_source = None;
                         key.next_probe_at = None;
                         key.availability_reason = None;
                         key.availability_model = None;
@@ -487,7 +501,8 @@ impl KeyPool {
         }
         if k.status == KeyStatus::Probing {
             k.status = KeyStatus::Cooldown;
-            k.cooldown_until = Some(now + self.routing.transient_key_cooldown_seconds);
+            k.cooldown_until = Some(now.saturating_add(self.routing.transient_key_cooldown_seconds));
+            k.cooldown_source = Some("local_policy".into());
             k.status_updated_at = Some(now);
             tracing::info!(
                 provider = %self.provider_name,
@@ -577,8 +592,20 @@ impl KeyPool {
                     updated_key.rpd_limit = None;
                     updated_key.rpd_limit_source = None;
                 }
-                if let Some(limit) = new_key_config.tpm_limit() { updated_key.tpm_limit = Some(limit); }
-                if let Some(limit) = new_key_config.tpd_limit() { updated_key.tpd_limit = Some(limit); }
+                if let Some(limit) = new_key_config.tpm_limit() {
+                    updated_key.tpm_limit = Some(limit);
+                    updated_key.tpm_limit_source = Some("config".into());
+                } else if updated_key.tpm_limit_source.as_deref() == Some("config") {
+                    updated_key.tpm_limit = None;
+                    updated_key.tpm_limit_source = None;
+                }
+                if let Some(limit) = new_key_config.tpd_limit() {
+                    updated_key.tpd_limit = Some(limit);
+                    updated_key.tpd_limit_source = Some("config".into());
+                } else if updated_key.tpd_limit_source.as_deref() == Some("config") {
+                    updated_key.tpd_limit = None;
+                    updated_key.tpd_limit_source = None;
+                }
                 // Changing the reset offset should not immediately erase quota history.
                 // New offsets apply at restart; existing in-flight/window state is retained here.
                 // ⑯ 控制台开关：停用 → Disabled；解除 → 从 operator_disabled 回 Available。
@@ -616,6 +643,8 @@ impl KeyPool {
                 state.rpd_limit = key_config.rpd_limit();
                 state.tpm_limit = key_config.tpm_limit();
                 state.tpd_limit = key_config.tpd_limit();
+                state.tpm_limit_source = state.tpm_limit.map(|_| "config".into());
+                state.tpd_limit_source = state.tpd_limit.map(|_| "config".into());
                 state.rpm_limit_source = key_config.rpm_limit().map(|_| "config".to_string());
                 state.rpd_limit_source = key_config.rpd_limit().map(|_| "config".to_string());
                 // ⑯ 控制台停用（新 key 首次出现）
@@ -732,7 +761,8 @@ impl KeyPool {
             k.total_fail_count = k.total_fail_count.saturating_add(1);
             if k.fail_count >= threshold {
                 k.status = KeyStatus::Cooldown;
-                k.cooldown_until = Some(now + self.routing.transient_key_cooldown_seconds);
+                k.cooldown_until = Some(now.saturating_add(self.routing.transient_key_cooldown_seconds));
+                k.cooldown_source = Some("local_policy".into());
                 k.next_probe_at = k.cooldown_until;
                 k.availability_reason = Some(format!("quality_waste:{category}"));
                 k.availability_model = None;
@@ -781,7 +811,8 @@ impl KeyPool {
             k.fail_count = k.fail_count.saturating_add(1);
             k.total_fail_count = k.total_fail_count.saturating_add(1);
             k.status = KeyStatus::Cooldown;
-            k.cooldown_until = Some(now + self.routing.transient_key_cooldown_seconds);
+            k.cooldown_until = Some(now.saturating_add(self.routing.transient_key_cooldown_seconds));
+            k.cooldown_source = Some("local_policy".into());
             k.next_probe_at = k.cooldown_until;
             k.availability_reason = Some(reason.to_string());
             k.availability_model = None;
@@ -833,7 +864,8 @@ impl KeyPool {
                 // Key-wide exhaustion (daily quota, credits, billing)
                 // → mark the entire key as RateLimited
                 k.status = KeyStatus::RateLimited;
-                k.cooldown_until = Some(now + cooldown_s);
+                k.cooldown_until = Some(now.saturating_add(cooldown_s));
+                k.cooldown_source = Some(if retry_after_seconds.is_some_and(|s| s > 0) { "upstream_retry_after" } else { "local_policy" }.into());
                 k.next_probe_at = k.cooldown_until;
                 tracing::warn!(
                     provider = %self.provider_name,
@@ -849,6 +881,7 @@ impl KeyPool {
                 // → keep the key Available for other models.
                 // Per-model cooldown is enforced by deployment_state in metadata.
                 k.cooldown_until = None;
+                k.cooldown_source = None;
                 k.next_probe_at = None;
                 tracing::debug!(
                     provider = %self.provider_name,
@@ -987,7 +1020,8 @@ impl KeyPool {
                         );
                     }
                     k.status = KeyStatus::RateLimited;
-                    k.cooldown_until = Some(now + cooldown_s);
+                    k.cooldown_until = Some(now.saturating_add(cooldown_s));
+                    k.cooldown_source = Some(cooldown_source.into());
                     k.next_probe_at = k.cooldown_until;
                     k.availability_reason = Some("rate_limited".to_string());
                     k.availability_model = None;
@@ -1035,14 +1069,19 @@ impl KeyPool {
 
                 // Determine cooldown: upstream Retry-After > provider reset boundary > 1h fallback
                 let cooldown_s = if let Some(ra) = retry_after_seconds {
-                    ra.clamp(1, 3600) // Cap at 1h max for upstream Retry-After
+                    ra.max(1) // Never retry before the upstream's stated delay
                 } else if let Some(rb) = crate::limit_policy::policy_for(&self.provider_name).reset_boundary_utc {
                     rb.seconds_until_next(now).clamp(60, 86400) // Provider's actual reset boundary, min 1min max 24h
                 } else {
                     3600 // 1h fallback for undisclosed providers (not 24h)
                 };
 
-                k.cooldown_until = Some(now + cooldown_s);
+                k.cooldown_until = Some(now.saturating_add(cooldown_s));
+                k.cooldown_source = Some(if retry_after_seconds.is_some() {
+                    "upstream_retry_after"
+                } else if crate::limit_policy::policy_for(&self.provider_name).reset_boundary_utc.is_some() {
+                    "provider_reset_rule"
+                } else { "local_policy" }.into());
                 k.next_probe_at = k.cooldown_until;
                 k.availability_reason = Some("quota_exhausted".to_string());
                 k.availability_model = None;
@@ -1070,7 +1109,8 @@ impl KeyPool {
 
         if key.fail_count >= self.routing.fail_threshold {
             key.status = KeyStatus::Cooldown;
-            key.cooldown_until = Some(now + self.routing.transient_key_cooldown_seconds);
+            key.cooldown_until = Some(now.saturating_add(self.routing.transient_key_cooldown_seconds));
+            key.cooldown_source = Some("local_policy".into());
             key.next_probe_at = key.cooldown_until;
             key.availability_reason = Some("transient_failures".to_string());
             key.availability_model = None;
@@ -1136,6 +1176,7 @@ impl KeyPool {
                     status: k.status,
                     fail_count: k.fail_count,
                     cooldown_until: k.cooldown_until,
+                    cooldown_source: k.cooldown_source.clone(),
                     last_success_at: k.last_success_at,
                     last_error_at: k.last_error_at,
                     last_error_status: k.last_error_status,
@@ -1151,7 +1192,9 @@ impl KeyPool {
                 rpm_limit_source: k.rpm_limit_source.clone(),
                 rpd_limit_source: k.rpd_limit_source.clone(),
                 tpm_limit: k.tpm_limit,
+                    tpm_limit_source: k.tpm_limit_source.clone(),
                 tpd_limit: k.tpd_limit,
+                    tpd_limit_source: k.tpd_limit_source.clone(),
                 rpm_count: k.rpm_count,
                 rpd_count: k.rpd_count,
                 tpm_prompt_count: k.tpm_prompt_count,
@@ -1183,6 +1226,7 @@ impl KeyPool {
         key.status = KeyStatus::Available;
         key.fail_count = 0;
         key.cooldown_until = None;
+        key.cooldown_source = None;
         key.next_probe_at = None;
         key.availability_reason = None;
         key.availability_model = None;
@@ -1210,6 +1254,7 @@ impl KeyPool {
             status: key.status,
             fail_count: key.fail_count,
             cooldown_until: key.cooldown_until,
+                    cooldown_source: key.cooldown_source.clone(),
             last_success_at: key.last_success_at,
             last_error_at: key.last_error_at,
             last_error_status: key.last_error_status,
@@ -1225,7 +1270,9 @@ impl KeyPool {
             rpm_limit_source: key.rpm_limit_source.clone(),
             rpd_limit_source: key.rpd_limit_source.clone(),
             tpm_limit: key.tpm_limit,
+                    tpm_limit_source: key.tpm_limit_source.clone(),
             tpd_limit: key.tpd_limit,
+                    tpd_limit_source: key.tpd_limit_source.clone(),
             rpm_count: key.rpm_count,
             rpd_count: key.rpd_count,
             tpm_prompt_count: key.tpm_prompt_count,
@@ -1265,6 +1312,7 @@ impl KeyPool {
             && (k.tpm_limit.is_none() || limit < k.tpm_limit.unwrap())
         {
             k.tpm_limit = Some(limit);
+            k.tpm_limit_source = Some("response_headers".into());
         }
         // Remaining allowance is not an absolute limit: requests may have been
         // made elsewhere, and provider windows need not match local windows.
@@ -1281,6 +1329,7 @@ impl KeyPool {
             && (k.tpd_limit.is_none() || limit < k.tpd_limit.unwrap())
         {
             k.tpd_limit = Some(limit);
+            k.tpd_limit_source = Some("response_headers".into());
         }
 
         tracing::debug!(

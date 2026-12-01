@@ -556,11 +556,13 @@ impl KeyHub {
             && (source == "official_api" || state.tpm_limit.is_none())
         {
             state.tpm_limit = Some(limit);
+            state.tpm_limit_source = Some(source.to_string());
         }
         if let Some(limit) = tpd_limit
             && (source == "official_api" || state.tpd_limit.is_none())
         {
             state.tpd_limit = Some(limit);
+            state.tpd_limit_source = Some(source.to_string());
         }
         true
     }

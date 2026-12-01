@@ -314,12 +314,12 @@ pub async fn admin_keys(State(state): State<AppState>) -> Json<serde_json::Value
                 let rpm_used = if rpm_window_active { k.rpm_count } else { 0 };
                 let rpd_used = if rpd_window_active { k.rpd_count } else { 0 };
                 let tpm_used = if rpm_window_active {
-                    k.tpm_prompt_count + k.tpm_completion_count
+                    k.tpm_prompt_count.saturating_add(k.tpm_completion_count)
                 } else {
                     0
                 };
                 let tpd_used = if rpd_window_active {
-                    k.tpd_prompt_count + k.tpd_completion_count
+                    k.tpd_prompt_count.saturating_add(k.tpd_completion_count)
                 } else {
                     0
                 };
@@ -370,12 +370,16 @@ pub async fn admin_keys(State(state): State<AppState>) -> Json<serde_json::Value
                     "availability_model": k.availability_model,
                     "next_probe_at": k.next_probe_at,
                     "cooldown_until": k.cooldown_until,
+                    "cooldown_source": k.cooldown_source,
+                    "cooldown_remaining_seconds": k.cooldown_until.map(|until| until.saturating_sub(now_secs)),
+                    "observed_at": now_secs,
+                    "in_flight": k.in_flight.load(std::sync::atomic::Ordering::Relaxed),
                     "models": k.models,
                     "rate_limits": {
                         "rpm": { "limit": k.rpm_limit, "used": rpm_used, "percent": rpm_pct, "source": k.rpm_limit_source.clone() },
                         "rpd": { "limit": k.rpd_limit, "used": rpd_used, "percent": rpd_pct, "source": k.rpd_limit_source.clone() },
-                        "tpm": { "limit": k.tpm_limit, "used": tpm_used, "percent": tpm_pct },
-                        "tpd": { "limit": k.tpd_limit, "used": tpd_used, "percent": tpd_pct },
+                        "tpm": { "limit": k.tpm_limit, "used": tpm_used, "percent": tpm_pct, "source": k.tpm_limit_source.clone() },
+                        "tpd": { "limit": k.tpd_limit, "used": tpd_used, "percent": tpd_pct, "source": k.tpd_limit_source.clone() },
                     },
                     "rate_usage": key_rate_usage_json(&k),
                 })
@@ -472,6 +476,15 @@ pub(crate) fn key_rate_usage_json(k: &crate::models::KeyState) -> serde_json::Va
                 "limit": limit,
                 "used": used,
                 "remaining": remaining,
+                "limit_source": match name {
+                    "rpm" => k.rpm_limit_source.as_deref(),
+                    "rpd" => k.rpd_limit_source.as_deref(),
+                    "tpm" => k.tpm_limit_source.as_deref(),
+                    "tpd" => k.tpd_limit_source.as_deref(),
+                    _ => None,
+                },
+                "remaining_source": "gateway_calculated",
+                "usage_source": "gateway_tracked",
                 "percent": percent,
                 "window_active": window_active,
                 "exhausted": axis_exhausted,
@@ -479,9 +492,7 @@ pub(crate) fn key_rate_usage_json(k: &crate::models::KeyState) -> serde_json::Va
         );
     }
 
-    let display_percent = if blocked_by_status {
-        Some(100.0)
-    } else if constrained {
+    let display_percent = if constrained {
         Some(max_percent)
     } else {
         None
@@ -496,9 +507,7 @@ pub(crate) fn key_rate_usage_json(k: &crate::models::KeyState) -> serde_json::Va
         "blocked_by_status": blocked_by_status,
         "display_percent": display_percent,
         "max_percent": if constrained { Some(max_percent) } else { None },
-        "headroom_percent": if blocked_by_status {
-            Some(0.0)
-        } else if constrained {
+        "headroom_percent": if constrained {
             Some((100.0 - max_percent).max(0.0))
         } else {
             None
@@ -508,8 +517,8 @@ pub(crate) fn key_rate_usage_json(k: &crate::models::KeyState) -> serde_json::Va
 
 fn admin_key_status_json(k: crate::models::KeyState) -> serde_json::Value {
     let key = k.masked_key();
-    let tpm_total = k.tpm_prompt_count + k.tpm_completion_count;
-    let tpd_total = k.tpd_prompt_count + k.tpd_completion_count;
+    let tpm_total = k.tpm_prompt_count.saturating_add(k.tpm_completion_count);
+    let tpd_total = k.tpd_prompt_count.saturating_add(k.tpd_completion_count);
     let rate_usage = key_rate_usage_json(&k);
     json!({
         "key_id": k.key_id,

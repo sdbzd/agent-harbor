@@ -3,9 +3,12 @@
 /keys.yaml
 /keys.yml
 /state.json*
-/*.db
-/*.db-*
-/*.sqlite*
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
 /.env
 /logs/
 /models.cache*
@@ -15,3 +18,7 @@
 /*.pem
 /*.key
 __pycache__/
+
+# Only reproducible, non-runtime database templates may be tracked.
+!/db/templates/state.db
+!/db/templates/provider-rules.db
