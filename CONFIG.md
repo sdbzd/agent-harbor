@@ -375,21 +375,42 @@ than 2 hours.
 
 ### context_compression
 
-Optional local compression for large tool/log outputs before they are sent to an
-upstream model.
+Optional RTK compression of large tool outputs before ordinary or adaptive
+chat routing, once per request before model fallback. Install RTK separately;
+it is not a required runtime dependency.
 
 ```yaml
 context_compression:
   enabled: false
-  command: "G:\\ai\\AgentsTools\\rtk.exe"
+  command: rtk
   min_message_tokens: 2000
   timeout_seconds: 3
 ```
 
-When enabled, the router calls `rtk pipe --ultra-compact` only for large
-`role=tool` message content. Normal user, system, and assistant messages are not
-compressed. If RTK fails, times out, or produces output that is not smaller than
-the original content, the gateway keeps the original message.
+Use an absolute executable path if RTK is not on PATH. The gateway uses
+the RTK log subcommand for eligible large tool text, with at most eight
+invocations per request. JSON values, code-like content and explicitly
+protected content are not compressed by the automatic request path.
+User, system and assistant messages are unchanged. Failed or ineffective
+compression passes through the original content. The timeout applies per
+invocation; the outer gateway request deadline still applies.
+Reported character savings are not exact tokenizer measurements.
+
+### Quota and cooldown interpretation
+
+The provider's entitlement and the gateway's observed usage are separate.
+An absent limit is unknown, not evidence of unlimited usage. Configure
+only verified limits and respect shared upstream quota scopes. Do not
+derive a daily limit from a minute counter, or convert requests to tokens.
+Cloudflare monthly remaining allowance must not be used as an official
+daily token cap. Some generic rate-limit header names remain ambiguous;
+provider-specific interpretation and provenance for each dimension are
+remaining release gates.
+
+A local cooldown is the gateway's next eligible retry time, not a
+guarantee that the upstream has restored quota. The diagnostics endpoint
+currently exposes timestamps; a live countdown, separate upstream reset
+time, and per-axis source labels remain planned.
 
 ### adaptive_routing
 
