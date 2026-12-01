@@ -94,7 +94,7 @@ impl RetryBackoff {
 }
 
 /// Circuit breaker configuration per provider.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct CircuitBreakerConfig {
     #[serde(default = "default_cb_failure_threshold")]
     pub failure_threshold: u32,

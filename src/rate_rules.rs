@@ -39,18 +39,26 @@ pub fn start_openrouter_key_rule_sync(
     keyhub: Arc<KeyHub>,
     client: reqwest::Client,
     rules: Arc<ProviderRuleStore>,
-    base_url: String,
+    live: crate::config::LiveConfig,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            let (enabled, interval) =
-                sync_schedule(&rules, OPENROUTER_PROVIDER, &base_url, OPENROUTER_DEFAULT_SYNC_INTERVAL);
-            if enabled {
-                sync_openrouter_key_rules_once(keyhub.clone(), &client, &rules, &base_url).await;
-                tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
-            } else {
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            }
+            let interval = {
+                let _runtime = live.runtime_read().await;
+                let config = live.load();
+                match config.providers.get(OPENROUTER_PROVIDER).filter(|provider| provider.enabled) {
+                    Some(provider) => {
+                        let (enabled, interval) =
+                            sync_schedule(&rules, OPENROUTER_PROVIDER, &provider.base_url, OPENROUTER_DEFAULT_SYNC_INTERVAL);
+                        if enabled {
+                            sync_openrouter_key_rules_once(keyhub.clone(), &client, &rules, &provider.base_url).await;
+                            interval.max(1)
+                        } else { 60 }
+                    }
+                    None => 60,
+                }
+            };
+            tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
         }
     })
 }
@@ -64,18 +72,26 @@ pub fn start_cloudflare_key_rule_sync(
     keyhub: Arc<KeyHub>,
     client: reqwest::Client,
     rules: Arc<ProviderRuleStore>,
-    base_url: String,
+    live: crate::config::LiveConfig,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            let (enabled, interval) =
-                sync_schedule(&rules, CLOUDFLARE_PROVIDER, &base_url, CLOUDFLARE_DEFAULT_SYNC_INTERVAL);
-            if enabled {
-                sync_cloudflare_key_rules_once(keyhub.clone(), &client, &rules, &base_url).await;
-                tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
-            } else {
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            }
+            let interval = {
+                let _runtime = live.runtime_read().await;
+                let config = live.load();
+                match config.providers.get(CLOUDFLARE_PROVIDER).filter(|provider| provider.enabled) {
+                    Some(provider) => {
+                        let (enabled, interval) =
+                            sync_schedule(&rules, CLOUDFLARE_PROVIDER, &provider.base_url, CLOUDFLARE_DEFAULT_SYNC_INTERVAL);
+                        if enabled {
+                            sync_cloudflare_key_rules_once(keyhub.clone(), &client, &rules, &provider.base_url).await;
+                            interval.max(1)
+                        } else { 60 }
+                    }
+                    None => 60,
+                }
+            };
+            tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
         }
     })
 }

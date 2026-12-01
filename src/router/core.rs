@@ -112,6 +112,7 @@ pub(crate) struct StreamCancellationGuard {
     usage: (Option<u32>, Option<u32>),
     started: std::time::Instant,
     armed: bool,
+    lease: Option<crate::keyhub::InFlightGuard>,
 }
 
 impl StreamCancellationGuard {
@@ -123,7 +124,12 @@ impl StreamCancellationGuard {
     ) -> Self {
         Self { keyhub, model_meta, request_id: request_id.into(), attempt_index,
             provider: provider.into(), model: model.into(), api_key: api_key.into(),
-            prompt_estimate, chars: 0, usage: (None, None), started, armed: true }
+            prompt_estimate, chars: 0, usage: (None, None), started, armed: true, lease: None }
+    }
+
+    pub(crate) fn attach_lease(&mut self, mut lease: crate::keyhub::InFlightGuard) {
+        lease.mark_accounted();
+        self.lease = Some(lease);
     }
 
     pub(crate) fn observe(&mut self, frame: &bytes::Bytes) {

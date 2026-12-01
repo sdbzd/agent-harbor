@@ -46,6 +46,49 @@ async fn concurrency_guard(State(state): State<AppState>, request: Request, next
     Response::from_parts(parts, axum::body::Body::from_stream(stream))
 }
 
+type RuntimeRead = std::sync::Arc<tokio::sync::OwnedRwLockReadGuard<()>>;
+
+tokio::task_local! {
+    static RUNTIME_READ: RuntimeRead;
+}
+
+/// Detached inference relays keep the old runtime until they settle or cancel.
+pub(super) fn runtime_relay_lease() -> Option<RuntimeRead> {
+    RUNTIME_READ.try_with(std::sync::Arc::clone).ok()
+}
+
+fn writes_runtime(request: &Request) -> bool {
+    use axum::http::Method;
+    let method = request.method();
+    let path = request.extensions().get::<axum::extract::MatchedPath>()
+        .map(|matched| matched.as_str()).unwrap_or_else(|| request.uri().path());
+    matches!(*method, Method::POST | Method::PUT | Method::DELETE | Method::PATCH)
+        && path.starts_with("/admin/")
+        && !matches!(path, "/admin/save" | "/admin/providers/{name}/refresh"
+            | "/admin/providers/{name}/test" | "/admin/providers/{name}/keys/{key_id}/validate")
+}
+
+async fn runtime_guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    if request.method() == axum::http::Method::OPTIONS
+        || matches!(request.uri().path(), "/health/live" | "/console")
+    {
+        return next.run(request).await;
+    }
+    if writes_runtime(&request) {
+        let _write = match state.config.runtime_write().await {
+            Ok(guard) => guard,
+            Err(message) => {
+                return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(serde_json::json!({
+                    "success": false, "message": message,
+                }))).into_response();
+            }
+        };
+        return next.run(request).await;
+    }
+    let read = std::sync::Arc::new(state.config.runtime_read().await);
+    RUNTIME_READ.scope(read, next.run(request)).await
+}
+
 /// Build the full application router.
 ///
 /// Layers run outermost-last, so the auth guard executes before the
@@ -256,6 +299,10 @@ pub fn build(state: AppState, config: &Config) -> Router {
             state.clone(),
             concurrency_guard,
         ))
+        // Verify authorization again inside the runtime lease if a credential changed
+        // while this already authenticated request waited for the lease.
+        .layer(middleware::from_fn_with_state(state.clone(), require_auth))
+        .layer(middleware::from_fn_with_state(state.clone(), runtime_guard))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .layer(TraceLayer::new_for_http())
         .with_state(state)

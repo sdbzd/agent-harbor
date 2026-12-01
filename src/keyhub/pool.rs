@@ -142,14 +142,20 @@ impl KeyPool {
         let keys = self.keys.read();
         let k = keys.iter().find(|k| k.key == key)?;
         k.in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(InFlightGuard(std::sync::Arc::clone(&k.in_flight), None, None))
+        let counter = k.in_flight.clone();
+        Some(InFlightGuard::new(move |_| {
+            counter.fetch_sub(1, Ordering::Relaxed);
+        }))
     }
 
     pub fn bump_in_flight(&self, key_id: &str) -> Option<InFlightGuard> {
         let keys = self.keys.read();
         let k = keys.iter().find(|k| k.key_id == key_id)?;
         k.in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(InFlightGuard(std::sync::Arc::clone(&k.in_flight), None, None))
+        let counter = k.in_flight.clone();
+        Some(InFlightGuard::new(move |_| {
+            counter.fetch_sub(1, Ordering::Relaxed);
+        }))
     }
 
     pub fn acquire_key(&self) -> GatewayResult<String> {
@@ -587,26 +593,40 @@ impl KeyPool {
         k.rpm_count = k.rpm_count.saturating_add(1);
         k.rpd_count = k.rpd_count.saturating_add(1);
         k.in_flight.fetch_add(1, Ordering::Relaxed);
-        let on_drop = self.journal.as_ref().map(|journal| {
-            let journal = journal.clone();
-            let keys = self.keys.clone();
-            let provider = self.provider_name.clone();
-            let id = key_fingerprint(key);
-            let identity = k.in_flight.clone();
-            let outstanding = pending.clone();
-            Box::new(move || {
-                let mut keys = keys.write();
-                if let Some(k) = keys.iter_mut().find(|k| key_fingerprint(&k.key) == id
-                    && std::sync::Arc::ptr_eq(&k.in_flight, &identity)) {
-                    k.reset_rate_windows(chrono::Utc::now().timestamp() as u64);
-                    if let Err(error) = journal.save(&provider, k, outstanding.load(Ordering::Acquire), false) {
-                        tracing::error!(provider, key_id = %id, stage = "quota_checkpoint_error", error = %error,
-                            "Settlement checkpoint failed; previous durable checkpoint retained");
-                    }
+        let journal = self.journal.clone();
+        let pool_keys = self.keys.clone();
+        let provider = self.provider_name.clone();
+        let id = key_fingerprint(key);
+        let counter = k.in_flight.clone();
+        let minute = k.rpm_window_start;
+        let day = k.rpd_window_start;
+        Some(InFlightGuard::new(move |uncertain| {
+            // Swap a pending reservation for an uncertain hold under the same
+            // lock used for new admissions. There is no gap with free headroom.
+            let mut keys = pool_keys.write();
+            pending.fetch_sub(estimate, Ordering::AcqRel);
+            counter.fetch_sub(1, Ordering::Relaxed);
+            let Some(key) = keys.iter_mut().find(|key| key.key_id == id
+                && std::sync::Arc::ptr_eq(&key.in_flight, &counter)) else { return; };
+            key.reset_rate_windows(chrono::Utc::now().timestamp() as u64);
+            if uncertain && estimate > 0 {
+                let held = estimate.min(u64::from(u32::MAX)) as u32;
+                if key.rpm_window_start == minute {
+                    key.recovered_tpm_hold = key.recovered_tpm_hold.saturating_add(held);
                 }
-            }) as Box<dyn FnOnce() + Send + Sync>
-        });
-        Some(InFlightGuard(std::sync::Arc::clone(&k.in_flight), Some((pending, estimate)), on_drop))
+                if key.rpd_window_start == day {
+                    key.recovered_tpd_hold = key.recovered_tpd_hold.saturating_add(held);
+                }
+                tracing::info!(provider, key_id = %id, estimated_tokens = estimate,
+                    stage = "uncertain_quota_hold", "Dispatch ended before token settlement");
+            }
+            if let Some(journal) = journal
+                && let Err(error) = journal.save(&provider, key, pending.load(Ordering::Acquire), false)
+            {
+                tracing::error!(provider, key_id = %id, stage = "quota_checkpoint_error", error = %error,
+                    "Settlement checkpoint failed; previous durable checkpoint retained");
+            }
+        }))
     }
 
     pub fn pending_tokens_for_key_id(&self, key_id: &str) -> u64 {

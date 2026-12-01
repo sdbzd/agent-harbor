@@ -105,7 +105,7 @@ pub(super) async fn open_failover_stream(
         let Some(provider_probe) = provider_cb.acquire() else { continue; };
         let Some(key_probe) = key_cb.acquire() else { continue; };
 
-        let Some(in_flight_guard) = keyhub.reserve_key_with_tokens(&candidate.provider_name, &candidate.api_key, crate::models::estimate_chat_reservation(request)) else {
+        let Some(mut in_flight_guard) = keyhub.reserve_key_with_tokens(&candidate.provider_name, &candidate.api_key, crate::models::estimate_chat_reservation(request)) else {
             continue;
         };
 
@@ -120,6 +120,7 @@ pub(super) async fn open_failover_stream(
         tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
             key_id = %crate::keyhub::key_fingerprint(&candidate.api_key), attempt_index = candidate.attempt_index,
             stage = "attempt_start", "Dispatch upstream stream");
+        in_flight_guard.mark_dispatched();
         let result = match tokio::time::timeout_at(candidate_deadline,
             provider.chat_stream(&candidate.api_key, attempt_request)).await {
             Ok(result) => result,
@@ -146,6 +147,7 @@ pub(super) async fn open_failover_stream(
                 request.n.unwrap_or(1),
             ),
             Err(error) => {
+                in_flight_guard.mark_if_rejected(&error);
                 // 首块之前的失败也必须落 attempt 账本：否则 429 余额不足、
                 // 连接失败这类错误在 UI 的请求轨迹里完全不可见（用户只看到
                 // 成功请求，误以为「失败没发生」）。流中途失败走

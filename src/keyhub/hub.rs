@@ -15,7 +15,7 @@ use super::types::*;
 /// KeyHub: manages key pools for all providers.
 pub struct KeyHub {
     pools: DashMap<String, KeyPool>,
-    routing: RoutingConfig,
+    routing: parking_lot::RwLock<RoutingConfig>,
     journal: Option<std::sync::Arc<super::QuotaJournal>>,
 }
 
@@ -24,7 +24,7 @@ impl KeyHub {
     pub fn new(routing: RoutingConfig) -> Self {
         Self {
             pools: DashMap::new(),
-            routing,
+            routing: parking_lot::RwLock::new(routing),
             journal: None,
         }
     }
@@ -35,10 +35,18 @@ impl KeyHub {
         hub
     }
 
+    pub(crate) fn update_routing(&self, routing: &RoutingConfig) {
+        *self.routing.write() = routing.clone();
+        for mut pool in self.pools.iter_mut() {
+            pool.max_key_concurrency = routing.max_key_concurrency;
+            pool.routing = routing.clone();
+        }
+    }
+
     /// Register a provider's keys.
     pub fn register_provider(&self, provider_name: &str, keys: Vec<KeyConfig>) {
         let key_count = keys.len();
-        let mut pool = KeyPool::new(provider_name, keys, self.routing.clone());
+        let mut pool = KeyPool::new(provider_name, keys, self.routing.read().clone());
         pool.attach_quota_journal(self.journal.clone());
         self.pools.insert(provider_name.to_string(), pool);
         tracing::info!(provider = %provider_name, keys_count = key_count, "Registered provider keys");
@@ -374,7 +382,7 @@ impl KeyHub {
                     .keys
                     .read()
                     .iter()
-                    .filter(|k| k.status == crate::models::KeyStatus::Probing)
+                    .filter(|k| k.status == crate::models::KeyStatus::Probing && k.tier == crate::config::KeyTier::Free)
                     .map(|k| k.key.clone())
                     .collect();
                 (entry.key().clone(), keys)
@@ -663,7 +671,7 @@ impl KeyHub {
     ) -> Vec<(String, Vec<RouteKeyCandidate>)> {
         let mut infos = self.routing_candidate_infos(allow_paid);
         for (provider_name, keys) in infos.iter_mut() {
-            match self.routing.strategy {
+            match self.routing.read().strategy {
                 RoutingStrategy::LeastRate | RoutingStrategy::LoadBalance => {
                     keys.sort_by_key(|key| key.usage_sort_key);
                 }
@@ -911,7 +919,7 @@ impl KeyHub {
         agent_name: Option<&str>,
     ) -> Vec<String> {
         let mut candidates = self.free_candidate_infos(provider_name, model);
-        match self.routing.strategy {
+        match self.routing.read().strategy {
             RoutingStrategy::LeastRate => {
                 candidates.sort_by_key(|candidate| candidate.usage_sort_key);
             }

@@ -100,7 +100,7 @@ pub async fn admin_hot_reload_reload(State(state): State<AppState>) -> Json<serd
         }));
     };
 
-    match reloader.reload_now().await {
+    match reloader.reload_now_locked() {
         Ok(()) => Json(json!({"success": true, "reload_count": reloader.reload_count.load(std::sync::atomic::Ordering::Relaxed)})),
         Err(error) => Json(json!({"success": false, "message": error})),
     }

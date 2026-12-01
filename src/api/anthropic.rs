@@ -154,11 +154,18 @@ async fn anthropic_messages_stream_inner(
             let mut st = StreamState::default();
             let req_id = request_id.clone();
 
+            let runtime = super::routes::runtime_relay_lease();
             tokio::spawn(async move {
+                let _runtime = runtime;
                 let mut stream = stream;
                 let mut buf = Vec::new();
 
-                while let Some(item) = stream.next().await {
+                loop {
+                    let item = tokio::select! {
+                        _ = tx.closed() => return,
+                        item = stream.next() => item,
+                    };
+                    let Some(item) = item else { break; };
                     match item {
                         Ok(bytes) => {
                             buf.extend_from_slice(&bytes);

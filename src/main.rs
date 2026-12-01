@@ -86,13 +86,6 @@ async fn main() -> anyhow::Result<()> {
                 "provider-rules.db",
             ))?,
         );
-        let provider_base_url = |name: &str| {
-            config
-                .providers
-                .get(name)
-                .map(|p| p.base_url.clone())
-                .unwrap_or_default()
-        };
         let health_registry = Arc::new(HealthRegistry::new());
         // ⑥ 熔断配置接入 config（此前硬编码 default，config.yaml 的 circuit_breaker 节
         // 未生效）+ per-provider/per-kind 覆盖装载；缺省空表=行为与旧版一致
@@ -320,7 +313,7 @@ async fn main() -> anyhow::Result<()> {
             providers.clone(),
             keyhub.clone(),
             health_registry.clone(),
-        ));
+        ).with_provider_rules(provider_rules.clone()));
         let state = AppState {
             config: live_config.clone(),
             state: persisted_state,
@@ -370,7 +363,7 @@ async fn main() -> anyhow::Result<()> {
         keyhub.clone(),
         reqwest::Client::new(),
         provider_rules.clone(),
-        provider_base_url("openrouter"),
+        live_config.clone(),
     );
 
     // Cloudflare limits sync：循环常驻，跑不跑由规则库 `cloudflare.sync_enabled`
@@ -379,7 +372,7 @@ async fn main() -> anyhow::Result<()> {
         keyhub.clone(),
         reqwest::Client::new(),
         provider_rules.clone(),
-        provider_base_url("cloudflare"),
+        live_config.clone(),
     );
 
     // ─── Spawn watcher background task ─────────────────────────────
@@ -439,8 +432,11 @@ tokio::spawn(async move {
         loop {
             tokio::time::sleep(interval).await;
             let snapshot = save_app.clone();
-            match tokio::task::spawn_blocking(move ||
-                free_agent_gateway::api::admin::state::persist_state(&snapshot)).await
+            let runtime = snapshot.config.runtime_read().await;
+            match tokio::task::spawn_blocking(move || {
+                let _runtime = runtime;
+                free_agent_gateway::api::admin::state::persist_state(&snapshot)
+            }).await
             {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => tracing::warn!(%error, "Periodic persisted-state save failed"),
@@ -465,6 +461,7 @@ tokio::spawn(async move {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(eval_interval).await;
+                let _runtime = eval_live.runtime_read().await;
                 let live = eval_live.load();
                 let now_secs = chrono::Utc::now().timestamp() as u64;
                 let key_snapshots: std::collections::HashMap<String, Vec<free_agent_gateway::models::KeyState>> =
@@ -529,7 +526,8 @@ tokio::spawn(async move {
                 });
                 tokio::time::sleep(interval).await;
                 // 生效评分配置 = config 缺省 + UI 覆盖（单一控制点：UI 改动即生效）
-                let cfg = refresh_engine.effective_scoring(&base_cfg);
+                let _runtime = refresh_live.runtime_read().await;
+                let cfg = refresh_engine.effective_scoring(&refresh_live.load().routing.scoring);
                 if !cfg.enabled {
                     continue;
                 }

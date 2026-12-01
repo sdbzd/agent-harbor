@@ -362,7 +362,7 @@ impl Config {
     ///
     /// 指纹是 `key_fingerprint(value)` 的 `key-<16hex>`，不是明文——config.yaml
     /// 里不出现密钥，控制台也只需要把 `/admin/status` 已有的 `key_id` 写进去。
-    fn apply_disabled_keys(&mut self) {
+    pub(crate) fn apply_disabled_keys(&mut self) {
         for provider in self.providers.values_mut() {
             let disabled = provider.disabled_keys.clone();
             if disabled.is_empty() {

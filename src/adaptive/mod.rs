@@ -246,7 +246,7 @@ pub async fn chat(
             last_error = Some(GatewayError::CircuitOpen { circuit: key_cb_key, retry_after_seconds: key_cb.cooldown_remaining_secs() });
             continue;
         };
-        let Some(_in_flight_guard) = state.keyhub.reserve_key_with_tokens(&selection.provider, &selection.api_key, crate::models::estimate_chat_reservation(&request)) else {
+        let Some(mut in_flight_guard) = state.keyhub.reserve_key_with_tokens(&selection.provider, &selection.api_key, crate::models::estimate_chat_reservation(&request)) else {
             // F2（11-14 复盘）：候选因 key 冷却被丢弃也要落 attempt 账本——
             // 否则断链请求在账本里只剩「1 attempt」，考古无法归因（v4 D2'②）。
             record_request_attempt(
@@ -297,6 +297,7 @@ pub async fn chat(
             "Adaptive route selected candidate"
         );
 
+        in_flight_guard.mark_dispatched();
         let response = match tokio::time::timeout_at(
             deadline, provider.chat(&selection.api_key, attempt_request),
         ).await {
@@ -314,13 +315,16 @@ pub async fn chat(
         };
         match response {
             Ok(response) => {
+                in_flight_guard.mark_accounted();
                 // 质量闸门：HTTP 200 不代表内容可用。空正文 / 思考耗尽 /
                 // 重复循环必须换候选——否则客户端拿到的是一段死循环文本。
                 // Quality rejection is independent of already consumed provider tokens.
                 if let Some(issue) =
                     quality::detect_response_quality(&response.body, &quality_config)
                 {
-                    let (prompt_tokens, completion_tokens) = crate::models::extract_usage(&response.body);
+                    let (prompt_tokens, completion_tokens, reported) = crate::models::extract_usage_or_estimate(
+                        &response.body, crate::models::estimate_message_tokens(&request.messages),
+                    );
                     report_quality_rejection(
                         state,
                         &scope,
@@ -332,7 +336,7 @@ pub async fn chat(
                         request_id,
                         started,
                         (prompt_tokens, completion_tokens),
-                        prompt_tokens.is_some() && completion_tokens.is_some(),
+                        reported,
                     );
                     last_error = Some(GatewayError::QualityRejected(format!(
                         "{}: {}",
@@ -341,8 +345,9 @@ pub async fn chat(
                     )));
                     continue;
                 }
-                let (prompt_tokens, completion_tokens) =
-                    crate::models::extract_usage(&response.body);
+                let (prompt_tokens, completion_tokens, reported) = crate::models::extract_usage_or_estimate(
+                    &response.body, crate::models::estimate_message_tokens(&request.messages),
+                );
                 state.keyhub.report_reserved_success(
                     &selection.provider,
                     &selection.api_key,
@@ -353,7 +358,7 @@ pub async fn chat(
                     meta.learn_from_request_with_token_source(
                         &selection.provider, &selection.model, true,
                         prompt_tokens.map(i64::from), completion_tokens.map(i64::from),
-                        prompt_tokens.is_some() && completion_tokens.is_some(),
+                        reported,
                         started.elapsed().as_millis() as i64,
                     );
                     for task in &selection.task_kinds {
@@ -395,6 +400,7 @@ pub async fn chat(
                 return Ok(response);
             }
             Err(error) => {
+                in_flight_guard.mark_if_rejected(&error);
                 report_adaptive_failure(
                     state,
                     &scope,

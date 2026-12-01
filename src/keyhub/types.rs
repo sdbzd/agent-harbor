@@ -106,19 +106,41 @@ pub fn key_fingerprint(key: &str) -> String {
     format!("key-{:016x}", stable_hash(key.as_bytes()))
 }
 
-/// Key pool for a single provider.
-/// ㉔ RAII in-flight guard:Drop 时递减对应 key 的并发计数(含流中断/panic 路径)。
-pub struct InFlightGuard(
-    pub(super) std::sync::Arc<std::sync::atomic::AtomicU32>,
-    pub(super) Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
-    pub(super) Option<Box<dyn FnOnce() + Send + Sync>>,
-);
+/// A key reservation and its settlement on every exit path.
+pub struct InFlightGuard {
+    pub(super) settle: Option<Box<dyn FnOnce(bool) + Send + Sync>>,
+    uncertain: bool,
+}
+
+impl InFlightGuard {
+    pub(super) fn new(settle: impl FnOnce(bool) + Send + Sync + 'static) -> Self {
+        Self { settle: Some(Box::new(settle)), uncertain: false }
+    }
+
+    pub(crate) fn mark_dispatched(&mut self) {
+        self.uncertain = true;
+    }
+
+    pub(crate) fn mark_accounted(&mut self) {
+        self.uncertain = false;
+    }
+
+    pub(crate) fn mark_if_rejected(&mut self, error: &crate::error::GatewayError) {
+        use crate::error::GatewayError;
+        if matches!(error, GatewayError::InvalidRequest(_) | GatewayError::PaidModel(_)
+            | GatewayError::FreeModelUnconfirmed(_) | GatewayError::ModelNotAllowed(_))
+            || matches!(error, GatewayError::HttpError { status, .. }
+                if (400..500).contains(status) && *status != 408)
+        {
+            self.mark_accounted();
+        }
+    }
+}
+
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        if let Some((pending, amount)) = &self.1 {
-            pending.fetch_sub(*amount, std::sync::atomic::Ordering::AcqRel);
+        if let Some(settle) = self.settle.take() {
+            settle(self.uncertain);
         }
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        if let Some(settle) = self.2.take() { settle(); }
     }
 }

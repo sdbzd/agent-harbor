@@ -168,10 +168,54 @@ impl DriftState {
     }
 }
 
+async fn probe_chat(
+    state: &AppState,
+    config: &crate::config::Config,
+    provider_name: &str,
+    model: &str,
+    key: &str,
+    max_tokens: u32,
+    timeout_seconds: u64,
+) -> Option<Result<crate::providers::traits::ChatResponse, crate::error::GatewayError>> {
+    let provider = state.providers.get(provider_name)?;
+    if !crate::model_permitted_on(state, provider_name, model)
+        || crate::router::core::enforce_model_cost(&config.routing, state.model_meta.as_ref(),
+            provider_name, provider.base_url(), model, false).is_err()
+    {
+        return None;
+    }
+    let request: crate::models::ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": max_tokens,
+    })).ok()?;
+    let prompt_estimate = crate::models::estimate_message_tokens(&request.messages);
+    let _slot = state.keyhub.reserve_key_with_tokens(provider_name, key,
+        crate::models::estimate_chat_reservation(&request))?;
+    let result = match tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_seconds), provider.chat(key, request),
+    ).await {
+        Ok(result) => result,
+        Err(_) => Err(crate::error::GatewayError::Timeout("background chat probe timed out".into())),
+    };
+    match &result {
+        Ok(response) => {
+            let (prompt, completion) = crate::models::extract_usage(&response.body);
+            state.keyhub.report_reserved_success(provider_name, key,
+                prompt.or(Some(prompt_estimate)), completion);
+        }
+        Err(_) => {
+            state.keyhub.add_stream_token_usage(provider_name, key, Some(prompt_estimate), None);
+        }
+    }
+    Some(result)
+}
+
 /// 执行一轮目录漂移探活（由 main 的周期任务调用；enabled=false 时直接返回）
 pub async fn run_drift_round(state: &AppState) -> usize {
-    // owned clone：parking_lot guard 非 Send，不能跨 await 持有
-    let cfg = state.config.load().routing.drift_guard.clone();
+    let _runtime = state.config.runtime_read().await;
+    let live = state.config.load();
+    let cfg = &live.routing.drift_guard;
     if !cfg.enabled {
         return 0;
     }
@@ -215,45 +259,20 @@ pub async fn run_drift_round(state: &AppState) -> usize {
         let batch = state
             .drift_state
             .pick_batch(provider, &candidates, cfg.probe_batch_size);
-        let base = {
-            let cfg_guard = state.config.load();
-            match cfg_guard.providers.get(provider) {
-                Some(p) if p.enabled && !p.base_url.trim().is_empty() => p.base_url.trim().to_string(),
-                _ => continue,
-            }
-        };
-        // 真 key 从 keyhub 池直取（snapshot 里的 key 是打码的，只用于模型目录）
-        let key = match state.keyhub.provider_keys(provider).into_iter().next() {
-            Some(k) => k,
-            None => continue,
-        };
-
         for model in batch {
-            let url = format!("{}/v1/chat/completions", base.trim_end_matches('/'));
-            let body = serde_json::json!({
-                "model": model,
-                "messages": [{"role": "user", "content": "ping"}],
-                "max_tokens": cfg.max_tokens,
-            });
-            let resp = state
-                .http_client
-                .post(&url)
-                .bearer_auth(&key)
-                .timeout(std::time::Duration::from_secs(cfg.probe_timeout_secs))
-                .json(&body)
-                .send()
-                .await;
+            let Some(key) = state.keyhub.free_candidates(provider, &model, None).into_iter().next() else {
+                continue;
+            };
+            let Some(resp) = probe_chat(state, &live, provider, &model, &key,
+                cfg.max_tokens, cfg.probe_timeout_secs).await else { continue; };
             let (status, drift_evidence) = match resp {
-                Ok(r) => {
-                    let st = r.status().as_u16();
-                    let txt = if st == 400 {
-                        r.text().await.unwrap_or_default().to_lowercase()
-                    } else {
-                        String::new()
-                    };
-                    (st, txt.contains("model") && (txt.contains("not found") || txt.contains("does not exist") || txt.contains("invalid")))
+                Ok(response) => (response.status, false),
+                Err(error) => {
+                    let status = error.http_status();
+                    let text = error.to_string().to_lowercase();
+                    (status, status == 400 && text.contains("model")
+                        && (text.contains("not found") || text.contains("does not exist") || text.contains("invalid")))
                 }
-                Err(_) => (0, false),
             };
             let verdict = if status == 0 {
                 ProbeVerdict::Neutral
@@ -287,13 +306,9 @@ pub async fn run_drift_round(state: &AppState) -> usize {
 /// 200=验活成功；429=仍在限流（保持 Probing，下轮再试）；401/403=key 问题
 /// （不推进熔断——探活失败不背锅，留给真实请求的错误归因）；超时/5xx=中性跳过。
 pub async fn run_cooldown_probe_round(state: &AppState) -> usize {
-    let cfg = state
-        .config
-        .load()
-        .routing
-        .drift_guard
-        .cooldown_probe
-        .clone();
+    let _runtime = state.config.runtime_read().await;
+    let catalog_cfg = state.config.load();
+    let cfg = &catalog_cfg.routing.drift_guard.cooldown_probe;
     if !cfg.enabled {
         return 0;
     }
@@ -311,7 +326,6 @@ pub async fn run_cooldown_probe_round(state: &AppState) -> usize {
     if targets.is_empty() {
         return 0;
     }
-    let catalog_cfg = state.config.load();
     let mut probed = 0usize;
     for (provider, keys) in targets {
         let Some(pcfg) = catalog_cfg.providers.get(&provider) else {
@@ -320,7 +334,6 @@ pub async fn run_cooldown_probe_round(state: &AppState) -> usize {
         if !pcfg.enabled || pcfg.base_url.trim().is_empty() {
             continue;
         }
-        let url = format!("{}/v1/chat/completions", pcfg.base_url.trim_end_matches('/'));
         // 探活模型：渠道健康检查模型优先（语义最小、最便宜），缺省取 key 目录首模型
         let model = if pcfg.health_check_model.trim().is_empty() {
             match state.keyhub.snapshot().iter().find(|(n, _)| n == &provider) {
@@ -333,33 +346,17 @@ pub async fn run_cooldown_probe_round(state: &AppState) -> usize {
         } else {
             pcfg.health_check_model.clone()
         };
-        let body = serde_json::json!({
-            "model": model,
-            "messages": [{"role": "user", "content": "ping"}],
-            "max_tokens": cfg.max_tokens,
-        });
         for key in keys {
-            let resp = state
-                .http_client
-                .post(&url)
-                .bearer_auth(&key)
-                .timeout(std::time::Duration::from_secs(15))
-                .json(&body)
-                .send()
-                .await;
+            let Some(result) = probe_chat(state, &catalog_cfg, &provider, &model, &key,
+                cfg.max_tokens, 15).await else { continue; };
             state.drift_state.cp_sent.fetch_add(1, Ordering::Relaxed);
             probed += 1;
-            if let Ok(r) = resp {
-                if r.status().as_u16() == 200 {
-                    state.drift_state.cp_ok.fetch_add(1, Ordering::Relaxed);
-                    state.keyhub.report_success(&provider, &key, Some(1), Some(0));
-                    tracing::info!(
-                        provider = %provider,
-                        key = %format!("{}...{}", &key[..4.min(key.len())], &key[key.len().saturating_sub(4)..]),
-                        stage = "cooldown_probe",
-                        "Probing key verified early via active probe"
-                    );
-                }
+            if result.is_ok() {
+                state.drift_state.cp_ok.fetch_add(1, Ordering::Relaxed);
+                tracing::info!(
+                    provider = %provider, key_id = %crate::keyhub::key_fingerprint(&key),
+                    stage = "cooldown_probe", "Probing key verified early via active probe"
+                );
             }
         }
     }

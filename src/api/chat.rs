@@ -166,7 +166,9 @@ pub(crate) fn relay_sse(
     let req_id = request_id.to_string();
     let error_counter = state.error_counter.clone();
     let keepalive = std::time::Duration::from_secs(state.config.load().server.sse_keepalive.max(1));
+    let runtime = super::routes::runtime_relay_lease();
     tokio::spawn(async move {
+        let _runtime = runtime;
         let mut stream = stream;
         let relay_started = std::time::Instant::now();
         let mut terminal_seen = false;

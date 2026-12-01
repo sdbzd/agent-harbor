@@ -347,7 +347,7 @@ pub async fn chat_stream(
             last_error = Some(GatewayError::CircuitOpen { circuit: key_cb_key, retry_after_seconds: key_cb.cooldown_remaining_secs() });
             continue;
         };
-        let Some(in_flight_guard) = state.keyhub.reserve_key_with_tokens(&selection.provider, &selection.api_key, crate::models::estimate_chat_reservation(&request)) else {
+        let Some(mut in_flight_guard) = state.keyhub.reserve_key_with_tokens(&selection.provider, &selection.api_key, crate::models::estimate_chat_reservation(&request)) else {
             // F2（11-14 复盘）：流式路径同样落账本（与非流式分支语义一致）。
             record_request_attempt(
                 &state.model_meta,
@@ -398,6 +398,7 @@ pub async fn chat_stream(
         );
 
         let first_event_deadline = deadline.min(tokio::time::Instant::now() + ADAPTIVE_FIRST_CHUNK_TIMEOUT);
+        in_flight_guard.mark_dispatched();
         let opened = match tokio::time::timeout_at(
             first_event_deadline, provider.chat_stream(&selection.api_key, attempt_request),
         ).await {
@@ -428,6 +429,7 @@ pub async fn chat_stream(
                 request.n.unwrap_or(1),
             ),
             Err(error) => {
+                in_flight_guard.mark_if_rejected(&error);
                 tracing::info!(request_id = %request_id, attempt_index = dispatch_id,
                     stage = "attempt_end", phase = "response_headers", outcome = "error", route = "adaptive",
                     elapsed_ms = headers_elapsed.as_millis() as u64, error_kind = error.category(),
@@ -573,6 +575,7 @@ pub async fn chat_stream(
         }
 
         if let Some(issue) = quality_issue {
+            in_flight_guard.mark_accounted();
             report_quality_rejection(
                 state,
                 &scope,
@@ -607,6 +610,7 @@ pub async fn chat_stream(
         if stream_finished {
             // 流在攒够 `min_chars` 前就结束了：用 finish() 做最后一次判定。
             if let Some(issue) = guard.finish() {
+                in_flight_guard.mark_accounted();
                 report_quality_rejection(
                     state,
                     &scope,
@@ -682,9 +686,9 @@ pub async fn chat_stream(
         // All buffered frames were already consumed upstream, even when the
         // client drops the returned stream without polling it.
         for frame in &buffered { cancellation.observe(frame); }
+        cancellation.attach_lease(in_flight_guard);
         let wrapped = async_stream::stream! {
             let mut cancellation = cancellation;
-            let _in_flight_guard = in_flight_guard;
             let probe_permits = (provider_probe, key_probe);
             // 质量闸门已放行：把缓冲的首段一次性提交给客户端。
             // A1：缓冲首段同样计入可见输出文本与 usage 捕获。

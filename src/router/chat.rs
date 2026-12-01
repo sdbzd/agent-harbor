@@ -330,7 +330,7 @@ impl crate::Router {
                 let Some(_provider_probe) = circuit_breaker.acquire() else { continue; };
                 let Some(_key_probe) = key_circuit_breaker.acquire() else { continue; };
                 // Reserve the key
-                let Some(_in_flight_guard) = self.keyhub.reserve_key_with_tokens(provider_name, &api_key, crate::models::estimate_chat_reservation(request)) else {
+                let Some(mut in_flight_guard) = self.keyhub.reserve_key_with_tokens(provider_name, &api_key, crate::models::estimate_chat_reservation(request)) else {
                     // F2（11-14 复盘）：预留失败同样落哨兵行——账本可还原完整候选链。
                     record_candidate_dropped(
                         &self.model_meta,
@@ -361,6 +361,7 @@ impl crate::Router {
                 // do return one when they drop a response mid-flight, and passing it on
                 // looks exactly like success — so it is surfaced as an upstream failure and
                 // the request fails over instead.
+                in_flight_guard.mark_dispatched();
                 let response = match tokio::time::timeout_at(budget.deadline(), provider.chat(&api_key, request.clone())).await {
                     Ok(result) => result,
                     Err(_) => {
@@ -381,6 +382,7 @@ impl crate::Router {
 
                 match result {
                     Ok(response) => {
+                        in_flight_guard.mark_accounted();
                         // Record success.
                         // A1（2026-11-16）：usage 缺失（部分渠道非流也不回）时用
                         // 「prompt 估算 + 响应文本估算」补账，进 estimated 列。
@@ -435,6 +437,7 @@ impl crate::Router {
                         return Ok(response);
                     }
                     Err(error) => {
+                        in_flight_guard.mark_if_rejected(&error);
                         // 非流式失败也落 attempt 账本：否则 429/404 等
                         // 首轮失败在 UI 的请求轨迹里完全不可见（用户只看到
                         // 成功请求，误以为失败没发生）。流式路径已在
@@ -893,10 +896,10 @@ impl crate::Router {
                     keyhub.clone(), model_meta.clone(), &request_id, attempt_index, &provider_name,
                     &route_model, &api_key, prompt_token_estimate, attempt_started);
                 cancellation.observe(&first);
+                cancellation.attach_lease(in_flight_guard);
 
                 let wrapped = async_stream::stream! {
                     let mut cancellation = cancellation;
-                    let _in_flight_guard = in_flight_guard;
                     let _probe_permits = probe_permits;
                     // First chunk was already validated by open_failover_stream.
                     // A1（2026-11-16）：同时开始累积可见输出文本——上游没回 usage 时，
@@ -1087,6 +1090,13 @@ impl crate::Router {
             let cfg = self.config.load();
             crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
         };
+        let embedding_tokens = if endpoint.trim_start_matches('/') == "embeddings" {
+            Some(crate::models::estimate_embedding_tokens(body.get("input")).ok_or_else(|| {
+                GatewayError::InvalidRequest("Embeddings input must be text or token IDs".into())
+            })?)
+        } else {
+            None
+        };
         let route = self.resolve(model, agent_name)?;
         let request_id = format!("req-{}", uuid::Uuid::new_v4());
         let mut last_error: Option<GatewayError> = None;
@@ -1118,7 +1128,8 @@ impl crate::Router {
 
             for api_key in keys {
                 if !budget.available() { return Err(last_error.unwrap_or_else(|| budget.error())); }
-                let Some(_in_flight_guard) = self.keyhub.reserve_key_guard(&provider_name, &api_key) else {
+                let Some(mut in_flight_guard) = self.keyhub.reserve_key_with_tokens(
+                    &provider_name, &api_key, u64::from(embedding_tokens.unwrap_or(0))) else {
                     // F2（11-14 复盘）：generic OpenAI 兼容链同样补哨兵行。
                     record_candidate_dropped(
                         &self.model_meta,
@@ -1145,6 +1156,7 @@ impl crate::Router {
 
                 let dispatch_id = budget.dispatch();
                 let started = Instant::now();
+                in_flight_guard.mark_dispatched();
                 let response = match tokio::time::timeout_at(budget.deadline(),
                     provider.post_json(&api_key, endpoint, body.clone())).await {
                     Ok(result) => result,
@@ -1156,16 +1168,21 @@ impl crate::Router {
                 };
                 match response {
                     Ok(response) => {
-                        let (prompt, completion) = crate::models::extract_usage(&response.body);
+                        let (reported_prompt, reported_completion) = crate::models::extract_usage(&response.body);
+                        let prompt = reported_prompt.or(embedding_tokens);
+                        let completion = reported_completion.or(embedding_tokens.map(|_| 0));
+                        in_flight_guard.mark_accounted();
                         self.keyhub.report_reserved_success(&provider_name, &api_key, prompt, completion);
                         record_model_usage(&self.model_meta, &provider_name, &upstream_model, true,
-                            prompt, completion, prompt.is_some() && completion.is_some(),
+                            prompt, completion, reported_prompt.is_some()
+                                && (reported_completion.is_some() || embedding_tokens.is_some()),
                             Some(started.elapsed().as_millis() as u64));
                         crate::router::core::record_request_attempt(&self.model_meta, &request_id, dispatch_id,
                             &provider_name, &upstream_model, &api_key, true, "success", Some(response.status), None, None, dispatch_id > 1);
                         return Ok(response);
                     }
                     Err(error) => {
+                        in_flight_guard.mark_if_rejected(&error);
                         let status_code = error.http_status();
                         crate::router::core::record_request_attempt(&self.model_meta, &request_id, dispatch_id,
                             &provider_name, &upstream_model, &api_key, false, error.category(),

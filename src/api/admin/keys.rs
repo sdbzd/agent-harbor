@@ -205,10 +205,12 @@ where
     let mut keys = configured_provider_keys(provider_name)?;
     mutate(&mut keys)?;
 
-    state
-        .keyhub
-        .update_provider_keys(provider_name, resolved_for_runtime(&keys));
     persist_provider_keys(provider_name, &keys)?;
+    if let Some(reloader) = &state.hot_reloader {
+        reloader.reload_now_locked()?;
+    } else {
+        state.keyhub.update_provider_keys(provider_name, resolved_for_runtime(&keys));
+    }
 
     Ok(keys)
 }

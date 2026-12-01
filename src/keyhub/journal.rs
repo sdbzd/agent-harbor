@@ -162,6 +162,50 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_dispatch_converts_pending_to_one_durable_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let hub = super::super::KeyHub::with_quota_journal(
+            crate::config::RoutingConfig::default(), QuotaJournal::open(&path).unwrap(),
+        );
+        let config = serde_yaml::from_str("value: test-key\ntpd_limit: 50\n").unwrap();
+        hub.register_provider("p", vec![config]);
+        let mut lease = hub.reserve_key_with_tokens("p", "test-key", 30).unwrap();
+        lease.mark_dispatched();
+        drop(lease);
+        assert!(hub.reserve_key_with_tokens("p", "test-key", 21).is_none());
+        assert_eq!(hub.pending_tokens_for_key_id("p", &super::super::key_fingerprint("test-key")), 0);
+
+        let journal = QuotaJournal::open(&path).unwrap();
+        let json: String = journal.lock().unwrap().query_row(
+            "SELECT checkpoint_json FROM quota_checkpoints WHERE provider='p'", [], |r| r.get(0)
+        ).unwrap();
+        let cp: Checkpoint = serde_json::from_str(&json).unwrap();
+        assert_eq!(cp.pending, 0);
+        let mut key = KeyState::new("test-key".into());
+        journal.restore("p", &mut key, cp.minute * 60).unwrap();
+        assert_eq!(key.recovered_tpd_hold, 30);
+        assert_eq!(key.tpd_prompt_count, 0);
+    }
+
+    #[test]
+    fn locked_journal_refuses_admission_for_a_configured_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let hub = super::super::KeyHub::with_quota_journal(
+            crate::config::RoutingConfig::default(), QuotaJournal::open(&path).unwrap(),
+        );
+        let config = serde_yaml::from_str("value: test-key\ntpd_limit: 50\n").unwrap();
+        hub.register_provider("p", vec![config]);
+        let contention = Connection::open(&path).unwrap();
+        contention.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(hub.reserve_key_with_tokens("p", "test-key", 30).is_none());
+        assert_eq!(hub.snapshot()[0].1[0].rpd_count, 0);
+        contention.execute_batch("ROLLBACK").unwrap();
+        assert!(hub.reserve_key_with_tokens("p", "test-key", 30).is_some());
+    }
+
+    #[test]
     fn incomplete_admission_recovers_once_and_expires_by_window() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");

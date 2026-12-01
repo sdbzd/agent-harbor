@@ -189,3 +189,23 @@ waits for a real guarded durable admission, verifies second-lock refusal,
 force-terminates the child, then reopens and verifies uncertain quota recovery.
 The read-only console displays separate configured/official/header constraints
 and recovered uncertain token holds. CI pending.
+
+
+### P0 runtime revision and quota settlement
+
+HTTP requests and background probes read one runtime revision. Reload prepares
+all replacement adapters and takes an exclusive runtime lease before updating
+provider adapters, Key pools and live configuration. Already committed stream
+relays keep a read lease through completion or cancellation. A writer that
+cannot drain active work in five seconds leaves the running configuration in
+place. File polling retries deferred revisions. Disk format and quota tables
+are unchanged.
+
+Active Chat probes now use the official gateway provider adapter, model release
+and cost checks, free keys, and token admission. Embeddings reserve estimated
+text tokens or the supplied token-ID count. A dispatched attempt interrupted
+before token settlement retains a separate uncertain quota hold for its original
+window. The journal persists that hold and releases the in-flight slot together.
+Existing reported or estimated consumption is used when available. Exact
+provider charges, provider-specific shared scopes and real Agent replay still
+require evidence from the deployed channels.

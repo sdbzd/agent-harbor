@@ -44,9 +44,11 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then
             python scripts/smoke.py target/release/free-agent-gateway.exe
             python scripts/smoke_stream.py target/release/free-agent-gateway.exe
+            python scripts/smoke_reload.py target/release/free-agent-gateway.exe
           else
             python scripts/smoke.py target/release/free-agent-gateway
             python scripts/smoke_stream.py target/release/free-agent-gateway
+            python scripts/smoke_reload.py target/release/free-agent-gateway
           fi
       - uses: actions/upload-artifact@v4
         with:

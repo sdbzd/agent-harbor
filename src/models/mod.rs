@@ -153,6 +153,30 @@ pub fn estimate_chat_reservation(request: &ChatCompletionRequest) -> u64 {
     input.saturating_add(output.saturating_mul(u64::from(request.n.unwrap_or(1).max(1))))
 }
 
+/// Estimate embedding input for the supported string and token-ID shapes.
+pub(crate) fn estimate_embedding_tokens(input: Option<&serde_json::Value>) -> Option<u32> {
+    use serde_json::Value;
+
+    fn token_ids(values: &[Value]) -> Option<u32> {
+        values.iter().all(|value| value.as_u64().is_some())
+            .then(|| u32::try_from(values.len()).unwrap_or(u32::MAX))
+    }
+
+    match input? {
+        Value::String(text) => Some(estimate_text_tokens(text)),
+        Value::Array(values) => match values.first() {
+            Some(Value::String(_)) => values.iter().try_fold(0u32, |count, value| {
+                value.as_str().map(|text| count.saturating_add(estimate_text_tokens(text)))
+            }),
+            Some(Value::Array(_)) => values.iter().try_fold(0u32, |count, value| {
+                Some(count.saturating_add(token_ids(value.as_array()?)?))
+            }),
+            _ => token_ids(values),
+        },
+        _ => None,
+    }
+}
+
 pub fn estimate_message_tokens(messages: &[ChatMessage]) -> u32 {
     messages
         .iter()

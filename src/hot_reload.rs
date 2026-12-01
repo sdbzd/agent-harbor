@@ -24,18 +24,17 @@ use crate::providers::{BoxedProvider, create_provider};
 
 /// How often to poll config.yaml for changes.
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
-/// Debounce window: require the mtime to be stable across two polls before
-/// reloading (editors often write in multiple steps).
-const DEBOUNCE_POLLS: u32 = 2;
+
+type FileStamp = (Option<std::time::SystemTime>, Option<std::time::SystemTime>);
 
 pub struct HotReloader {
     config_path: String,
-    reload_lock: tokio::sync::Mutex<()>,
     /// The live config every request reads. Swapped on each successful reload.
     config: LiveConfig,
     providers: Arc<DashMap<String, BoxedProvider>>,
     keyhub: Arc<KeyHub>,
     health: Arc<HealthRegistry>,
+    provider_rules: Option<Arc<crate::provider_rules::ProviderRuleStore>>,
     /// Current provider configs applied at startup; updated on each reload.
     applied: parking_lot::Mutex<HashMap<String, ProviderConfig>>,
     /// Last observed mtime of config.yaml.
@@ -44,8 +43,8 @@ pub struct HotReloader {
     keys_path: parking_lot::Mutex<Option<String>>,
     /// Last observed mtime of the keys file.
     last_keys_mtime: parking_lot::Mutex<Option<std::time::SystemTime>>,
-    /// How many consecutive polls the mtime has differed from last_mtime.
-    pending_changes: parking_lot::Mutex<u32>,
+    /// A changed config and keys file stamp must recur on the next poll.
+    pending_change: parking_lot::Mutex<Option<FileStamp>>,
     /// Counts of applied reloads (exposed via admin API).
     pub reload_count: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -64,18 +63,23 @@ impl HotReloader {
         let last_keys_mtime = keys_path.as_deref().and_then(current_mtime);
         Self {
             config_path: config_path.clone(),
-            reload_lock: tokio::sync::Mutex::new(()),
             config,
             providers,
             keyhub,
             health,
+            provider_rules: None,
             applied: parking_lot::Mutex::new(applied),
             last_mtime: parking_lot::Mutex::new(current_mtime(&config_path)),
             keys_path: parking_lot::Mutex::new(keys_path),
             last_keys_mtime: parking_lot::Mutex::new(last_keys_mtime),
-            pending_changes: parking_lot::Mutex::new(0),
+            pending_change: parking_lot::Mutex::new(None),
             reload_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    pub fn with_provider_rules(mut self, rules: Arc<crate::provider_rules::ProviderRuleStore>) -> Self {
+        self.provider_rules = Some(rules);
+        self
     }
 
     /// Spawn the background polling loop.
@@ -88,68 +92,64 @@ impl HotReloader {
         });
     }
 
-    /// Single poll step: detect mtime change, debounce, then reload.
+    fn file_stamp(&self) -> FileStamp {
+        (current_mtime(&self.config_path), self.keys_path.lock().as_deref().and_then(current_mtime))
+    }
+
+    fn applied_stamp(&self) -> FileStamp {
+        (*self.last_mtime.lock(), *self.last_keys_mtime.lock())
+    }
+
+    /// Wait for consecutive observations of the same changed file stamps.
     pub async fn poll_once(&self) {
-        let _lock = self.reload_lock.lock().await;
-        let mtime = current_mtime(&self.config_path);
-        let keys_mtime = self
-            .keys_path
-            .lock()
-            .as_deref()
-            .and_then(current_mtime);
-        let changed = mtime != *self.last_mtime.lock()
-            || keys_mtime != *self.last_keys_mtime.lock();
-        if !changed {
-            *self.pending_changes.lock() = 0;
-            return;
-        }
-
-        let pending = {
-            let mut pending = self.pending_changes.lock();
-            *pending = (*pending).saturating_add(1);
-            *pending
-        };
-        if pending < DEBOUNCE_POLLS {
-            // Wait for the file to settle before parsing.
-            return;
-        }
-
-        // Stable change observed: reload.
-        *self.last_mtime.lock() = mtime;
-        *self.last_keys_mtime.lock() = keys_mtime;
-        *self.pending_changes.lock() = 0;
-
-        match Config::load(&self.config_path) {
-            Ok(new_config) => {
-                // Re-apply provider/key definitions; keep existing state where
-                // possible so cooldowns and rate-limit windows survive.
-                if let Err(error) = self.apply_config_inner(&new_config) {
-                    tracing::warn!(%error, "Hot reload rejected; keeping previous config");
-                }
+        let stamp = self.file_stamp();
+        {
+            let mut pending = self.pending_change.lock();
+            if stamp == self.applied_stamp() {
+                *pending = None;
+                return;
             }
+            if *pending != Some(stamp) {
+                *pending = Some(stamp);
+                return;
+            }
+        }
+        let _runtime = match self.config.runtime_write().await {
+            Ok(guard) => guard,
             Err(error) => {
-                tracing::warn!(
-                    path = %self.config_path,
-                    error = %error,
-                    "Hot reload: config.yaml changed but failed to parse; keeping previous config"
-                );
+                tracing::info!(%error, "Hot reload pending");
+                return;
             }
+        };
+        if stamp != self.file_stamp() || stamp == self.applied_stamp() {
+            return;
+        }
+        if let Err(error) = self.reload_now_locked() {
+            tracing::warn!(%error, "Hot reload rejected; keeping previous runtime");
         }
     }
 
-    /// Force a validated reload, bypassing debounce. Return the actual outcome.
     pub async fn reload_now(&self) -> Result<(), String> {
-        let _lock = self.reload_lock.lock().await;
+        let _runtime = self.config.runtime_write().await?;
+        self.reload_now_locked()
+    }
+
+    /// HTTP management already holds the runtime write lease through authentication.
+    pub(crate) fn reload_now_locked(&self) -> Result<(), String> {
+        let before = self.file_stamp();
         let config = Config::load(&self.config_path).map_err(|e| e.to_string())?;
+        if before != self.file_stamp() {
+            return Err("Configuration files changed while being read; retry reload".into());
+        }
         self.apply_config_inner(&config)?;
-        *self.last_mtime.lock() = current_mtime(&self.config_path);
+        *self.last_mtime.lock() = before.0;
         *self.last_keys_mtime.lock() = self.keys_path.lock().as_deref().and_then(current_mtime);
-        *self.pending_changes.lock() = 0;
+        *self.pending_change.lock() = None;
         Ok(())
     }
 
     pub async fn apply_config(&self, new_config: &Config) -> Result<(), String> {
-        let _lock = self.reload_lock.lock().await;
+        let _runtime = self.config.runtime_write().await?;
         self.apply_config_inner(new_config)
     }
 
@@ -171,6 +171,9 @@ impl HotReloader {
             || (!crate::config::is_loopback_host(&old.server.host) && new_config.auth.management().is_none()) {
             return Err("removing active authentication requires a restart".into());
         }
+        if old.routing.circuit_breaker != new_config.routing.circuit_breaker {
+            return Err("circuit breaker settings require a restart".into());
+        }
         for (name, pc) in &new_config.providers {
             if let Some(previous) = old.providers.get(name) {
                 for key in &pc.keys {
@@ -180,9 +183,33 @@ impl HotReloader {
                 }
             }
         }
-        let changes = self.diff(new_config);
-        // Construct all new adapters before touching live state. This is a
-        // preflight, not an atomic snapshot across in-flight requests.
+        let file_config = new_config;
+        let mut effective = file_config.clone();
+        // Console-disabled keys may be persisted in state.json rather than
+        // config.yaml. Preserve those switches when reconciling key lists.
+        // A change to a YAML-owned switch remains controlled by the YAML.
+        {
+            let applied = self.applied.lock();
+            for (name, keys) in self.keyhub.snapshot() {
+                let Some(next) = effective.providers.get_mut(&name) else { continue; };
+                for key in keys {
+                    let was_disabled_by_file = applied.get(&name).is_some_and(|provider| {
+                        provider.keys.iter().any(|entry| entry.disabled()
+                            && crate::keyhub::key_fingerprint(entry.value()) == key.key_id)
+                    });
+                    if key.availability_reason.as_deref() == Some("operator_disabled")
+                        && !was_disabled_by_file && !next.disabled_keys.contains(&key.key_id)
+                    {
+                        next.disabled_keys.push(key.key_id);
+                    }
+                }
+            }
+        }
+        effective.apply_disabled_keys();
+        let new_config = &effective;
+        let changes = self.diff(file_config);
+        // Prepare every adapter before any mutation. The caller holds the runtime
+        // write lease until config, channel adapters and keys have all been published.
         let mut prepared = HashMap::new();
         for change in &changes {
             if let ReloadChange::Added(name) | ReloadChange::ProviderChanged(name) = change {
@@ -191,11 +218,15 @@ impl HotReloader {
                 prepared.insert(name.clone(), adapter);
             }
         }
+        self.keyhub.update_routing(&new_config.routing);
         for change in &changes {
             match change {
                 ReloadChange::Added(name) => {
                     let pc = &new_config.providers[name];
                     self.keyhub.register_provider(name, pc.keys.clone());
+                    if let Some(rules) = &self.provider_rules {
+                        self.keyhub.set_provider_rules(name, rules.clone(), pc.base_url.clone());
+                    }
                     self.health.register(name, pc);
                     self.providers.insert(name.clone(), prepared.remove(name).expect("preflight adapter"));
                 }
@@ -207,6 +238,9 @@ impl HotReloader {
                 ReloadChange::ProviderChanged(name) => {
                     let pc = &new_config.providers[name];
                     self.keyhub.update_provider_keys(name, pc.keys.clone());
+                    if let Some(rules) = &self.provider_rules {
+                        self.keyhub.set_provider_rules(name, rules.clone(), pc.base_url.clone());
+                    }
                     self.health.register(name, pc);
                     self.providers.insert(name.clone(), prepared.remove(name).expect("preflight adapter"));
                 }
@@ -220,7 +254,7 @@ impl HotReloader {
             *self.keys_path.lock() = new_keys_path.clone();
             *self.last_keys_mtime.lock() = new_keys_path.as_deref().and_then(current_mtime);
         }
-        *self.applied.lock() = new_config.providers.clone();
+        *self.applied.lock() = file_config.providers.clone();
         self.config.store(Arc::new(new_config.clone()));
         self.reload_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
@@ -291,6 +325,8 @@ fn provider_settings_changed(old: &ProviderConfig, new: &ProviderConfig) -> bool
         || old.timeout_seconds != new.timeout_seconds
         || old.auth_header != new.auth_header
         || old.priority != new.priority
+        || old.strip_reasoning_content != new.strip_reasoning_content
+        || old.request_stream_usage != new.request_stream_usage
 }
 
 /// Whether a provider's key list differs between two configs.
@@ -446,6 +482,37 @@ mod tests {
             "a key-only change must not rebuild the adapter"
         );
     }
+    #[tokio::test]
+    async fn invalid_replacement_does_not_publish_other_provider_changes() {
+        let live = LiveConfig::new(Arc::new(minimal_config()));
+        let reloader = reloader(live.clone());
+        let initial = provider_config("https://old.example.com", &["k-1"]);
+        reloader.apply_config(&initial).await.unwrap();
+        let mut next = provider_config("https://new.example.com", &["k-2"]);
+        let mut invalid = next.providers["alpha"].clone();
+        invalid.provider_type = crate::config::ProviderType::Anthropic;
+        invalid.base_url = "https://openrouter.ai/api/v1".into();
+        next.providers.insert("openrouter".into(), invalid);
+
+        assert!(reloader.apply_config(&next).await.is_err());
+        assert_eq!(live.load().providers["alpha"].base_url, "https://old.example.com");
+        assert_eq!(reloader.providers.get("alpha").unwrap().base_url(), "https://old.example.com");
+        assert_eq!(reloader.keyhub.provider_keys("alpha"), vec!["k-1"]);
+        assert!(!reloader.providers.contains_key("openrouter"));
+    }
+
+    #[tokio::test]
+    async fn file_reload_does_not_reenable_a_console_disabled_key() {
+        let live = LiveConfig::new(Arc::new(minimal_config()));
+        let reloader = reloader(live.clone());
+        reloader.apply_config(&provider_config("https://old.example.com", &["k-1"])).await.unwrap();
+        let id = crate::keyhub::key_fingerprint("k-1");
+        assert!(reloader.keyhub.set_key_disabled("alpha", &id, true).is_some());
+        reloader.apply_config(&provider_config("https://new.example.com", &["k-1", "k-2"])).await.unwrap();
+        assert_eq!(reloader.keyhub.key_status("alpha", "k-1"), Some(crate::models::KeyStatus::Disabled));
+        assert!(live.load().providers["alpha"].disabled_keys.contains(&id));
+    }
+
     #[tokio::test]
     async fn in_flight_requests_keep_the_old_config() {
         let live = LiveConfig::new(Arc::new(minimal_config()));

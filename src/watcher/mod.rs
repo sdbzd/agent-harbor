@@ -45,6 +45,7 @@ impl Watcher {
             .collect();
 
         for provider_name in provider_names {
+            let _runtime = self.config.runtime_read().await;
             let provider = match self.providers.get(&provider_name) {
                 Some(p) => p,
                 None => continue,
