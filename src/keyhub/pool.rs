@@ -1,0 +1,1312 @@
+//! KeyPool：单渠道 key 池（轮换/冷却/恢复）（2026-11-23 拆分）
+/// - Key recovery after cooldown expiry
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use parking_lot::RwLock;
+
+use crate::models::{KeyState, KeyStatus};
+use crate::config::{KeyConfig, RoutingConfig, RoutingStrategy};
+use crate::error::{GatewayError, GatewayResult};
+use super::selection::*;
+use super::types::*;
+
+pub struct KeyPool {
+    pub(super) provider_name: String,
+    pub(super) keys: RwLock<Vec<KeyState>>,
+    pub(super) routing: RoutingConfig,
+    /// R49 消费端（2026-11-18）：渠道规则库句柄 + 平台域名锚。
+    /// 缺省 None（既有测试零波及）；main.rs 启动时对每个渠道注入。
+    /// 429 冷却时长优先级：上游 Retry-After > 规则库 cooldown_seconds
+    /// （渠道显式值=权威，恒定覆盖升级链）> 本地 [600,1200,3600,3600]。
+    pub(super) rules: Option<std::sync::Arc<crate::provider_rules::ProviderRuleStore>>,
+    pub(super) base_url: Option<String>,
+    /// ㉔ per-key 并发上限（0=不限；来自 routing.max_key_concurrency）
+    pub(super) max_key_concurrency: u32,
+    /// Aggregate consecutive failure count across all keys.
+    /// Reset on any key success. Used for provider-level cooldown.
+    pub(super) provider_fail_count: AtomicU64,
+    /// Epoch seconds when provider-level cooldown expires. 0 = not in cooldown.
+    pub(super) provider_cooldown_until: AtomicU64,
+    /// 轮转计数器，供 round-robin 选 key 使用。
+    ///
+    /// 属于本池，不跨池共享。多池共用一个计数器时，一次请求会推进「池数」步，
+    /// 偏移只能落在 `len / gcd(池数, len)` 个固定位置上——池数能被池大小整除时，
+    /// 每个池永远停在同一把 key，其余 key 一次都不会被选中。详见
+    /// [`KeyPool::next_rotation_shift`]。
+    round_robin: AtomicU64,
+}
+
+impl KeyPool {
+    /// Create a new key pool from raw key strings.
+    pub fn new(provider_name: &str, keys: Vec<KeyConfig>, routing: RoutingConfig) -> Self {
+        let key_states: Vec<KeyState> = keys
+            .into_iter()
+            .map(|key| {
+                let mut state = KeyState::with_tier(key.value().to_string(), key.tier());
+                // ① 透传日配额重置偏移（如 modelscope UTC+8 → 28800；缺省 UTC）
+                state.daily_reset_offset_secs = key.daily_reset_utc_offset_secs();
+                state.account_id = key
+                    .account_id()
+                    .map(str::trim)
+                    .filter(|account_id| !account_id.is_empty())
+                    .map(str::to_string);
+                state.rpm_limit = key.rpm_limit();
+                state.rpd_limit = key.rpd_limit();
+                state.rpm_limit_source = key.rpm_limit().map(|_| "config".to_string());
+                state.rpd_limit_source = key.rpd_limit().map(|_| "config".to_string());
+                state.tpm_limit = key.tpm_limit();
+                state.tpd_limit = key.tpd_limit();
+                // ⑯ 控制台停用：直接置 Disabled，`acquire_key` 会跳过它。
+                // 停用是运维动作，不是「失败」——不记 fail_count，不参与冷却。
+                // reason 用 `operator_disabled` 与 401 的 `auth_failed` 区分：
+                // 前者可由控制台开关反向解除，后者必须走显式的 restore。
+                if key.disabled() {
+                    state.status = crate::models::KeyStatus::Disabled;
+                    state.availability_reason = Some("operator_disabled".to_string());
+                }
+                state
+            })
+            .collect();
+        Self {
+            provider_name: provider_name.to_string(),
+            rules: None,
+            base_url: None,
+            keys: RwLock::new(key_states),
+            max_key_concurrency: routing.max_key_concurrency,
+            routing,
+            provider_fail_count: AtomicU64::new(0),
+            round_robin: AtomicU64::new(0),
+            provider_cooldown_until: AtomicU64::new(0),
+        }
+    }
+
+    /// 取本池轮转的下一个起点偏移（0..len）。
+    ///
+    /// 计数器属于单个 provider 的池，而不是整个 hub。跨池共享时，一次请求
+    /// 推进的步长等于池数，偏移 `counter % len` 只能落在
+    /// `len / gcd(池数, len)` 个固定位置上：池数能被池大小整除时，每个池
+    /// 永远停在同一把 key，其余 key 一次都不会被选中。池级计数器从根上
+    /// 消除这种跨池耦合，也顺带避免了 `/v1` 与 adaptive 两条路径互相推进。
+    ///
+    /// `len <= 1` 时返回 0 且不推进计数器，调用方无需自己判空。
+    pub(crate) fn next_rotation_shift(&self, len: usize) -> usize {
+        if len <= 1 {
+            return 0;
+        }
+        let counter = self.round_robin.fetch_add(1, Ordering::Relaxed);
+        (counter as usize) % len
+    }
+
+    /// Get an available key using the configured routing strategy.
+    /// Skips keys that have exceeded rate limits.
+    /// Returns the key string, or error if no keys are available.
+    /// ㉔ 递增指定 key 的 in-flight 并发计数并返回 RAII guard(自动递减)。
+    /// ㉔ 按明文 key 递增 in-flight(调用方从 reserve 拿到的是原文 key)。
+    pub fn bump_in_flight_by_key(&self, key: &str) -> Option<InFlightGuard> {
+        let keys = self.keys.read();
+        let k = keys.iter().find(|k| k.key == key)?;
+        k.in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(InFlightGuard(std::sync::Arc::clone(&k.in_flight)))
+    }
+
+    pub fn bump_in_flight(&self, key_id: &str) -> Option<InFlightGuard> {
+        let keys = self.keys.read();
+        let k = keys.iter().find(|k| k.key_id == key_id)?;
+        k.in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(InFlightGuard(std::sync::Arc::clone(&k.in_flight)))
+    }
+
+    pub fn acquire_key(&self) -> GatewayResult<String> {
+        let mut keys = self.keys.write();
+        let now = chrono::Utc::now().timestamp() as u64;
+
+        self.recover_expired(&mut keys);
+
+        // Reset rate windows for all keys first
+        for k in keys.iter_mut() {
+            k.reset_rate_windows(now);
+        }
+
+        let mut available_indices: Vec<usize> = keys
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| is_request_selectable(k, now))
+            .map(|(i, _)| i)
+            .collect();
+
+        // ㉔ per-key 并发闸:in_flight 已达上限的 key 不参与本请求(与冷却同机制)。
+        // max_key_concurrency 缺省 0=不限。
+        let max_cc = self.max_key_concurrency;
+        if max_cc > 0 {
+            available_indices.retain(|&i| {
+                keys[i].in_flight.load(std::sync::atomic::Ordering::Relaxed) < max_cc
+            });
+        }
+        if available_indices.is_empty() {
+            // G1（2026-11-20）：终局带上「最早恢复秒数」——本函数已握着全部
+            // 事实（recover_expired 已跑过，剩余 cooldown_until 都是真在冷却）。
+            // 并发闸(in_flight 满)造成的空池没有有效到期时间 → None，不发明数字。
+            let mut candidates: Vec<u64> = keys
+                .iter()
+                .filter_map(|k| k.cooldown_until)
+                .filter(|until| *until > now)
+                .collect();
+            let pcb = self.provider_cooldown_until.load(Ordering::Relaxed);
+            if pcb > now {
+                candidates.push(pcb);
+            }
+            let retry_after_seconds = candidates
+                .iter()
+                .map(|until| (until - now).clamp(1, 3600))
+                .min();
+            return Err(GatewayError::NoAvailableKeys {
+                provider: self.provider_name.clone(),
+                retry_after_seconds,
+            });
+        }
+
+        let idx = match self.routing.strategy {
+            RoutingStrategy::RoundRobin => {
+                let counter = self.round_robin.fetch_add(1, Ordering::Relaxed);
+                available_indices[counter as usize % available_indices.len()]
+            }
+            RoutingStrategy::Random => {
+                let rand_idx = rand::random::<usize>() % available_indices.len();
+                available_indices[rand_idx]
+            }
+            RoutingStrategy::LeastFailed => {
+                // Pick the key with the fewest failures
+                available_indices
+                    .iter()
+                    .min_by_key(|&&i| keys[i].fail_count)
+                    .copied()
+                    .unwrap_or(available_indices[0])
+            }
+                        RoutingStrategy::LeastRate => {
+                            // Pick the key with the lowest rate-limit usage percentage.
+                            // For each rate axis (RPM/RPD/TPM/TPD) that has a limit set,
+                            // compute usage = count / limit and take the max across axes.
+                            // Prefer the key with the smallest max-usage (most headroom).
+                            available_indices
+                                .iter()
+                                .min_by_key(|&&i| key_usage_sort_key_for_selection(&keys[i], now))
+                                .copied()
+                                .unwrap_or(available_indices[0])
+                        }
+                        RoutingStrategy::Priority => {
+                            // Pick the first available key
+                            available_indices[0]
+                        }
+                        RoutingStrategy::Scored => {
+                            // 评分策略（⑬）只决定 provider 起点。
+                            // F4（11-14 复盘）：池内 key 选择改为消费 usage_sort_key
+                            // （容量惩罚/日耗/分钟耗/fail_count/total_fail 五元组）。
+                            // 原实现=available_indices[0]（源码自认空分支），F1 落地后
+                            // 内容废会计入 fail_count，least-usage 排序天然把"废输出的
+                            // key"排后——11-14「渠道内 key 集合=单元素」的池内根因。
+                            available_indices
+                                .iter()
+                                .min_by_key(|&&i| key_usage_sort_key_for_selection(&keys[i], now))
+                                .copied()
+                                .unwrap_or(available_indices[0])
+                        }
+                        // New strategy variants: default to sensible behavior
+                        RoutingStrategy::LoadBalance => {
+                            // Weighted round-robin would be ideal, but for key selection
+                            // use least-rate as proxy for load balancing
+                            available_indices
+                                .iter()
+                                .min_by_key(|&&i| key_usage_sort_key_for_selection(&keys[i], now))
+                                .copied()
+                                .unwrap_or(available_indices[0])
+                        }
+                        RoutingStrategy::Fallback => {
+                            // For fallback, use priority (first key)
+                            available_indices[0]
+                        }
+                        RoutingStrategy::Conditional => {
+                            // For conditional, use round-robin as default
+                            let counter = self.round_robin.fetch_add(1, Ordering::Relaxed);
+                            available_indices[counter as usize % available_indices.len()]
+                        }
+                    };
+
+        Ok(keys[idx].key.clone())
+    }
+
+    /// Restore persisted operational metadata onto configured keys.
+    ///
+    /// Restoring is **not** a recovery event: it carries no new evidence about the
+    /// credential, so a `Disabled` key stays disabled here. (A key *is* re-enabled when
+    /// its own credentials later succeed at model discovery — see `update_models`, where
+    /// a successful authenticated listing is real proof the key works again.)
+    pub fn restore_states(&self, persisted: &[KeyState]) {
+        let mut keys = self.keys.write();
+        for configured in keys.iter_mut() {
+            let configured_id = key_fingerprint(&configured.key);
+            let Some(saved) = persisted.iter().find(|saved| {
+                let saved_id = if saved.key_id.is_empty() && !saved.key.is_empty() {
+                    key_fingerprint(&saved.key)
+                } else {
+                    saved.key_id.clone()
+                };
+                saved_id == configured_id
+            }) else {
+                continue;
+            };
+
+            configured.status = saved.status;
+            configured.models = saved.models.clone();
+            configured.models_updated_at = saved.models_updated_at;
+            configured.models_last_error = saved.models_last_error.clone();
+            configured.fail_count = saved.fail_count;
+            configured.cooldown_until = saved.cooldown_until;
+            configured.last_success_at = saved.last_success_at;
+            configured.last_error_at = saved.last_error_at;
+            configured.last_error_status = saved.last_error_status;
+            configured.status_updated_at = saved.status_updated_at;
+            configured.last_recovered_at = saved.last_recovered_at;
+            configured.availability_reason = saved.availability_reason.clone();
+            configured.availability_model = saved.availability_model.clone();
+            configured.next_probe_at = saved.next_probe_at;
+            configured.success_count = saved.success_count;
+            configured.total_fail_count = saved.total_fail_count;
+            if configured.rpm_limit.is_none() {
+                configured.rpm_limit = saved.rpm_limit;
+                configured.rpm_limit_source = saved.rpm_limit_source.clone();
+            }
+            if configured.rpd_limit.is_none() {
+                configured.rpd_limit = saved.rpd_limit;
+                configured.rpd_limit_source = saved.rpd_limit_source.clone();
+            }
+            // 把 fail-closed 规则回溯到持久化状态上。
+            //
+            // `runtime_429` 来源的限额是「从一次 429 反推出来的猜测」，不是配置。
+            // 旧版 `default()` 对未列入 provider-limit-defaults.yaml 的 provider
+            // 返回 `infer_limit_from_429: true`，于是 modelscope 的一次 429 被钉成
+            // `rpd_limit = 19` 并写进 state.json；重启后上面的代码又把 19 读回来，
+            // 于是代码修好了、key 照样被锁死到窗口结束。
+            //
+            // 所以恢复时按「当前」策略再判一次：策略说这个 provider 的 429 不能当
+            // 限额依据，就丢掉这条猜测。`config` / `official_api` / `response_headers`
+            // 都不动 —— 那些是有依据的，不是猜测。
+            //
+            // 只丢限额、不丢计数：`rpd_count` 是真实发生过的请求数，不是猜测；
+            // 窗口滚过之后它自己会归零。`is_rate_limited` 在 `limit = None` 时
+            // 直接跳过该维度，所以不会因此继续挡请求。
+            if !crate::limit_policy::policy_for(&self.provider_name).infer_limit_from_429 {
+                if configured.rpm_limit_source.as_deref() == Some("runtime_429") {
+                    configured.rpm_limit = None;
+                    configured.rpm_limit_source = None;
+                }
+                if configured.rpd_limit_source.as_deref() == Some("runtime_429") {
+                    configured.rpd_limit = None;
+                    configured.rpd_limit_source = None;
+                }
+            }
+            configured.rpm_count = saved.rpm_count;
+            configured.rpd_count = saved.rpd_count;
+            configured.tpm_prompt_count = saved.tpm_prompt_count;
+            configured.tpm_completion_count = saved.tpm_completion_count;
+            configured.tpd_prompt_count = saved.tpd_prompt_count;
+            configured.tpd_completion_count = saved.tpd_completion_count;
+            configured.rpm_window_start = saved.rpm_window_start;
+            configured.rpd_window_start = saved.rpd_window_start;
+            configured.key_id = configured_id;
+            // A restored `Disabled` key stays disabled — deliberately.
+            //
+            // Disabling outlives a restart by design: the pool's own case
+            // `test_disabled_key_does_not_recover` says so, and a 401 means the
+            // credential itself is bad. This used to flip any disabled key that merely
+            // had a discovered model list back to `Available` — which is nearly every key
+            // that ever ran discovery — so a restart silently discarded the state and the
+            // auth-failure evidence (`availability_reason = "auth_failed"`) with it.
+            // Re-enabling is an explicit operator action (`restore_key`, exposed as the
+            // admin "Restore" button), taken once the credential is known good.
+            //
+            // 自愈：修复历史 bug 留下的「自相矛盾」状态。
+            // 旧 update_models 在模型发现成功时把 Disabled 的 key 改回 Available，
+            // 却不清 availability_reason，于是 state.json 里会出现
+            //   status = available  +  availability_reason = auth_failed  +  last_error_status = 401
+            // 这种组合：UI 显示「健康」，/admin/models/available 的 available_keys
+            // 也把它算进去，模型被虚报可用，实际请求必然 401。
+            // 鉴权失败是凭据事实（不是临时故障），所以这里按 Disabled 修正。
+            // 只认「reason 明确是 auth_failed 且 last_error 是 401/403」这一种组合，
+            // 不碰 operator_disabled / 429 / 5xx 等其它原因。
+            let old_status = configured.status;
+            if configured.availability_reason.as_deref() == Some("auth_failed")
+                && matches!(configured.last_error_status, Some(401) | Some(403))
+                && configured.status != KeyStatus::Disabled
+            {
+                configured.status = KeyStatus::Disabled;
+                configured.cooldown_until = None;
+                configured.next_probe_at = None;
+                configured.status_updated_at = Some(chrono::Utc::now().timestamp() as u64);
+                tracing::warn!(
+                    provider = %self.provider_name,
+                    key = %configured.masked_key(),
+                    old_status = ?old_status,
+                    http_status = configured.last_error_status,
+                    "Repaired inconsistent key state: auth_failed but not Disabled"
+                );
+            }
+        }
+        self.recover_expired(&mut keys);
+    }
+
+    pub(super) fn recover_expired(&self, keys: &mut [KeyState]) {
+        let now = chrono::Utc::now().timestamp() as u64;
+        for key in keys.iter_mut() {
+            // R48 迁移：旧版「到期转 Probing」写盘的历史残留（cooldown_until
+            // 已被清空，走不到下面的 is_some_and 外层判断）——单独迁回
+            // Available，防僵尸 key。注意：主动 cooldown_probe（缺省关）开启时
+            // 会把 Probing key 重新置于冷却，那时它不是 legacy 残留，跳过。
+            if key.status == KeyStatus::Probing && key.cooldown_until.is_none() {
+                key.status = KeyStatus::Available;
+                key.next_probe_at = None;
+                key.availability_reason = None;
+                key.availability_model = None;
+                key.status_updated_at = Some(now);
+                key.last_recovered_at = Some(now);
+                tracing::info!(
+                    provider = %self.provider_name,
+                    key = %key.masked_key(),
+                    fail_count = key.fail_count,
+                    stage = "key_recovery",
+                    "Legacy Probing key promoted to Available (R48)"
+                );
+                continue;
+            }
+            if key.cooldown_until.is_some_and(|until| now >= until) {
+                match key.status {
+                    KeyStatus::Cooldown => {
+                        // Non-429 cooldown: reset fail_count for a fresh start
+                        key.status = KeyStatus::Available;
+                        key.fail_count = 0;
+                        key.cooldown_until = None;
+                        key.next_probe_at = None;
+                        key.availability_reason = None;
+                        key.availability_model = None;
+                        key.status_updated_at = Some(now);
+                        key.last_recovered_at = Some(now);
+                        tracing::info!(
+                            provider = %self.provider_name,
+                            key = %key.masked_key(),
+                            stage = "key_recovery",
+                            "Key recovered from cooldown"
+                        );
+                    }
+                    KeyStatus::RateLimited => {
+                        // 429 rate limit: preserve fail_count so escalation
+                        // (600s → 1200s → 1h) persists across recovery cycles.
+                        // R48（用户裁定 2026-11-16）：到期**直接回 Available**——
+                        // 旧的「到期转 Probing、等真实请求验活」把验证成本转嫁
+                        // 给用户流量：is_request_selectable 曾把 Probing 与
+                        // Available 同等对待，用户请求打在 Probing key 上→上游
+                        // 仍 429→重新升级冷却→到期又 Probing→又被打，形成
+                        // 「重复探测」循环（11-14 实测：08:53 Probing→08:54
+                        // 429→08:55 又 Probing）。「没到自动恢复时间不碰它」
+                        // 由两件事实现：①冷却时长优先取上游 Retry-After（有
+                        // 恢复时间照单执行，见 429 报告分支）；②无 Retry-After
+                        // 时长档升级链（600s→1200s→1h）。恢复后 fail_count
+                        // 保留——再 429 直接跳更高档，无需中间 Probing 态。
+                        key.status = KeyStatus::Available;
+                        key.cooldown_until = None;
+                        key.next_probe_at = None;
+                        key.availability_reason = None;
+                        key.availability_model = None;
+                        key.status_updated_at = Some(now);
+                        key.last_recovered_at = Some(now);
+                        tracing::info!(
+                            provider = %self.provider_name,
+                            key = %key.masked_key(),
+                            fail_count = key.fail_count,
+                            stage = "key_recovery",
+                            "Key recovered from rate-limit cooldown (escalation preserved)"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Report a successful request for a key.
+    /// `prompt_tokens` and `completion_tokens` are optional for rate tracking.
+    pub fn report_success(
+        &self,
+        key: &str,
+        prompt_tokens: Option<u32>,
+        completion_tokens: Option<u32>,
+    ) {
+        let mut keys = self.keys.write();
+        let now = chrono::Utc::now().timestamp() as u64;
+        if let Some(k) = keys.iter_mut().find(|k| k.key == key) {
+            k.success_count += 1;
+            // A late success may account for usage but must not override a
+            // newer disable, authentication failure, or quota/cooldown decision.
+            k.last_success_at = Some(now);
+            if k.status == KeyStatus::Available {
+                k.fail_count = 0;
+            }
+
+            // Reset rate windows and increment counters
+            k.reset_rate_windows(now);
+            k.rpm_count = k.rpm_count.saturating_add(1);
+            k.rpd_count = k.rpd_count.saturating_add(1);
+
+            if let Some(p) = prompt_tokens {
+                k.tpm_prompt_count = k.tpm_prompt_count.saturating_add(p);
+                k.tpd_prompt_count = k.tpd_prompt_count.saturating_add(p);
+            }
+            if let Some(c) = completion_tokens {
+                k.tpm_completion_count = k.tpm_completion_count.saturating_add(c);
+                k.tpd_completion_count = k.tpd_completion_count.saturating_add(c);
+            }
+        }
+
+        // Any success resets provider-level failure tracking
+        self.provider_fail_count.store(0, Ordering::Relaxed);
+        self.provider_cooldown_until.store(0, Ordering::Relaxed);
+    }
+
+    /// Reserve one request against RPM/RPD before sending it upstream.
+    ///
+    /// This prevents concurrent callers from all selecting the same key while
+    /// seeing stale counters. Token counters are still recorded after success.
+    pub fn reserve_key(&self, key: &str) -> bool {
+        let mut keys = self.keys.write();
+        let now = chrono::Utc::now().timestamp() as u64;
+        self.recover_expired(&mut keys);
+        let Some(k) = keys.iter_mut().find(|k| k.key == key) else {
+            return false;
+        };
+        k.reset_rate_windows(now);
+        if !is_request_selectable(k, now) {
+            return false;
+        }
+        if k.status == KeyStatus::Probing {
+            k.status = KeyStatus::Cooldown;
+            k.cooldown_until = Some(now + self.routing.transient_key_cooldown_seconds);
+            k.status_updated_at = Some(now);
+            tracing::info!(
+                provider = %self.provider_name,
+                key = %k.masked_key(),
+                cooldown_s = self.routing.transient_key_cooldown_seconds,
+                "Key reserved for recovery probe"
+            );
+        }
+        k.rpm_count = k.rpm_count.saturating_add(1);
+        k.rpd_count = k.rpd_count.saturating_add(1);
+        true
+    }
+
+    /// Atomically reserve a request and an in-flight slot under one lock.
+    /// Dropping the guard releases only concurrency, not possibly billed quota.
+    pub fn reserve_key_guard(&self, key: &str) -> Option<InFlightGuard> {
+        let mut keys = self.keys.write();
+        let now = chrono::Utc::now().timestamp() as u64;
+        self.recover_expired(&mut keys);
+        let k = keys.iter_mut().find(|k| k.key == key)?;
+        k.reset_rate_windows(now);
+        if !is_request_selectable(k, now) ||
+            (self.max_key_concurrency > 0 && k.in_flight.load(Ordering::Relaxed) >= self.max_key_concurrency) {
+            return None;
+        }
+        k.rpm_count = k.rpm_count.saturating_add(1);
+        k.rpd_count = k.rpd_count.saturating_add(1);
+        k.in_flight.fetch_add(1, Ordering::Relaxed);
+        Some(InFlightGuard(std::sync::Arc::clone(&k.in_flight)))
+    }
+
+    /// Compatibility alias: model fallback must respect the same key limits.
+    pub fn reserve_key_relaxed(&self, key: &str) -> bool {
+        self.reserve_key(key)
+    }
+
+    /// Remove a specific key from the pool.
+    pub fn remove_key(&self, key: &str) -> bool {
+        let mut keys = self.keys.write();
+        let len_before = keys.len();
+        keys.retain(|k| k.key != key);
+        keys.len() < len_before
+    }
+
+    /// Update keys from config while preserving state for existing keys.
+    /// - Keys that exist in both old and new: preserve all operational state
+    /// - Keys that are new: create with default state
+    /// - Keys that were removed: dropped
+    pub fn update_keys(&self, new_keys: Vec<KeyConfig>) {
+        let mut keys = self.keys.write();
+        
+        // Build a map of new keys by their fingerprint
+        let mut new_key_map = std::collections::HashMap::new();
+        for key_config in new_keys {
+            let fp = key_fingerprint(&key_config.value());
+            new_key_map.insert(fp, key_config);
+        }
+        
+        // Separate existing keys into: keep (in new config) and remove (not in new config)
+        let mut new_key_states = Vec::new();
+        let mut kept_fingerprints = std::collections::HashSet::new();
+        
+        for existing_key in keys.drain(..) {
+            let fp = key_fingerprint(&existing_key.key);
+            if let Some(new_key_config) = new_key_map.get(&fp) {
+                // Key exists in new config - preserve state, update config-driven fields
+                kept_fingerprints.insert(fp);
+                let mut updated_key = existing_key;
+                // Update config-driven fields that might have changed
+                updated_key.tier = new_key_config.tier();
+                updated_key.account_id = new_key_config.account_id()
+                    .map(str::trim)
+                    .filter(|account_id| !account_id.is_empty())
+                    .map(str::to_string);
+                // Explicit config wins. A key-list-only reload must not erase learned limits.
+                if let Some(limit) = new_key_config.rpm_limit() {
+                    updated_key.rpm_limit = Some(limit);
+                    updated_key.rpm_limit_source = Some("config".into());
+                } else if updated_key.rpm_limit_source.as_deref() == Some("config") {
+                    updated_key.rpm_limit = None;
+                    updated_key.rpm_limit_source = None;
+                }
+                if let Some(limit) = new_key_config.rpd_limit() {
+                    updated_key.rpd_limit = Some(limit);
+                    updated_key.rpd_limit_source = Some("config".into());
+                } else if updated_key.rpd_limit_source.as_deref() == Some("config") {
+                    updated_key.rpd_limit = None;
+                    updated_key.rpd_limit_source = None;
+                }
+                if let Some(limit) = new_key_config.tpm_limit() { updated_key.tpm_limit = Some(limit); }
+                if let Some(limit) = new_key_config.tpd_limit() { updated_key.tpd_limit = Some(limit); }
+                // Changing the reset offset should not immediately erase quota history.
+                // New offsets apply at restart; existing in-flight/window state is retained here.
+                // ⑯ 控制台开关：停用 → Disabled；解除 → 从 operator_disabled 回 Available。
+                // 只反转 `operator_disabled`；401 的 `auth_failed` 保持不动（那是凭据
+                // 事实，必须走显式 restore），与上面的恢复语义一致。
+                if new_key_config.disabled() {
+                    updated_key.status = KeyStatus::Disabled;
+                    updated_key.availability_reason = Some("operator_disabled".to_string());
+                    updated_key.next_probe_at = None;
+                } else if updated_key.status == KeyStatus::Disabled
+                    && updated_key.availability_reason.as_deref() == Some("operator_disabled")
+                {
+                    updated_key.status = KeyStatus::Available;
+                    updated_key.fail_count = 0;
+                    updated_key.availability_reason = None;
+                    updated_key.next_probe_at = None;
+                }
+                new_key_states.push(updated_key);
+            }
+            // If key not in new config, it's dropped (not added to new_key_states)
+        }
+        
+        // Add new keys that weren't in the old config
+        for (fp, key_config) in new_key_map {
+            if !kept_fingerprints.contains(&fp) {
+                // This is a new key - create with default state
+                let mut state = KeyState::with_tier(key_config.value().to_string(), key_config.tier());
+                // ① 透传日配额重置偏移（reload 路径，同上）
+                state.daily_reset_offset_secs = key_config.daily_reset_utc_offset_secs();
+                state.account_id = key_config.account_id()
+                    .map(str::trim)
+                    .filter(|account_id| !account_id.is_empty())
+                    .map(str::to_string);
+                state.rpm_limit = key_config.rpm_limit();
+                state.rpd_limit = key_config.rpd_limit();
+                state.tpm_limit = key_config.tpm_limit();
+                state.tpd_limit = key_config.tpd_limit();
+                state.rpm_limit_source = key_config.rpm_limit().map(|_| "config".to_string());
+                state.rpd_limit_source = key_config.rpd_limit().map(|_| "config".to_string());
+                // ⑯ 控制台停用（新 key 首次出现）
+                if key_config.disabled() {
+                    state.status = KeyStatus::Disabled;
+                    state.availability_reason = Some("operator_disabled".to_string());
+                }
+                new_key_states.push(state);
+            }
+        }
+        
+        *keys = new_key_states;
+    }
+
+    /// Report success for a request that was already reserved.
+    pub fn report_reserved_success(
+        &self,
+        key: &str,
+        prompt_tokens: Option<u32>,
+        completion_tokens: Option<u32>,
+    ) {
+        let mut keys = self.keys.write();
+        let now = chrono::Utc::now().timestamp() as u64;
+        if let Some(k) = keys.iter_mut().find(|k| k.key == key) {
+            k.success_count += 1;
+            // A late success may account for usage but must not override a
+            // newer disable, authentication failure, or quota/cooldown decision.
+            k.last_success_at = Some(now);
+            if k.status == KeyStatus::Available {
+                k.fail_count = 0;
+            }
+            k.reset_rate_windows(now);
+
+            if let Some(p) = prompt_tokens {
+                k.tpm_prompt_count = k.tpm_prompt_count.saturating_add(p);
+                k.tpd_prompt_count = k.tpd_prompt_count.saturating_add(p);
+            }
+            if let Some(c) = completion_tokens {
+                k.tpm_completion_count = k.tpm_completion_count.saturating_add(c);
+                k.tpd_completion_count = k.tpd_completion_count.saturating_add(c);
+            }
+        }
+
+        self.provider_fail_count.store(0, Ordering::Relaxed);
+        self.provider_cooldown_until.store(0, Ordering::Relaxed);
+    }
+
+    /// Add token consumption to the TPM/TPD windows without touching the key
+    /// state machine or request counters (A1, 2026-11-16).
+    ///
+    /// A streamed response books its request-count success at first chunk and
+    /// learns its token usage only when the body ends; the token windows need
+    /// that late number even though the outcome was recorded earlier. Both
+    /// reported and estimated values flow through here — they are real
+    /// consumption either way; the *ledger* keeps the reported/estimated split.
+    pub fn add_token_usage(
+        &self,
+        key: &str,
+        prompt_tokens: Option<u32>,
+        completion_tokens: Option<u32>,
+    ) {
+        let mut keys = self.keys.write();
+        let now = chrono::Utc::now().timestamp() as u64;
+        if let Some(k) = keys.iter_mut().find(|k| k.key == key) {
+            k.reset_rate_windows(now);
+            if let Some(p) = prompt_tokens {
+                k.tpm_prompt_count = k.tpm_prompt_count.saturating_add(p);
+                k.tpd_prompt_count = k.tpd_prompt_count.saturating_add(p);
+            }
+            if let Some(c) = completion_tokens {
+                k.tpm_completion_count = k.tpm_completion_count.saturating_add(c);
+                k.tpd_completion_count = k.tpd_completion_count.saturating_add(c);
+            }
+        }
+    }
+
+    /// Report a failure for a key, handling automatic status transitions.
+    pub fn report_failure(&self, key: &str, http_status: u16) {
+        self.report_failure_with_retry_after(key, http_status, None);
+    }
+
+    /// Report a transient upstream failure without auth/rate-limit special handling.
+    pub fn report_transient_failure(&self, key: &str, http_status: u16) {
+        let mut keys = self.keys.write();
+        let now = chrono::Utc::now().timestamp() as u64;
+        if let Some(k) = keys.iter_mut().find(|k| k.key == key) {
+            self.record_general_failure(k, http_status, now);
+        }
+        self.record_provider_failure(keys.len() as u64, now);
+    }
+
+    /// F1（11-14 复盘）：登记一次「内容废」——HTTP 200 但正文不可用
+    /// （empty_content / repetition_loop / reasoning_only）。
+    ///
+    /// 背景：这类失败原本只记在 adaptive quality 层的账本里，从不进 keyhub
+    /// breaker，导致「废 217 次 fail_count=0」的状态失真（11-14 事故根因之一，
+    /// 见 docs/02-事故/2026-11-14服务中断复盘.md P4）。
+    ///
+    /// 语义：与 [`report_transient_failure`] 相同的冷却机制，但阈值独立
+    /// （routing.quality_threshold，默认 2，比 HTTP 失败的 3 严一档——废输出
+    /// 的「成功」具有欺骗性，烧 attempt 预算的代价不对称）。达到阈值后 key
+    /// 进入 Cooldown，free_candidates 自动跳过，下一候选自然换 key/换渠道。
+    ///
+    /// ⚠️ 计数器语义：内容废按**连续**计（与 record_general_failure 的
+    /// consecutive 语义一致——成功会清零 fail_count，见 report_success 路径）。
+    pub fn report_quality_failure(&self, key: &str, category: &str) {
+        let mut keys = self.keys.write();
+        let now = chrono::Utc::now().timestamp() as u64;
+        let threshold = self.routing.quality_threshold.max(1);
+        if let Some(k) = keys.iter_mut().find(|k| k.key == key) {
+            k.last_error_at = Some(now);
+            k.last_error_status = Some(200);
+            k.fail_count = k.fail_count.saturating_add(1);
+            k.total_fail_count = k.total_fail_count.saturating_add(1);
+            if k.fail_count >= threshold {
+                k.status = KeyStatus::Cooldown;
+                k.cooldown_until = Some(now + self.routing.transient_key_cooldown_seconds);
+                k.next_probe_at = k.cooldown_until;
+                k.availability_reason = Some(format!("quality_waste:{category}"));
+                k.availability_model = None;
+                k.status_updated_at = Some(now);
+                tracing::warn!(
+                    provider = %self.provider_name,
+                    key = %k.masked_key(),
+                    fail_count = k.fail_count,
+                    threshold = threshold,
+                    category = %category,
+                    cooldown_s = self.routing.transient_key_cooldown_seconds,
+                    "Key entering cooldown due to consecutive content-waste (HTTP 200 unusable)"
+                );
+            }
+        }
+        self.record_provider_failure(keys.len() as u64, now);
+    }
+
+    /// Count a failed attempt against a key **without** benching it.
+    ///
+    /// A failure the provider owns — 5xx, timeout, connection error — is not the
+    /// key's fault, so it must not put the key into cooldown. It is still a request
+    /// that failed on that key, though: the counters feed the dashboard and the
+    /// least-failed ordering, and dropping them made a key that fails every single
+    /// request look untouched.
+    pub fn record_attempt_failure(&self, key: &str, http_status: u16) {
+        let mut keys = self.keys.write();
+        let now = chrono::Utc::now().timestamp() as u64;
+        if let Some(k) = keys.iter_mut().find(|k| k.key == key) {
+            k.last_error_at = Some(now);
+            k.last_error_status = Some(http_status);
+            k.fail_count = k.fail_count.saturating_add(1);
+            k.total_fail_count = k.total_fail_count.saturating_add(1);
+        }
+    }
+
+    /// Force a transient key cooldown after a request has already reached the
+    /// upstream response body. At that point the gateway cannot safely switch
+    /// streams in-band, so the key must be removed for the client's next retry.
+    pub fn force_transient_cooldown(&self, key: &str, http_status: u16, reason: &str) {
+        let mut keys = self.keys.write();
+        let now = chrono::Utc::now().timestamp() as u64;
+        if let Some(k) = keys.iter_mut().find(|k| k.key == key) {
+            k.last_error_at = Some(now);
+            k.last_error_status = Some(http_status);
+            k.fail_count = k.fail_count.saturating_add(1);
+            k.total_fail_count = k.total_fail_count.saturating_add(1);
+            k.status = KeyStatus::Cooldown;
+            k.cooldown_until = Some(now + self.routing.transient_key_cooldown_seconds);
+            k.next_probe_at = k.cooldown_until;
+            k.availability_reason = Some(reason.to_string());
+            k.availability_model = None;
+            k.status_updated_at = Some(now);
+            tracing::warn!(
+                provider = %self.provider_name,
+                key = %k.masked_key(),
+                status = http_status,
+                cooldown_s = self.routing.transient_key_cooldown_seconds,
+                reason = %reason,
+                "Key entering cooldown due to stream body failure"
+            );
+        }
+        self.record_provider_failure(keys.len() as u64, now);
+    }
+
+    /// Place a key into recovery cooldown after a failure from a real requested model.
+    ///
+    /// Two behaviours depending on the failure reason:
+    /// - `"real_model_rate_limited"` (model-level RPM/RPD limit): records the failure
+    ///   and sets model-level evidence but does NOT change the key status, so other
+    ///   models on the same key remain usable. The per-model cooldown is handled by
+    ///   the deployment_state table in metadata.
+    /// - `"real_model_unavailable"` (key-wide quota/credit exhaustion): marks the
+    ///   entire key as RateLimited so all models pause.
+    pub fn report_real_model_failure(
+        &self,
+        key: &str,
+        http_status: u16,
+        model: &str,
+        reason: &str,
+        retry_after_seconds: Option<u64>,
+    ) {
+        let mut keys = self.keys.write();
+        let now = chrono::Utc::now().timestamp() as u64;
+        if let Some(k) = keys.iter_mut().find(|k| k.key == key) {
+            let cooldown_s = retry_after_seconds
+                .filter(|seconds| *seconds > 0)
+                .unwrap_or(REAL_MODEL_RECOVERY_COOLDOWN_S);
+            k.last_error_at = Some(now);
+            k.last_error_status = Some(http_status);
+            k.fail_count = k.fail_count.saturating_add(1);
+            k.total_fail_count = k.total_fail_count.saturating_add(1);
+            k.availability_reason = Some(reason.to_string());
+            k.availability_model = Some(model.to_string());
+            k.status_updated_at = Some(now);
+
+            if reason == "real_model_unavailable" {
+                // Key-wide exhaustion (daily quota, credits, billing)
+                // → mark the entire key as RateLimited
+                k.status = KeyStatus::RateLimited;
+                k.cooldown_until = Some(now + cooldown_s);
+                k.next_probe_at = k.cooldown_until;
+                tracing::warn!(
+                    provider = %self.provider_name,
+                    key = %k.masked_key(),
+                    model,
+                    status = http_status,
+                    reason,
+                    cooldown_s,
+                    "Key entering real-model recovery cooldown (key-wide)"
+                );
+            } else {
+                // Model-specific rate limit (e.g. "model X: 20 RPM exceeded")
+                // → keep the key Available for other models.
+                // Per-model cooldown is enforced by deployment_state in metadata.
+                k.cooldown_until = None;
+                k.next_probe_at = None;
+                tracing::debug!(
+                    provider = %self.provider_name,
+                    key = %k.masked_key(),
+                    model,
+                    status = http_status,
+                    reason,
+                    "Model-level rate limit recorded, key stays available for other models"
+                );
+            }
+        }
+    }
+
+    /// Report a failure with optional upstream retry guidance.
+    pub fn report_failure_with_retry_after(
+        &self,
+        key: &str,
+        http_status: u16,
+        retry_after_seconds: Option<u64>,
+    ) {
+        let mut keys = self.keys.write();
+        let now = chrono::Utc::now().timestamp() as u64;
+        if let Some(k) = keys.iter_mut().find(|k| k.key == key) {
+            k.last_error_at = Some(now);
+            k.last_error_status = Some(http_status);
+            match http_status {
+                401 | 403 => {
+                    // Auth failure → permanently disabled
+                    k.status = KeyStatus::Disabled;
+                    k.status_updated_at = Some(now);
+                    k.next_probe_at = None;
+                    k.availability_reason = Some("auth_failed".to_string());
+                    k.availability_model = None;
+                    k.total_fail_count += 1;
+                    tracing::warn!(
+                        provider = %self.provider_name,
+                        key = %k.masked_key(),
+                        status = http_status,
+                        "Key disabled due to auth failure"
+                    );
+                }
+                429 => {
+                    // Rate limited → escalating cooldown
+                    // Track consecutive 429 hits per key to pick the right tier.
+                    // Stored as a simple counter in the key state's fail_count field
+                    // (we reset fail_count on success but preserve it for 429 tracking).
+                    k.reset_rate_windows(now);
+                    let now_min = now / 60;
+                    let now_day = now / 86400;
+                    let observed_minute =
+                        current_minute_count(k.rpm_window_start, k.rpm_count, now_min);
+                    let observed_day = current_day_count(k.rpd_window_start, k.rpd_count, now_day);
+                    // Learning a limit from a 429 is what lets the gateway bench
+                    // a spent key locally instead of discovering it upstream
+                    // again. But a single 429 is weak evidence about *where* the
+                    // limit sits — the trigger may have been token usage rather
+                    // than request count — and tighten_observed_limit only ever
+                    // lowers a limit, never raises it. Pinning a key far below
+                    // its real quota on the first observation would leave it
+                    // looking permanently exhausted. So: learn a limit that was
+                    // never configured, but only re-tighten a configured one
+                    // once the same key has 429'd before.
+                    let revisit = k.fail_count >= 1;
+                    // An undisclosed provider's 429 may reflect a per-model or
+                    // per-account cap rather than this key's own quota, so it
+                    // must not become a local limit that would then bench a
+                    // healthy key for the rest of the window. The regime comes
+                    // from provider-limit-defaults.yaml (see limit_policy).
+                    let may_infer =
+                        crate::limit_policy::policy_for(&self.provider_name).infer_limit_from_429;
+                    match retry_after_seconds {
+                        Some(seconds) if seconds <= 300 => {
+                            if may_infer
+                                && can_observed_limit_update(&k.rpm_limit_source)
+                                && (k.rpm_limit.is_none() || revisit)
+                            {
+                                tighten_observed_limit(&mut k.rpm_limit, observed_minute);
+                                if k.rpm_limit.is_some() {
+                                    k.rpm_limit_source = Some("runtime_429".to_string());
+                                }
+                            }
+                        }
+                        Some(_) | None => {
+                            if may_infer
+                                && can_observed_limit_update(&k.rpd_limit_source)
+                                && (k.rpd_limit.is_none() || revisit)
+                            {
+                                tighten_observed_limit(&mut k.rpd_limit, observed_day);
+                                if k.rpd_limit.is_some() {
+                                    k.rpd_limit_source = Some("runtime_429".to_string());
+                                }
+                            }
+                        }
+                    }
+                    let tier = (k.fail_count as usize).min(COOLDOWN_ESCALATION_S.len() - 1);
+                    // R49 消费端：渠道规则库的 cooldown_seconds 是该渠道的
+                    // 权威起步值（如 amd 实测 15s 恢复、agnes 600s），一旦配置
+                    // 恒定覆盖整条本地升级链；上游 Retry-After 仍最高优先。
+                    let rules_cooldown_s = self
+                        .rules
+                        .as_ref()
+                        .and_then(|rules| {
+                            rules
+                                .lookup_u64(
+                                    &self.provider_name,
+                                    self.base_url.as_deref().unwrap_or(""),
+                                    "cooldown_seconds",
+                                )
+                                .0
+                        });
+                    let recovery_mode = self.rules.as_ref().and_then(|rules| {
+                        rules
+                            .lookup(
+                                &self.provider_name,
+                                self.base_url.as_deref().unwrap_or(""),
+                                "recovery_mode",
+                            )
+                            .map(|row| row.rule_value)
+                    });
+                    let cooldown_source = if retry_after_seconds.is_some() {
+                        "upstream_retry_after"
+                    } else if rules_cooldown_s.is_some() {
+                        "provider_rules"
+                    } else {
+                        "local_escalation"
+                    };
+                    let cooldown_s = retry_after_seconds
+                        .or(rules_cooldown_s)
+                        .unwrap_or(COOLDOWN_ESCALATION_S[tier]);
+                    if let Some(mode) = recovery_mode.as_deref() {
+                        tracing::debug!(
+                            provider = %self.provider_name,
+                            recovery_mode = mode,
+                            cooldown_seconds = cooldown_s,
+                            "recovery mode applied from provider rules"
+                        );
+                    }
+                    k.status = KeyStatus::RateLimited;
+                    k.cooldown_until = Some(now + cooldown_s);
+                    k.next_probe_at = k.cooldown_until;
+                    k.availability_reason = Some("rate_limited".to_string());
+                    k.availability_model = None;
+                    k.status_updated_at = Some(now);
+                    k.fail_count += 1;
+                    k.total_fail_count += 1;
+                    tracing::warn!(
+                        provider = %self.provider_name,
+                        key = %k.masked_key(),
+                        tier = tier,
+                        retry_after_s = retry_after_seconds,
+                        cooldown_source,
+                        "Key rate limited, escalating cooldown for {}s",
+                        cooldown_s
+                    );
+                }
+                _ => {
+                    self.record_general_failure(k, http_status, now);
+                }
+            }
+
+            if matches!(http_status, 401 | 403 | 429) {
+                return;
+            }
+
+            // Provider-level failure tracking.
+            // If aggregate failures across all keys exceed threshold,
+            // enter provider cooldown.
+            self.record_provider_failure(keys.len() as u64, now);
+        }
+    }
+
+    /// Lock a key whose account has run out of credits. A 429
+        /// `insufficient balance` means the key cannot serve *any* model until the
+        /// provider's window resets, so it must leave rotation immediately instead
+        /// of burning a 30s escalation cooldown and being retried on the next
+        /// request.
+        pub fn report_quota_exhausted(&self, key: &str, http_status: u16, retry_after_seconds: Option<u64>) -> u64 {
+            let mut keys = self.keys.write();
+            let now = chrono::Utc::now().timestamp() as u64;
+            if let Some(k) = keys.iter_mut().find(|k| k.key == key) {
+                k.last_error_at = Some(now);
+                k.last_error_status = Some(http_status);
+                k.status = KeyStatus::RateLimited;
+
+                // Determine cooldown: upstream Retry-After > provider reset boundary > 1h fallback
+                let cooldown_s = if let Some(ra) = retry_after_seconds {
+                    ra.clamp(1, 3600) // Cap at 1h max for upstream Retry-After
+                } else if let Some(rb) = crate::limit_policy::policy_for(&self.provider_name).reset_boundary_utc {
+                    rb.seconds_until_next(now).clamp(60, 86400) // Provider's actual reset boundary, min 1min max 24h
+                } else {
+                    3600 // 1h fallback for undisclosed providers (not 24h)
+                };
+
+                k.cooldown_until = Some(now + cooldown_s);
+                k.next_probe_at = k.cooldown_until;
+                k.availability_reason = Some("quota_exhausted".to_string());
+                k.availability_model = None;
+                k.status_updated_at = Some(now);
+                k.fail_count += 1;
+                k.total_fail_count += 1;
+                tracing::warn!(
+                    provider = %self.provider_name,
+                    key = %k.masked_key(),
+                    status = http_status,
+                    cooldown_s,
+                    retry_after = ?retry_after_seconds,
+                    "Key locked: quota exhausted (no credits left)"
+                );
+                return cooldown_s;
+            }
+            3600 // fallback if key not found
+        }
+
+        fn record_general_failure(&self, key: &mut KeyState, http_status: u16, now: u64) {
+        key.last_error_at = Some(now);
+        key.last_error_status = Some(http_status);
+        key.fail_count += 1;
+        key.total_fail_count += 1;
+
+        if key.fail_count >= self.routing.fail_threshold {
+            key.status = KeyStatus::Cooldown;
+            key.cooldown_until = Some(now + self.routing.transient_key_cooldown_seconds);
+            key.next_probe_at = key.cooldown_until;
+            key.availability_reason = Some("transient_failures".to_string());
+            key.availability_model = None;
+            key.status_updated_at = Some(now);
+            tracing::warn!(
+                provider = %self.provider_name,
+                key = %key.masked_key(),
+                fail_count = key.fail_count,
+                "Key entering cooldown due to consecutive transient failures"
+            );
+        }
+    }
+
+    fn record_provider_failure(&self, key_count: u64, now: u64) {
+        let prev_fails = self.provider_fail_count.fetch_add(1, Ordering::Relaxed);
+        let threshold = key_count * self.routing.fail_threshold as u64;
+        if prev_fails + 1 >= threshold {
+            let cooldown_until = now + self.routing.provider_aggregate_cooldown_seconds;
+            self.provider_cooldown_until
+                .store(cooldown_until, Ordering::Relaxed);
+            tracing::warn!(
+                provider = %self.provider_name,
+                fail_count = prev_fails + 1,
+                threshold = threshold,
+                cooldown_s = self.routing.provider_aggregate_cooldown_seconds,
+                "Provider entering cooldown due to aggregate failures"
+            );
+        }
+    }
+
+    /// Get the number of available keys.
+    pub fn available_count(&self) -> usize {
+        let mut keys = self.keys.write();
+        let now = chrono::Utc::now().timestamp() as u64;
+        self.recover_expired(&mut keys);
+        for key in keys.iter_mut() {
+            key.reset_rate_windows(now);
+        }
+        keys.iter()
+            .filter(|k| k.status == KeyStatus::Available && !k.is_rate_limited(now))
+            .count()
+    }
+
+    /// Get the total number of keys.
+    pub fn total_count(&self) -> usize {
+        self.keys.read().len()
+    }
+
+    /// Get a snapshot of all key states (keys are masked).
+        pub fn snapshot(&self) -> Vec<KeyState> {
+            let keys = self.keys.read();
+            keys.iter()
+                .map(|k| KeyState {
+                    in_flight: std::sync::Arc::clone(&k.in_flight),
+                    key: k.masked_key(),
+                    key_id: key_fingerprint(&k.key),
+                    tier: k.tier,
+                    daily_reset_offset_secs: k.daily_reset_offset_secs,
+                    account_id: None,
+                    models: k.models.clone(),
+                    models_updated_at: k.models_updated_at,
+                    models_last_error: k.models_last_error.clone(),
+                    status: k.status,
+                    fail_count: k.fail_count,
+                    cooldown_until: k.cooldown_until,
+                    last_success_at: k.last_success_at,
+                    last_error_at: k.last_error_at,
+                    last_error_status: k.last_error_status,
+                    status_updated_at: k.status_updated_at,
+                    last_recovered_at: k.last_recovered_at,
+                    availability_reason: k.availability_reason.clone(),
+                    availability_model: k.availability_model.clone(),
+                    next_probe_at: k.next_probe_at,
+                    success_count: k.success_count,
+                    total_fail_count: k.total_fail_count,
+                rpm_limit: k.rpm_limit,
+                rpd_limit: k.rpd_limit,
+                rpm_limit_source: k.rpm_limit_source.clone(),
+                rpd_limit_source: k.rpd_limit_source.clone(),
+                tpm_limit: k.tpm_limit,
+                tpd_limit: k.tpd_limit,
+                rpm_count: k.rpm_count,
+                rpd_count: k.rpd_count,
+                tpm_prompt_count: k.tpm_prompt_count,
+                tpm_completion_count: k.tpm_completion_count,
+                tpd_prompt_count: k.tpd_prompt_count,
+                tpd_completion_count: k.tpd_completion_count,
+                rpm_window_start: k.rpm_window_start,
+                rpd_window_start: k.rpd_window_start,
+            })
+            .collect()
+    }
+
+    /// Manually restore a key by its stable fingerprint.
+    ///
+    /// This is intended for auth failures (401/403), where automatic recovery is
+    /// deliberately disabled. Historical error timestamps are preserved for audit.
+    pub fn restore_key_by_id(&self, key_id: &str) -> GatewayResult<KeyState> {
+        let mut keys = self.keys.write();
+        let now = chrono::Utc::now().timestamp() as u64;
+        let Some(key) = keys
+            .iter_mut()
+            .find(|key| key_fingerprint(&key.key) == key_id)
+        else {
+            return Err(GatewayError::InvalidRequest(format!(
+                "Key id not found: {key_id}"
+            )));
+        };
+
+        key.status = KeyStatus::Available;
+        key.fail_count = 0;
+        key.cooldown_until = None;
+        key.next_probe_at = None;
+        key.availability_reason = None;
+        key.availability_model = None;
+        key.status_updated_at = Some(now);
+        key.last_recovered_at = Some(now);
+
+        tracing::info!(
+            provider = %self.provider_name,
+            key = %key.masked_key(),
+            key_id = %key_id,
+            stage = "manual_key_restore",
+            "Key manually restored"
+        );
+
+        Ok(KeyState {
+            in_flight: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            key: key.masked_key(),
+            key_id: key_id.to_string(),
+            tier: key.tier,
+            daily_reset_offset_secs: key.daily_reset_offset_secs,
+            account_id: None,
+            models: key.models.clone(),
+            models_updated_at: key.models_updated_at,
+            models_last_error: key.models_last_error.clone(),
+            status: key.status,
+            fail_count: key.fail_count,
+            cooldown_until: key.cooldown_until,
+            last_success_at: key.last_success_at,
+            last_error_at: key.last_error_at,
+            last_error_status: key.last_error_status,
+            status_updated_at: key.status_updated_at,
+            last_recovered_at: key.last_recovered_at,
+            availability_reason: key.availability_reason.clone(),
+            availability_model: key.availability_model.clone(),
+            next_probe_at: key.next_probe_at,
+            success_count: key.success_count,
+            total_fail_count: key.total_fail_count,
+            rpm_limit: key.rpm_limit,
+            rpd_limit: key.rpd_limit,
+            rpm_limit_source: key.rpm_limit_source.clone(),
+            rpd_limit_source: key.rpd_limit_source.clone(),
+            tpm_limit: key.tpm_limit,
+            tpd_limit: key.tpd_limit,
+            rpm_count: key.rpm_count,
+            rpd_count: key.rpd_count,
+            tpm_prompt_count: key.tpm_prompt_count,
+            tpm_completion_count: key.tpm_completion_count,
+            tpd_prompt_count: key.tpd_prompt_count,
+            tpd_completion_count: key.tpd_completion_count,
+            rpm_window_start: key.rpm_window_start,
+            rpd_window_start: key.rpd_window_start,
+        })
+    }
+
+    /// Update learned rate limits from upstream response headers.
+    /// Called after a successful request when the provider returned
+    /// X-RateLimit-* headers. Tightens observed limits but never relaxes them.
+    pub fn update_observed_limits(
+        &self,
+        key: &str,
+        limits: &crate::providers::traits::RateLimitInfo,
+    ) {
+        let mut keys = self.keys.write();
+        let Some(k) = keys.iter_mut().find(|k| k.key == key) else {
+            return;
+        };
+        let now = chrono::Utc::now().timestamp() as u64;
+        k.reset_rate_windows(now);
+        let now_min = now / 60;
+        let now_day = now / 86400;
+        let rpm_sent = current_minute_count(k.rpm_window_start, k.rpm_count, now_min);
+        let _rpd_sent = current_day_count(k.rpd_window_start, k.rpd_count, now_day);
+
+        // If provider tells us the absolute limit, tighten to it
+        if let Some(limit) = limits.rpm_limit
+            && can_observed_limit_update(&k.rpm_limit_source)
+        {
+            tighten_observed_limit(&mut k.rpm_limit, limit);
+            if k.rpm_limit.is_some() {
+                k.rpm_limit_source = Some("response_headers".to_string());
+            }
+        }
+        // If provider tells us remaining, infer limit = remaining + sent
+        if let Some(remaining) = limits.rpm_remaining
+            && can_observed_limit_update(&k.rpm_limit_source)
+        {
+            let inferred = rpm_sent.saturating_add(remaining);
+            tighten_observed_limit(&mut k.rpm_limit, inferred);
+            if k.rpm_limit.is_some() {
+                k.rpm_limit_source = Some("response_headers".to_string());
+            }
+        }
+
+        // Token limits
+        if let Some(limit) = limits.tpm_limit
+            && (k.tpm_limit.is_none() || limit < k.tpm_limit.unwrap())
+        {
+            k.tpm_limit = Some(limit);
+        }
+        if let Some(remaining) = limits.tpm_remaining {
+            let current_tpm = k.tpm_prompt_count.saturating_add(k.tpm_completion_count);
+            let inferred = current_tpm.saturating_add(remaining);
+            if k.tpm_limit.is_none() || inferred < k.tpm_limit.unwrap() {
+                k.tpm_limit = Some(inferred);
+            }
+        }
+
+        // Infer daily limit when remaining is near-zero and we've sent a lot
+        if limits.rpm_remaining.is_some_and(|r| r <= 2) && rpm_sent >= 5 {
+            tighten_observed_limit(&mut k.rpd_limit, rpm_sent);
+            if k.rpd_limit.is_some() {
+                k.rpd_limit_source = Some("response_headers".to_string());
+            }
+        }
+
+        tracing::debug!(
+            provider = %self.provider_name,
+            key = %k.masked_key(),
+            rpm_limit = ?k.rpm_limit,
+            rpm_limit_source = ?k.rpm_limit_source,
+            rpd_limit = ?k.rpd_limit,
+            tpm_limit = ?k.tpm_limit,
+            "Updated observed rate limits from response headers"
+        );
+    }
+}
+

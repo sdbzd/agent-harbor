@@ -1,0 +1,40 @@
+# Copy to config.yaml. Set both environment variables before starting.
+# Local llama.cpp / llama-server: replace URL/health_check_model as needed.
+server:
+  host: 127.0.0.1
+  port: 9000
+  request_timeout: 120
+  max_concurrent_requests: 16
+auth:
+  management_token: '${HARBOR_ADMIN_TOKEN}'
+  inference_token: '${HARBOR_INFERENCE_TOKEN}'
+  allow_loopback_anonymous: false
+keys_file: ''
+routing:
+  strategy: least_rate
+  max_key_concurrency: 2
+  stall_timeout_secs: 90
+adaptive_routing:
+  enabled: false
+  allow_paid: false
+  candidate_limit: 8
+  max_total_ms: 120000
+watcher:
+  enabled: true
+  startup_check: true
+  interval_seconds: 7200
+  min_interval_seconds: 7200
+state:
+  state_file: state.json
+  models_cache_file: models.cache
+  save_interval_seconds: 30
+providers:
+  local:
+    type: openai_compatible
+    enabled: true
+    base_url: http://127.0.0.1:8080/v1
+    keys:
+      - value: local-placeholder
+        tier: free
+    timeout_seconds: 120
+fallback: [local]

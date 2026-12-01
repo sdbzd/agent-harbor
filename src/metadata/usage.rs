@@ -1,0 +1,878 @@
+//! 用量/任务统计/能力观测（原分节「Usage tracking」；2026-11-23 拆分）
+use rusqlite::params;
+use crate::error::GatewayResult;
+use super::*;
+
+impl ModelMetaStore {
+    // ─── Usage tracking ──────────────────────────────────────────────
+
+    /// Record a request attempt for a model.
+    ///
+    /// `latency_ms` 是本次请求的耗时（毫秒）。`get_model_performance_summary`
+    /// 改读 `model_usage` 后，speed 就靠它算；传 0 表示「没测到」，评分引擎会
+    /// 走 `speed_neutral`，不会误判成 0 分。
+    pub fn record_usage(
+        &self,
+        provider: &str,
+        model_id: &str,
+        success: bool,
+        prompt_tokens: Option<i64>,
+        completion_tokens: Option<i64>,
+        tokens_reported: bool,
+        latency_ms: i64,
+    ) -> GatewayResult<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let hour = chrono::Local::now().format("%Y-%m-%d %H:00:00").to_string();
+        let prompt_tokens = prompt_tokens.unwrap_or(0).max(0);
+        let completion_tokens = completion_tokens.unwrap_or(0).max(0);
+        let token_reported = if tokens_reported { 1 } else { 0 };
+        let reported_prompt_tokens = if tokens_reported { prompt_tokens } else { 0 };
+        let reported_completion_tokens = if tokens_reported {
+            completion_tokens
+        } else {
+            0
+        };
+        let estimated_prompt_tokens = if tokens_reported { 0 } else { prompt_tokens };
+        let estimated_completion_tokens = if tokens_reported {
+            0
+        } else {
+            completion_tokens
+        };
+        let success_inc = if success { 1 } else { 0 };
+        let error_inc = if success { 0 } else { 1 };
+
+        let db = self.db.lock();
+        let mut stmt = db.prepare_cached(
+            "INSERT INTO model_usage (provider, model_id, date, request_count, prompt_tokens,
+                completion_tokens, reported_prompt_tokens, reported_completion_tokens,
+                estimated_prompt_tokens, estimated_completion_tokens,
+                token_reported_requests, success_count, error_count, last_used_at,
+                total_latency_ms)
+            VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            ON CONFLICT(provider, model_id, date) DO UPDATE SET
+                request_count     = request_count + 1,
+                prompt_tokens     = prompt_tokens + COALESCE(?4, 0),
+                completion_tokens = completion_tokens + COALESCE(?5, 0),
+                reported_prompt_tokens = reported_prompt_tokens + ?6,
+                reported_completion_tokens = reported_completion_tokens + ?7,
+                estimated_prompt_tokens = estimated_prompt_tokens + ?8,
+                estimated_completion_tokens = estimated_completion_tokens + ?9,
+                token_reported_requests = token_reported_requests + ?10,
+                success_count     = success_count + ?11,
+                error_count       = error_count + ?12,
+                last_used_at      = ?13,
+                total_latency_ms  = total_latency_ms + ?14",
+        )?;
+
+        stmt.execute(params![
+            provider,
+            model_id,
+            date,
+            prompt_tokens,
+            completion_tokens,
+            reported_prompt_tokens,
+            reported_completion_tokens,
+            estimated_prompt_tokens,
+            estimated_completion_tokens,
+            token_reported,
+            success_inc,
+            error_inc,
+            now,
+            latency_ms,
+        ])?;
+
+        let mut stmt = db.prepare_cached(
+            "INSERT INTO model_usage_hourly (provider, model_id, hour, request_count, prompt_tokens,
+                completion_tokens, reported_prompt_tokens, reported_completion_tokens,
+                estimated_prompt_tokens, estimated_completion_tokens,
+                token_reported_requests, success_count, error_count, last_used_at,
+                total_latency_ms)
+            VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            ON CONFLICT(provider, model_id, hour) DO UPDATE SET
+                request_count     = request_count + 1,
+                prompt_tokens     = prompt_tokens + ?4,
+                completion_tokens = completion_tokens + ?5,
+                reported_prompt_tokens = reported_prompt_tokens + ?6,
+                reported_completion_tokens = reported_completion_tokens + ?7,
+                estimated_prompt_tokens = estimated_prompt_tokens + ?8,
+                estimated_completion_tokens = estimated_completion_tokens + ?9,
+                token_reported_requests = token_reported_requests + ?10,
+                success_count     = success_count + ?11,
+                error_count       = error_count + ?12,
+                last_used_at      = ?13,
+                total_latency_ms  = total_latency_ms + ?14",
+        )?;
+        stmt.execute(params![
+            provider,
+            model_id,
+            hour,
+            prompt_tokens,
+            completion_tokens,
+            reported_prompt_tokens,
+            reported_completion_tokens,
+            estimated_prompt_tokens,
+            estimated_completion_tokens,
+            token_reported,
+            success_inc,
+            error_inc,
+            now,
+            latency_ms,
+        ])?;
+
+        let mut stmt = db.prepare_cached(
+            "INSERT INTO usage_lifetime (id, request_count, prompt_tokens, completion_tokens,
+                reported_prompt_tokens, reported_completion_tokens,
+                estimated_prompt_tokens, estimated_completion_tokens,
+                token_reported_requests, success_count, error_count, first_used_at, last_used_at)
+             VALUES (1, 1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                request_count = request_count + 1,
+                prompt_tokens = prompt_tokens + ?1,
+                completion_tokens = completion_tokens + ?2,
+                reported_prompt_tokens = reported_prompt_tokens + ?3,
+                reported_completion_tokens = reported_completion_tokens + ?4,
+                estimated_prompt_tokens = estimated_prompt_tokens + ?5,
+                estimated_completion_tokens = estimated_completion_tokens + ?6,
+                token_reported_requests = token_reported_requests + ?7,
+                success_count = success_count + ?8,
+                error_count = error_count + ?9,
+                first_used_at = COALESCE(first_used_at, ?10),
+                last_used_at = ?10",
+        )?;
+        stmt.execute(params![
+            prompt_tokens,
+            completion_tokens,
+            reported_prompt_tokens,
+            reported_completion_tokens,
+            estimated_prompt_tokens,
+            estimated_completion_tokens,
+            token_reported,
+            success_inc,
+            error_inc,
+            now,
+        ])?;
+
+        Ok(())
+    }
+
+    /// A1（2026-11-16）：流末补记 token（reported 或估算），不新增请求计数。
+    ///
+    /// /auto 自适应流的成功请求在首 chunk 提交点已 `record_usage`（请求计数 +
+    /// 延迟），token 数要等流体结束才知道；本方法只对当日/当小时/终身三张
+    /// 表做 token 列的累加 UPDATE，不碰 requests/latency/成败计数，避免双记。
+    /// 行不存在时静默跳过（说明提交点没落账，token 补记无从依附）。
+    pub fn update_usage_tokens(
+        &self,
+        provider: &str,
+        model_id: &str,
+        prompt_tokens: Option<i64>,
+        completion_tokens: Option<i64>,
+        tokens_reported: bool,
+    ) {
+        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let hour = chrono::Local::now().format("%Y-%m-%d %H:00:00").to_string();
+        let prompt = prompt_tokens.unwrap_or(0).max(0);
+        let completion = completion_tokens.unwrap_or(0).max(0);
+        if prompt == 0 && completion == 0 {
+            return;
+        }
+        let token_reported = if tokens_reported { 1 } else { 0 };
+        let reported_prompt = if tokens_reported { prompt } else { 0 };
+        let reported_completion = if tokens_reported { completion } else { 0 };
+        let estimated_prompt = if tokens_reported { 0 } else { prompt };
+        let estimated_completion = if tokens_reported { 0 } else { completion };
+
+        let db = self.db.lock();
+
+        // daily + hourly：SET 用 ?1..?7 累加列，WHERE 用 ?8=provider ?9=model_id ?10=date/hour
+        // → 需绑 10 参。
+        let apply_full = |sql: &str, where_val: &str| -> GatewayResult<()> {
+            db.prepare_cached(sql)?.execute(params![
+                prompt,
+                completion,
+                reported_prompt,
+                reported_completion,
+                estimated_prompt,
+                estimated_completion,
+                token_reported,
+                provider,
+                model_id,
+                where_val,
+            ])?;
+            Ok(())
+        };
+        for (sql, where_val) in [
+            (
+                "UPDATE model_usage SET
+                    prompt_tokens = prompt_tokens + ?1,
+                    completion_tokens = completion_tokens + ?2,
+                    reported_prompt_tokens = reported_prompt_tokens + ?3,
+                    reported_completion_tokens = reported_completion_tokens + ?4,
+                    estimated_prompt_tokens = estimated_prompt_tokens + ?5,
+                    estimated_completion_tokens = estimated_completion_tokens + ?6,
+                    token_reported_requests = token_reported_requests + ?7
+                 WHERE provider = ?8 AND model_id = ?9 AND date = ?10",
+                date.clone(),
+            ),
+            (
+                "UPDATE model_usage_hourly SET
+                    prompt_tokens = prompt_tokens + ?1,
+                    completion_tokens = completion_tokens + ?2,
+                    reported_prompt_tokens = reported_prompt_tokens + ?3,
+                    reported_completion_tokens = reported_completion_tokens + ?4,
+                    estimated_prompt_tokens = estimated_prompt_tokens + ?5,
+                    estimated_completion_tokens = estimated_completion_tokens + ?6,
+                    token_reported_requests = token_reported_requests + ?7
+                 WHERE provider = ?8 AND model_id = ?9 AND hour = ?10",
+                hour,
+            ),
+        ] {
+            if let Err(e) = apply_full(sql, &where_val) {
+                tracing::warn!("A1 update_usage_tokens daily/hourly failed for {provider}/{model_id}: {e}");
+            }
+        }
+
+        // lifetime 表：WHERE id = 1 固定，只消费 ?1..?7 → 仅 7 参。
+        // 不能复用上面 10 参的 apply_full（多绑 3 个会报 "Got 10, needed 7"，
+        // 导致 usage_lifetime 永不累加 → P0-1 根因：state.db 直读少记约 22% token）。
+        // 本函数返回 ()（内部 warn 不向上传播），故用 if-let 承接 prepare 的 Result，
+        // 不能在外层直接 `?`。
+        if let Ok(mut lifetime_stmt) = db.prepare_cached(
+            "UPDATE usage_lifetime SET
+                prompt_tokens = prompt_tokens + ?1,
+                completion_tokens = completion_tokens + ?2,
+                reported_prompt_tokens = reported_prompt_tokens + ?3,
+                reported_completion_tokens = reported_completion_tokens + ?4,
+                estimated_prompt_tokens = estimated_prompt_tokens + ?5,
+                estimated_completion_tokens = estimated_completion_tokens + ?6,
+                token_reported_requests = token_reported_requests + ?7
+             WHERE id = 1",
+        ) {
+            if let Err(e) = lifetime_stmt.execute(params![
+                prompt,
+                completion,
+                reported_prompt,
+                reported_completion,
+                estimated_prompt,
+                estimated_completion,
+                token_reported,
+            ]) {
+                tracing::warn!("A1 update_usage_tokens lifetime failed for {provider}/{model_id}: {e}");
+            }
+        }
+    }
+
+    /// Get usage stats for the dashboard.
+    ///
+    /// `days <= 0` returns all known history.
+    pub fn get_usage_summary(&self, days: i64) -> GatewayResult<Vec<UsageSummaryRow>> {
+        let db = self.db.lock();
+        let sql = if days > 0 {
+            "SELECT provider, model_id,
+                    SUM(request_count) as total_requests,
+                    SUM(prompt_tokens) as total_prompt,
+                    SUM(completion_tokens) as total_completion,
+                    SUM(success_count) as total_success,
+                    SUM(error_count) as total_errors,
+                    SUM(token_reported_requests) as token_reported_requests,
+                    SUM(reported_prompt_tokens) as reported_prompt,
+                    SUM(reported_completion_tokens) as reported_completion,
+                    SUM(estimated_prompt_tokens) as estimated_prompt,
+                    SUM(estimated_completion_tokens) as estimated_completion,
+                    MAX(last_used_at) as last_used
+             FROM model_usage
+             WHERE date >= ?1
+             GROUP BY provider, model_id
+             ORDER BY total_requests DESC"
+        } else {
+            "SELECT provider, model_id,
+                    SUM(request_count) as total_requests,
+                    SUM(prompt_tokens) as total_prompt,
+                    SUM(completion_tokens) as total_completion,
+                    SUM(success_count) as total_success,
+                    SUM(error_count) as total_errors,
+                    SUM(token_reported_requests) as token_reported_requests,
+                    SUM(reported_prompt_tokens) as reported_prompt,
+                    SUM(reported_completion_tokens) as reported_completion,
+                    SUM(estimated_prompt_tokens) as estimated_prompt,
+                    SUM(estimated_completion_tokens) as estimated_completion,
+                    MAX(last_used_at) as last_used
+             FROM model_usage
+             GROUP BY provider, model_id
+             ORDER BY total_requests DESC"
+        };
+        let mut stmt = db.prepare_cached(sql)?;
+
+        let map_row = |row: &rusqlite::Row<'_>| {
+            Ok(UsageSummaryRow {
+                provider: row.get(0)?,
+                model_id: row.get(1)?,
+                total_requests: row.get(2)?,
+                total_prompt_tokens: row.get(3)?,
+                total_completion_tokens: row.get(4)?,
+                total_success: row.get(5)?,
+                total_errors: row.get(6)?,
+                token_reported_requests: row.get(7)?,
+                reported_prompt_tokens: row.get(8)?,
+                reported_completion_tokens: row.get(9)?,
+                estimated_prompt_tokens: row.get(10)?,
+                estimated_completion_tokens: row.get(11)?,
+                last_used_at: row.get(12)?,
+            })
+        };
+
+        let mut result = Vec::new();
+        if days > 0 {
+            let cutoff = chrono::Local::now()
+                .checked_sub_signed(chrono::Duration::days(days))
+                .unwrap_or_default()
+                .format("%Y-%m-%d")
+                .to_string();
+            let rows = stmt.query_map(params![cutoff], map_row)?;
+            for row in rows {
+                result.push(row?);
+            }
+        } else {
+            let rows = stmt.query_map([], map_row)?;
+            for row in rows {
+                result.push(row?);
+            }
+        }
+
+        Ok(result)
+    }
+
+    /// Get dense daily usage buckets for trend displays.
+    pub fn get_usage_daily_summary(&self, days: i64) -> GatewayResult<Vec<UsageDailyRow>> {
+        let days = days.clamp(1, 366);
+        let start_date = chrono::Local::now()
+            .checked_sub_signed(chrono::Duration::days(days - 1))
+            .unwrap_or_default()
+            .date_naive();
+        let cutoff = start_date.format("%Y-%m-%d").to_string();
+
+        let db = self.db.lock();
+        let mut stmt = db.prepare_cached(
+            "SELECT date,
+                    SUM(request_count) as total_requests,
+                    SUM(prompt_tokens) as total_prompt,
+                    SUM(completion_tokens) as total_completion,
+                    SUM(success_count) as total_success,
+                    SUM(error_count) as total_errors,
+                    SUM(token_reported_requests) as token_reported_requests,
+                    SUM(reported_prompt_tokens) as reported_prompt,
+                    SUM(reported_completion_tokens) as reported_completion,
+                    SUM(estimated_prompt_tokens) as estimated_prompt,
+                    SUM(estimated_completion_tokens) as estimated_completion
+             FROM model_usage
+             WHERE date >= ?1
+             GROUP BY date",
+        )?;
+
+        let rows = stmt.query_map(params![cutoff], |row| {
+            let total_requests = row.get::<_, i64>(1)?;
+            let token_reported_requests = row.get::<_, i64>(6)?;
+            Ok(UsageDailyRow {
+                date: row.get(0)?,
+                total_requests,
+                total_prompt_tokens: row.get(2)?,
+                total_completion_tokens: row.get(3)?,
+                total_success: row.get(4)?,
+                total_errors: row.get(5)?,
+                token_reported_requests,
+                reported_prompt_tokens: row.get(7)?,
+                reported_completion_tokens: row.get(8)?,
+                estimated_prompt_tokens: row.get(9)?,
+                estimated_completion_tokens: row.get(10)?,
+                token_reporting_coverage: coverage(token_reported_requests, total_requests),
+            })
+        })?;
+
+        let mut by_date = std::collections::BTreeMap::new();
+        for row in rows {
+            let row = row?;
+            by_date.insert(row.date.clone(), row);
+        }
+
+        let mut result = Vec::new();
+        for offset in 0..days {
+            let date = start_date
+                .checked_add_signed(chrono::Duration::days(offset))
+                .unwrap_or(start_date)
+                .format("%Y-%m-%d")
+                .to_string();
+            result.push(by_date.remove(&date).unwrap_or(UsageDailyRow {
+                date,
+                total_requests: 0,
+                total_prompt_tokens: 0,
+                total_completion_tokens: 0,
+                total_success: 0,
+                total_errors: 0,
+                token_reported_requests: 0,
+                reported_prompt_tokens: 0,
+                reported_completion_tokens: 0,
+                estimated_prompt_tokens: 0,
+                estimated_completion_tokens: 0,
+                token_reporting_coverage: None,
+            }));
+        }
+
+        Ok(result)
+    }
+
+    /// Get dense hourly usage buckets for short-window trend displays.
+    pub fn get_usage_hourly_summary(&self, hours: i64) -> GatewayResult<Vec<UsageHourlyRow>> {
+        let hours = hours.clamp(1, 24 * 366);
+        let start_hour = chrono::Local::now()
+            .checked_sub_signed(chrono::Duration::hours(hours - 1))
+            .unwrap_or_default()
+            .format("%Y-%m-%d %H:00:00")
+            .to_string();
+
+        let db = self.db.lock();
+        let mut stmt = db.prepare_cached(
+            "SELECT hour,
+                    SUM(request_count) as total_requests,
+                    SUM(prompt_tokens) as total_prompt,
+                    SUM(completion_tokens) as total_completion,
+                    SUM(success_count) as total_success,
+                    SUM(error_count) as total_errors,
+                    SUM(token_reported_requests) as token_reported_requests,
+                    SUM(reported_prompt_tokens) as reported_prompt,
+                    SUM(reported_completion_tokens) as reported_completion,
+                    SUM(estimated_prompt_tokens) as estimated_prompt,
+                    SUM(estimated_completion_tokens) as estimated_completion
+             FROM model_usage_hourly
+             WHERE hour >= ?1
+             GROUP BY hour",
+        )?;
+
+        let rows = stmt.query_map(params![start_hour], |row| {
+            let total_requests = row.get::<_, i64>(1)?;
+            let token_reported_requests = row.get::<_, i64>(6)?;
+            Ok(UsageHourlyRow {
+                hour: row.get(0)?,
+                total_requests,
+                total_prompt_tokens: row.get(2)?,
+                total_completion_tokens: row.get(3)?,
+                total_success: row.get(4)?,
+                total_errors: row.get(5)?,
+                token_reported_requests,
+                reported_prompt_tokens: row.get(7)?,
+                reported_completion_tokens: row.get(8)?,
+                estimated_prompt_tokens: row.get(9)?,
+                estimated_completion_tokens: row.get(10)?,
+                token_reporting_coverage: coverage(token_reported_requests, total_requests),
+            })
+        })?;
+
+        let mut by_hour = std::collections::BTreeMap::new();
+        for row in rows {
+            let row = row?;
+            by_hour.insert(row.hour.clone(), row);
+        }
+
+        let first = chrono::Local::now()
+            .checked_sub_signed(chrono::Duration::hours(hours - 1))
+            .unwrap_or_default();
+        let mut result = Vec::new();
+        for offset in 0..hours {
+            let hour = first
+                .checked_add_signed(chrono::Duration::hours(offset))
+                .unwrap_or(first)
+                .format("%Y-%m-%d %H:00:00")
+                .to_string();
+            result.push(by_hour.remove(&hour).unwrap_or(UsageHourlyRow {
+                hour,
+                total_requests: 0,
+                total_prompt_tokens: 0,
+                total_completion_tokens: 0,
+                total_success: 0,
+                total_errors: 0,
+                token_reported_requests: 0,
+                reported_prompt_tokens: 0,
+                reported_completion_tokens: 0,
+                estimated_prompt_tokens: 0,
+                estimated_completion_tokens: 0,
+                token_reporting_coverage: None,
+            }));
+        }
+
+        Ok(result)
+    }
+
+    /// Get all-time aggregate usage totals.
+    pub fn get_usage_lifetime(&self) -> GatewayResult<UsageLifetimeRow> {
+        let db = self.db.lock();
+        let mut stmt = db.prepare_cached(
+            "SELECT request_count, prompt_tokens, completion_tokens,
+                    token_reported_requests, success_count, error_count,
+                    reported_prompt_tokens, reported_completion_tokens,
+                    estimated_prompt_tokens, estimated_completion_tokens,
+                    first_used_at, last_used_at
+             FROM usage_lifetime
+             WHERE id = 1",
+        )?;
+        let mut rows = stmt.query_map([], |row| {
+            let total_requests = row.get::<_, i64>(0)?;
+            let token_reported_requests = row.get::<_, i64>(3)?;
+            Ok(UsageLifetimeRow {
+                total_requests,
+                total_prompt_tokens: row.get(1)?,
+                total_completion_tokens: row.get(2)?,
+                token_reported_requests,
+                total_success: row.get(4)?,
+                total_errors: row.get(5)?,
+                reported_prompt_tokens: row.get(6)?,
+                reported_completion_tokens: row.get(7)?,
+                estimated_prompt_tokens: row.get(8)?,
+                estimated_completion_tokens: row.get(9)?,
+                token_reporting_coverage: coverage(token_reported_requests, total_requests),
+                first_used_at: row.get(10)?,
+                last_used_at: row.get(11)?,
+            })
+        })?;
+
+        match rows.next() {
+            Some(row) => Ok(row?),
+            None => Ok(UsageLifetimeRow::default()),
+        }
+    }
+
+    /// Record adaptive routing usage for a model under a specific task and optional agent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_task_usage(
+        &self,
+        provider: &str,
+        model_id: &str,
+        agent: Option<&str>,
+        task_kind: &str,
+        success: bool,
+        latency_ms: i64,
+        prompt_tokens: Option<i64>,
+        completion_tokens: Option<i64>,
+    ) -> GatewayResult<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+
+        let db = self.db.lock();
+        let mut stmt = db.prepare_cached(
+            "INSERT INTO model_task_stats (provider, model_id, agent, task_kind, date,
+                request_count, success_count, error_count, total_latency_ms,
+                prompt_tokens, completion_tokens, last_used_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(provider, model_id, agent, task_kind, date) DO UPDATE SET
+                request_count = request_count + 1,
+                success_count = success_count + ?6,
+                error_count = error_count + ?7,
+                total_latency_ms = total_latency_ms + ?8,
+                prompt_tokens = prompt_tokens + ?9,
+                completion_tokens = completion_tokens + ?10,
+                last_used_at = ?11",
+        )?;
+        stmt.execute(params![
+            provider,
+            model_id,
+            agent,
+            task_kind,
+            date,
+            if success { 1 } else { 0 },
+            if success { 0 } else { 1 },
+            latency_ms.max(0),
+            prompt_tokens.unwrap_or(0),
+            completion_tokens.unwrap_or(0),
+            now,
+        ])?;
+        Ok(())
+    }
+
+    /// Return aggregated adaptive routing stats for one model/task over the recent window.
+    pub fn get_task_stats(
+        &self,
+        provider: &str,
+        model_id: &str,
+        agent: Option<&str>,
+        task_kind: &str,
+        days: i64,
+    ) -> GatewayResult<Option<TaskStatsRow>> {
+        let cutoff = chrono::Local::now()
+            .checked_sub_signed(chrono::Duration::days(days.max(0)))
+            .unwrap_or_default()
+            .format("%Y-%m-%d")
+            .to_string();
+
+        let db = self.db.lock();
+        let mut stmt = db.prepare_cached(
+            "SELECT provider, model_id, agent, task_kind,
+                    SUM(request_count) as request_count,
+                    SUM(success_count) as success_count,
+                    SUM(error_count) as error_count,
+                    SUM(total_latency_ms) as total_latency_ms,
+                    SUM(prompt_tokens) as prompt_tokens,
+                    SUM(completion_tokens) as completion_tokens,
+                    MAX(last_used_at) as last_used_at
+             FROM model_task_stats
+             WHERE provider = ?1
+               AND model_id = ?2
+               AND ((?3 IS NULL AND agent IS NULL) OR agent = ?3)
+               AND task_kind = ?4
+               AND date >= ?5
+             GROUP BY provider, model_id, agent, task_kind",
+        )?;
+
+        let mut rows = stmt.query_map(
+            params![provider, model_id, agent, task_kind, cutoff],
+            |row| {
+                Ok(TaskStatsRow {
+                    provider: row.get(0)?,
+                    model_id: row.get(1)?,
+                    agent: row.get(2)?,
+                    task_kind: row.get(3)?,
+                    request_count: row.get(4)?,
+                    success_count: row.get(5)?,
+                    error_count: row.get(6)?,
+                    total_latency_ms: row.get(7)?,
+                    prompt_tokens: row.get(8)?,
+                    completion_tokens: row.get(9)?,
+                    last_used_at: row.get(10)?,
+                })
+            },
+        )?;
+
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Return adaptive routing task stats grouped by model, optional agent, and task.
+    pub fn get_task_stats_summary(&self, days: i64) -> GatewayResult<Vec<TaskStatsRow>> {
+        let cutoff = chrono::Local::now()
+            .checked_sub_signed(chrono::Duration::days(days.max(0)))
+            .unwrap_or_default()
+            .format("%Y-%m-%d")
+            .to_string();
+
+        let db = self.db.lock();
+        let mut stmt = db.prepare_cached(
+            "SELECT provider, model_id, agent, task_kind,
+                    SUM(request_count) as request_count,
+                    SUM(success_count) as success_count,
+                    SUM(error_count) as error_count,
+                    SUM(total_latency_ms) as total_latency_ms,
+                    SUM(prompt_tokens) as prompt_tokens,
+                    SUM(completion_tokens) as completion_tokens,
+                    MAX(last_used_at) as last_used_at
+             FROM model_task_stats
+             WHERE date >= ?1
+             GROUP BY provider, model_id, agent, task_kind
+             ORDER BY request_count DESC, error_count DESC, provider, model_id",
+        )?;
+
+        let rows = stmt.query_map(params![cutoff], |row| {
+            Ok(TaskStatsRow {
+                provider: row.get(0)?,
+                model_id: row.get(1)?,
+                agent: row.get(2)?,
+                task_kind: row.get(3)?,
+                request_count: row.get(4)?,
+                success_count: row.get(5)?,
+                error_count: row.get(6)?,
+                total_latency_ms: row.get(7)?,
+                prompt_tokens: row.get(8)?,
+                completion_tokens: row.get(9)?,
+                last_used_at: row.get(10)?,
+            })
+        })?;
+
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row?);
+        }
+        Ok(result)
+    }
+
+    /// Return recent model-level response and generation performance.
+    ///
+    /// Latency is end-to-end request time, so the generation rate is an
+    /// estimate rather than a provider-side token rate. Callers should expose
+    /// the sample count alongside these values.
+    /// 近 N 天的模型性能汇总（请求级）。
+    ///
+    /// **数据源必须是 `model_usage`，不能改回 `model_task_stats`。**
+    /// `model_task_stats` 有两个坑：
+    /// 1. `/v1` 的 `general` 行只在成功时写（`chat.rs:636/1124/1324` 三个调用点
+    ///    全部硬编码 `true`），所以 `general` 的 100% 成功率是假的 —— 失败根本没记；
+    /// 2. `/auto` 的 4 处写入是**尝试级**，且包在 `for task in task_kinds` 里，
+    ///    一次请求会按 task_kind 数量翻倍写多行。
+    /// 两者混在一起 SUM，得到的成功率既不是请求级也不是尝试级。
+    ///
+    /// `model_usage` 是请求级：`/v1` 走 `record_model_usage`（成功）+
+    /// `learn_from_failure`（失败），`/auto` 走 `record_model_usage`（成功）+
+    /// `record_usage_failure`（失败，含质量闸门拒稿）。
+    pub fn get_model_performance_summary(
+        &self,
+        days: i64,
+    ) -> GatewayResult<Vec<ModelPerformanceRow>> {
+        let cutoff = chrono::Local::now()
+            .checked_sub_signed(chrono::Duration::days(days.max(0)))
+            .unwrap_or_default()
+            .format("%Y-%m-%d")
+            .to_string();
+
+        let db = self.db.lock();
+        let mut stmt = db.prepare_cached(
+            "SELECT provider, model_id,
+                    SUM(request_count), SUM(success_count),
+                    SUM(total_latency_ms), SUM(completion_tokens)
+             FROM model_usage
+             WHERE date >= ?1
+             GROUP BY provider, model_id
+             ORDER BY provider, model_id",
+        )?;
+        let rows = stmt.query_map(params![cutoff], |row| {
+            Ok(ModelPerformanceRow {
+                provider: row.get(0)?,
+                model_id: row.get(1)?,
+                request_count: row.get(2)?,
+                success_count: row.get(3)?,
+                total_latency_ms: row.get(4)?,
+                completion_tokens: row.get(5)?,
+            })
+        })?;
+
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Record an observed capability outcome, such as tools=failure.
+    pub fn record_capability_observation(
+        &self,
+        provider: &str,
+        model_id: &str,
+        capability: &str,
+        outcome: &str,
+    ) -> GatewayResult<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let db = self.db.lock();
+        let mut stmt = db.prepare_cached(
+            "INSERT INTO model_capability_observations
+                (provider, model_id, capability, outcome, count, last_observed_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5)
+             ON CONFLICT(provider, model_id, capability, outcome) DO UPDATE SET
+                count = count + 1,
+                last_observed_at = ?5",
+        )?;
+        stmt.execute(params![provider, model_id, capability, outcome, now])?;
+        Ok(())
+    }
+
+    /// Count observations for one model/capability/outcome tuple.
+    pub fn get_capability_observation_count(
+        &self,
+        provider: &str,
+        model_id: &str,
+        capability: &str,
+        outcome: &str,
+    ) -> GatewayResult<i64> {
+        let db = self.db.lock();
+        Ok(db.query_row(
+            "SELECT COALESCE(SUM(count), 0)
+             FROM model_capability_observations
+             WHERE provider = ?1 AND model_id = ?2 AND capability = ?3 AND outcome = ?4",
+            params![provider, model_id, capability, outcome],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Return grouped learned capability observations.
+    pub fn get_capability_observation_summary(
+        &self,
+    ) -> GatewayResult<Vec<CapabilityObservationRow>> {
+        let db = self.db.lock();
+        let mut stmt = db.prepare_cached(
+            "SELECT provider, model_id, capability, outcome,
+                    SUM(count) as count,
+                    MAX(last_observed_at) as last_observed_at
+             FROM model_capability_observations
+             GROUP BY provider, model_id, capability, outcome
+             ORDER BY count DESC, provider, model_id, capability, outcome",
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            Ok(CapabilityObservationRow {
+                provider: row.get(0)?,
+                model_id: row.get(1)?,
+                capability: row.get(2)?,
+                outcome: row.get(3)?,
+                count: row.get(4)?,
+                last_observed_at: row.get(5)?,
+            })
+        })?;
+
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row?);
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // P0-1 回归：update_usage_tokens 的 lifetime 表必须真正累加。
+    // 修复前 lifetime SQL 复用 10 参绑定，而 WHERE id=1 只需 7 参 → rusqlite
+    // "Got 10, needed 7"，usage_lifetime 永不更新（state.db 直读少记约 22%）。
+    #[test]
+    fn p01_lifetime_tokens_accumulate_on_update() {
+        let store = ModelMetaStore::open(":memory:").expect("open in-memory store");
+
+        // 基线：record_usage 建出 usage_lifetime id=1 行，prompt_tokens=100 / completion_tokens=50。
+        store
+            .record_usage(
+                "testprovider",
+                "testmodel",
+                true,
+                Some(100),
+                Some(50),
+                true,
+                0,
+            )
+            .expect("record_usage baseline");
+        let baseline = store.get_usage_lifetime().expect("read baseline");
+        assert_eq!(baseline.total_prompt_tokens, 100, "baseline prompt should be 100");
+        assert_eq!(
+            baseline.total_completion_tokens,
+            50,
+            "baseline completion should be 50"
+        );
+
+        // A1 流末补记：再累加 prompt=200 / completion=80（tokens_reported=true）。
+        // 该函数返回 ()（失败仅内部 warn），故直接调用、断言后续读值。
+        store.update_usage_tokens("testprovider", "testmodel", Some(200), Some(80), true);
+
+        // 断言 lifetime 累加——修复前此断言必挂（lifetime UPDATE 静默失败，值停在 100/50）。
+        let after = store.get_usage_lifetime().expect("read after");
+        assert_eq!(
+            after.total_prompt_tokens,
+            300,
+            "lifetime prompt must accumulate 100→300 (P0-1 regression)"
+        );
+        assert_eq!(
+            after.total_completion_tokens,
+            130,
+            "lifetime completion must accumulate 50→130 (P0-1 regression)"
+        );
+    }
+}

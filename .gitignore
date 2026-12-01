@@ -1,0 +1,17 @@
+/target/
+/config.yaml
+/keys.yaml
+/keys.yml
+/state.json*
+/*.db
+/*.db-*
+/*.sqlite*
+/.env
+/logs/
+/models.cache*
+/*.tmp
+/*.bak
+/.env.*
+/*.pem
+/*.key
+__pycache__/

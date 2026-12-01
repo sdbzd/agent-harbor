@@ -1,0 +1,3 @@
+# Contributing
+
+Use the stable Rust toolchain, keep dependencies small, retain compatibility with Windows and Linux, and add a regression test for each behavior change. Run `cargo check --locked --all-targets`, `cargo test --locked --all-targets`, and `cargo build --locked --release` before opening a pull request. For protocol changes, include an offline mock-upstream test and specify which upstream semantics were verified. Do not submit provider credentials or private logs. Explain any quota, billing, authentication or retry behavior changes explicitly. AI-assisted changes require the same review and validation as other contributions.

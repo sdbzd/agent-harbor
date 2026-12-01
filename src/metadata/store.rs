@@ -1,0 +1,308 @@
+//! ModelMetaStore：SQLite 连接、建表迁移（自 mod.rs 迁出，2026-11-23 拆分）
+use std::path::Path;
+use std::sync::Arc;
+use parking_lot::Mutex;
+use rusqlite::Connection;
+use crate::error::GatewayResult;
+
+/// Thread-safe wrapper around SQLite connection.
+#[derive(Clone)]
+pub struct ModelMetaStore {
+    // 可见性还原：拆分前字段在 metadata 模块私有（模块+后代可见）；
+    // impl 现分散在 metadata 的兄弟子模块，pub(in crate::metadata) 精确保持原语义。
+    pub(in crate::metadata) db: Arc<Mutex<Connection>>,
+}
+
+impl ModelMetaStore {
+    /// F6（11-14 复盘）：暴露内部连接给 admin 报表模块（waste_stats 7 天废率）。
+    /// 仅限同 crate 的报表读取使用；写路径仍必须走 ModelMetaStore 的方法。
+    pub(crate) fn inner_db(&self) -> &Arc<Mutex<Connection>> {
+        &self.db
+    }
+    /// Open (or create) the database at the given path and run migrations.
+    pub fn open(path: impl AsRef<Path>) -> GatewayResult<Self> {
+        let db = Connection::open(path)?;
+        // ㉔ WAL:高并发下写不阻塞读(账本写入与报表查询解耦)
+        db.pragma_update(None, "journal_mode", "WAL")
+            .ok();
+        db.pragma_update(None, "synchronous", "NORMAL").ok();
+        let store = Self {
+            db: Arc::new(Mutex::new(db)),
+        };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    /// Run schema migrations.
+    fn migrate(&self) -> GatewayResult<()> {
+        let db = self.db.lock();
+        db.execute_batch(
+            "
+            -- Core model metadata table
+            CREATE TABLE IF NOT EXISTS model_meta (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider        TEXT NOT NULL,
+                model_id        TEXT NOT NULL,
+                display_name    TEXT,
+                context_window  INTEGER,
+                max_completion_tokens INTEGER,
+                supports_vision INTEGER DEFAULT 0,
+                supports_tools  INTEGER DEFAULT 0,
+                supports_reasoning INTEGER DEFAULT 0,
+                pricing_prompt  REAL,
+                pricing_completion REAL,
+                architecture_modality TEXT,
+                rpm_limit       INTEGER,
+                rpd_limit       INTEGER,
+                tpm_limit       INTEGER,
+                tpd_limit       INTEGER,
+                first_seen_at   INTEGER NOT NULL,
+                last_updated_at INTEGER NOT NULL,
+                update_count    INTEGER DEFAULT 1,
+                source          TEXT DEFAULT 'discovery',
+                UNIQUE(provider, model_id)
+            );
+
+            -- Usage tracking per model per day
+            CREATE TABLE IF NOT EXISTS model_usage (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider        TEXT NOT NULL,
+                model_id        TEXT NOT NULL,
+                date            TEXT NOT NULL,
+                request_count   INTEGER DEFAULT 0,
+                prompt_tokens   INTEGER DEFAULT 0,
+                completion_tokens INTEGER DEFAULT 0,
+                reported_prompt_tokens INTEGER DEFAULT 0,
+                reported_completion_tokens INTEGER DEFAULT 0,
+                estimated_prompt_tokens INTEGER DEFAULT 0,
+                estimated_completion_tokens INTEGER DEFAULT 0,
+                token_reported_requests INTEGER DEFAULT 0,
+                success_count   INTEGER DEFAULT 0,
+                error_count     INTEGER DEFAULT 0,
+                -- 累计延迟（毫秒）：`/v1` 与 `/auto` 的评分引擎都要用它算 speed。
+                -- 旧行是 0，`ScoringEngine` 对 `total_latency_ms == 0` 走
+                -- `speed_neutral`（中性值），不会被误判成 0 分。
+                total_latency_ms INTEGER DEFAULT 0,
+                last_used_at    INTEGER,
+                UNIQUE(provider, model_id, date)
+            );
+
+            -- Usage tracking per model per hour. This survives raw request-log cleanup
+            -- while preserving enough shape for daily/hourly dashboards.
+            CREATE TABLE IF NOT EXISTS model_usage_hourly (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider        TEXT NOT NULL,
+                model_id        TEXT NOT NULL,
+                hour            TEXT NOT NULL,
+                request_count   INTEGER DEFAULT 0,
+                prompt_tokens   INTEGER DEFAULT 0,
+                completion_tokens INTEGER DEFAULT 0,
+                reported_prompt_tokens INTEGER DEFAULT 0,
+                reported_completion_tokens INTEGER DEFAULT 0,
+                estimated_prompt_tokens INTEGER DEFAULT 0,
+                estimated_completion_tokens INTEGER DEFAULT 0,
+                token_reported_requests INTEGER DEFAULT 0,
+                success_count   INTEGER DEFAULT 0,
+                error_count     INTEGER DEFAULT 0,
+                total_latency_ms INTEGER DEFAULT 0,
+                last_used_at    INTEGER,
+                UNIQUE(provider, model_id, hour)
+            );
+
+            -- Lifetime usage totals. This is intentionally append-only aggregate
+            -- state so pruning detailed/daily rows cannot erase all-time totals.
+            CREATE TABLE IF NOT EXISTS usage_lifetime (
+                id              INTEGER PRIMARY KEY CHECK (id = 1),
+                request_count   INTEGER DEFAULT 0,
+                prompt_tokens   INTEGER DEFAULT 0,
+                completion_tokens INTEGER DEFAULT 0,
+                reported_prompt_tokens INTEGER DEFAULT 0,
+                reported_completion_tokens INTEGER DEFAULT 0,
+                estimated_prompt_tokens INTEGER DEFAULT 0,
+                estimated_completion_tokens INTEGER DEFAULT 0,
+                token_reported_requests INTEGER DEFAULT 0,
+                success_count   INTEGER DEFAULT 0,
+                error_count     INTEGER DEFAULT 0,
+                first_used_at   INTEGER,
+                last_used_at    INTEGER
+            );
+
+            -- Rate limits learned from 429 responses
+            CREATE TABLE IF NOT EXISTS rate_limit_learned (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider        TEXT NOT NULL,
+                model_id        TEXT NOT NULL,
+                limit_type      TEXT NOT NULL,
+                limit_value     INTEGER NOT NULL,
+                learned_at      INTEGER NOT NULL,
+                source          TEXT DEFAULT 'error_429'
+            );
+
+            -- Sync tracking (when we last synced from each public source)
+            CREATE TABLE IF NOT EXISTS sync_state (
+                source_name     TEXT PRIMARY KEY,
+                last_sync_at    INTEGER NOT NULL,
+                items_found     INTEGER DEFAULT 0,
+                items_updated   INTEGER DEFAULT 0,
+                error_message   TEXT
+            );
+
+            -- Error category breakdown per model per day
+            CREATE TABLE IF NOT EXISTS model_errors (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider        TEXT NOT NULL,
+                model_id        TEXT NOT NULL,
+                date            TEXT NOT NULL,
+                category        TEXT NOT NULL,
+                count           INTEGER DEFAULT 0,
+                last_error_at   INTEGER,
+                UNIQUE(provider, model_id, date, category)
+            );
+
+            -- Task-aware adaptive routing performance by model, agent, and task.
+            CREATE TABLE IF NOT EXISTS model_task_stats (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider        TEXT NOT NULL,
+                model_id        TEXT NOT NULL,
+                agent           TEXT,
+                task_kind       TEXT NOT NULL,
+                date            TEXT NOT NULL,
+                request_count   INTEGER DEFAULT 0,
+                success_count   INTEGER DEFAULT 0,
+                error_count     INTEGER DEFAULT 0,
+                total_latency_ms INTEGER DEFAULT 0,
+                prompt_tokens   INTEGER DEFAULT 0,
+                completion_tokens INTEGER DEFAULT 0,
+                last_used_at    INTEGER,
+                UNIQUE(provider, model_id, agent, task_kind, date)
+            );
+
+            -- Learned capability observations from runtime adaptive requests.
+            CREATE TABLE IF NOT EXISTS model_capability_observations (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider        TEXT NOT NULL,
+                model_id        TEXT NOT NULL,
+                capability      TEXT NOT NULL,
+                outcome         TEXT NOT NULL,
+                count           INTEGER DEFAULT 0,
+                last_observed_at INTEGER,
+                UNIQUE(provider, model_id, capability, outcome)
+            );
+
+            -- Per-attempt routing trace. This is the source of truth for
+            -- diagnosing failover, bad model aliases, and provider/key health.
+            CREATE TABLE IF NOT EXISTS request_attempts (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                request_id      TEXT NOT NULL,
+                attempt_index   INTEGER NOT NULL,
+                provider        TEXT NOT NULL,
+                model_id        TEXT NOT NULL,
+                key_id          TEXT NOT NULL,
+                success         INTEGER NOT NULL,
+                error_category  TEXT,
+                http_status     INTEGER,
+                error_message   TEXT,
+                cooldown_seconds INTEGER,
+                fallback        INTEGER NOT NULL DEFAULT 0,
+                created_at      INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_request_attempts_request
+                ON request_attempts(request_id, attempt_index);
+            CREATE INDEX IF NOT EXISTS idx_request_attempts_created
+                ON request_attempts(created_at);
+
+            -- Aggregated state for one concrete deployment: provider + model + key.
+            -- Router decisions should move toward this table instead of relying on
+            -- provider-wide optimistic health alone.
+            CREATE TABLE IF NOT EXISTS deployment_state (
+                provider        TEXT NOT NULL,
+                model_id        TEXT NOT NULL,
+                key_id          TEXT NOT NULL,
+                success_count   INTEGER DEFAULT 0,
+                error_count     INTEGER DEFAULT 0,
+                consecutive_failures INTEGER DEFAULT 0,
+                last_success_at INTEGER,
+                last_error_at   INTEGER,
+                last_error_category TEXT,
+                last_http_status INTEGER,
+                cooldown_until  INTEGER,
+                updated_at      INTEGER NOT NULL,
+                PRIMARY KEY(provider, model_id, key_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_deployment_state_cooldown
+                ON deployment_state(cooldown_until);
+            ",
+        )?;
+        let _ = db.execute(
+            "ALTER TABLE model_usage ADD COLUMN token_reported_requests INTEGER DEFAULT 0",
+            [],
+        );
+        // 迁移：给 model_usage / model_usage_hourly 补累计延迟。
+        // 老库没有这一列，`get_model_performance_summary` 改读 model_usage 后会缺 speed。
+        // 老行保持 0，评分引擎对 0 走 speed_neutral，不会把历史模型判成 0 分。
+        for table in ["model_usage", "model_usage_hourly"] {
+            let _ = db.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN total_latency_ms INTEGER DEFAULT 0"),
+                [],
+            );
+        }
+        for table in ["model_usage", "model_usage_hourly", "usage_lifetime"] {
+            let _ = db.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN reported_prompt_tokens INTEGER DEFAULT 0"),
+                [],
+            );
+            let _ = db.execute(
+                &format!(
+                    "ALTER TABLE {table} ADD COLUMN reported_completion_tokens INTEGER DEFAULT 0"
+                ),
+                [],
+            );
+            let _ = db.execute(
+                &format!(
+                    "ALTER TABLE {table} ADD COLUMN estimated_prompt_tokens INTEGER DEFAULT 0"
+                ),
+                [],
+            );
+            let _ = db.execute(
+                &format!(
+                    "ALTER TABLE {table} ADD COLUMN estimated_completion_tokens INTEGER DEFAULT 0"
+                ),
+                [],
+            );
+        }
+        db.execute(
+            "UPDATE model_usage
+             SET token_reported_requests = request_count
+             WHERE token_reported_requests = 0
+               AND (prompt_tokens > 0 OR completion_tokens > 0)",
+            [],
+        )?;
+        for table in ["model_usage", "model_usage_hourly", "usage_lifetime"] {
+            db.execute(
+                &format!(
+                    "UPDATE {table}
+                     SET reported_prompt_tokens = prompt_tokens,
+                         reported_completion_tokens = completion_tokens
+                     WHERE reported_prompt_tokens = 0
+                       AND reported_completion_tokens = 0
+                       AND token_reported_requests >= request_count
+                       AND (prompt_tokens > 0 OR completion_tokens > 0)"
+                ),
+                [],
+            )?;
+            db.execute(
+                &format!(
+                    "UPDATE {table}
+                     SET estimated_prompt_tokens = prompt_tokens,
+                         estimated_completion_tokens = completion_tokens
+                     WHERE estimated_prompt_tokens = 0
+                       AND estimated_completion_tokens = 0
+                       AND token_reported_requests = 0
+                       AND (prompt_tokens > 0 OR completion_tokens > 0)"
+                ),
+                [],
+            )?;
+        }
+        Ok(())
+    }
+}

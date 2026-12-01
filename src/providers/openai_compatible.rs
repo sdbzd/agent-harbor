@@ -1,0 +1,573 @@
+use async_trait::async_trait;
+
+use crate::config::ProviderConfig;
+use crate::error::{GatewayError, GatewayResult, parse_retry_after_value};
+use crate::models::ChatCompletionRequest;
+use crate::providers::traits::extract_rate_limit_headers;
+use crate::providers::traits::{ChatResponse, Provider, StreamResponse};
+use crate::providers::{http_client, send_stream_request, streaming_client_with_proxy};
+
+/// Fields that the OpenAI spec does not define and that some OpenAI-compatible
+/// providers (e.g. Cerebras) reject as unsupported parameters.
+const UNSUPPORTED_EXTRA_FIELDS: &[&str] = &["provider", "thinking"];
+const MAX_SAFE_COMPLETION_TOKENS: u32 = 32_768;
+
+/// Remove known unsupported fields from the request's `extra` map before
+/// serializing and sending to the upstream provider. This prevents errors
+/// from strict OpenAI-compatible providers that reject unknown fields.
+///
+/// `strip_reasoning` 打开时，逐条消息再剥离 `reasoning_content` / `reasoning`：
+/// 这类字段不在 OpenAI 规范内，严格渠道会 400；客户端重复携带时还会因
+/// `duplicate field` 被拒。按渠道开关，避免影响支持该字段的渠道。
+fn strip_unsupported_extra_fields(request: &mut ChatCompletionRequest, strip_reasoning: bool) {
+    for field in UNSUPPORTED_EXTRA_FIELDS {
+        request.extra.remove(*field);
+    }
+    if strip_reasoning {
+        for message in &mut request.messages {
+            message.extra.remove("reasoning_content");
+            message.extra.remove("reasoning");
+        }
+    }
+}
+
+/// Inject `stream_options.include_usage = true` when the client did not supply
+/// `stream_options` itself (A1, 2026-11-16).
+///
+/// OpenAI-compatible streaming responses omit the usage block by default, which
+/// left the gateway's token accounting ~97% empty (2026-11-16 audit). Upstreams
+/// we probed (nvidia/modelscope/agnes/amd/openrouter) all accept the flag; a
+/// provider that rejects it can opt out via `request_stream_usage: false` in
+/// config. A client-specified `stream_options` always wins — the gateway must
+/// not rewrite an explicit caller choice.
+fn inject_stream_usage(request: &mut ChatCompletionRequest, enabled: bool, provider: &str) {
+    if !enabled || request.extra.contains_key("stream_options") {
+        return;
+    }
+    tracing::debug!(provider, "Injecting stream_options.include_usage for token accounting");
+    request.extra.insert(
+        "stream_options".to_string(),
+        serde_json::json!({ "include_usage": true }),
+    );
+}
+
+fn clamp_request_limits(provider: &str, request: &mut ChatCompletionRequest) {
+    if let Some(max_tokens) = request.max_tokens
+        && max_tokens > MAX_SAFE_COMPLETION_TOKENS
+    {
+        tracing::debug!(
+            provider,
+            requested_max_tokens = max_tokens,
+            clamped_max_tokens = MAX_SAFE_COMPLETION_TOKENS,
+            "Clamping max_tokens before upstream request"
+        );
+        request.max_tokens = Some(MAX_SAFE_COMPLETION_TOKENS);
+    }
+}
+
+/// Generic OpenAI-compatible provider.
+///
+/// Works with any service that implements the OpenAI chat completions API.
+#[derive(Debug)]
+pub struct OpenAiCompatibleProvider {
+    name: String,
+    base_url: String,
+    proxy_url: Option<String>,
+    health_check_model: String,
+    timeout_seconds: u64,
+    priority: u32,
+    /// Header to carry the credential in. `None` = `Authorization: Bearer`.
+    auth_header: Option<String>,
+    /// 是否在发往上游前剥离消息里的 reasoning 字段（见 ProviderConfig 同名项）
+    strip_reasoning_content: bool,
+    /// 流式请求是否注入 `stream_options.include_usage`（A1；见 ProviderConfig 同名项）
+    request_stream_usage: bool,
+}
+
+/// Attach the credential the way this provider expects it.
+///
+/// Configurable rather than switched on the provider's name, so adding a provider
+/// that uses a different header is a config change, not a code change.
+trait ProviderAuth {
+    /// Attach the credential.
+    ///
+    /// `bearer_too` exists because a provider may want different headers on
+    /// different endpoints, and the wrong one is rejected rather than ignored.
+    /// OpenCode is the worked example: `GET /models` answers `200` for
+    /// `x-api-key` but `401` for `Authorization: Bearer` (it rejects the request
+    /// outright when a bearer token is present, even alongside a valid
+    /// `x-api-key`), while `POST /chat/completions` reads only the bearer header
+    /// (`x-api-key` alone there is `401 Missing API key`). So the model list must
+    /// send the configured header *only*, and inference must send the bearer
+    /// header as well.
+    fn auth_header(self, api_key: &str, header: Option<&str>, bearer_too: bool) -> Self;
+}
+
+impl ProviderAuth for reqwest::RequestBuilder {
+    fn auth_header(self, api_key: &str, header: Option<&str>, bearer_too: bool) -> Self {
+        match header.map(str::trim).filter(|name| !name.is_empty()) {
+            Some(name) if bearer_too => self
+                .header(name, api_key)
+                .header("Authorization", format!("Bearer {api_key}")),
+            Some(name) => self.header(name, api_key),
+            None => self.header("Authorization", format!("Bearer {api_key}")),
+        }
+    }
+}
+
+impl OpenAiCompatibleProvider {
+    pub fn new(name: &str, config: &ProviderConfig) -> Self {
+        Self {
+            name: name.to_string(),
+            base_url: config.base_url.clone(),
+            proxy_url: config.proxy_url.clone(),
+            auth_header: config.auth_header.clone(),
+            health_check_model: config.health_check_model.clone(),
+            timeout_seconds: config.timeout_seconds,
+            priority: config.priority,
+            strip_reasoning_content: config.strip_reasoning_content,
+            // 缺省 None = 注入开启（A1：上游实测全绿；个别渠道可显式关）
+            request_stream_usage: config.request_stream_usage.unwrap_or(true),
+        }
+    }
+}
+
+async fn parse_json_body(
+    resp: reqwest::Response,
+    provider_name: &str,
+    endpoint: &str,
+) -> GatewayResult<(u16, bool, Option<u64>, serde_json::Value)> {
+    let status = resp.status().as_u16();
+    let is_success = resp.status().is_success();
+    let retry_after_seconds = retry_after_seconds(resp.headers());
+    let body = resp.text().await?;
+    match serde_json::from_str::<serde_json::Value>(&body) {
+        Ok(json) => Ok((status, is_success, retry_after_seconds, json)),
+        Err(error) if is_success => Err(GatewayError::UpstreamError(format!(
+            "non-JSON response from upstream provider={provider_name} endpoint={endpoint} status={status}: {error}; body_preview={}",
+            preview_body(&body)
+        ))),
+        Err(_) => Ok((
+            status,
+            is_success,
+            retry_after_seconds,
+            serde_json::json!({ "error": { "message": preview_body(&body) } }),
+        )),
+    }
+}
+
+fn preview_body(body: &str) -> String {
+    const LIMIT: usize = 240;
+    let compact = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.len() > LIMIT {
+        format!("{}...", &compact[..LIMIT])
+    } else {
+        compact
+    }
+}
+
+fn endpoint_url(base_url: &str, endpoint: &str) -> String {
+    format!(
+        "{}/{}",
+        base_url.trim_end_matches('/'),
+        endpoint.trim_start_matches('/')
+    )
+}
+
+#[async_trait]
+impl Provider for OpenAiCompatibleProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn base_url(&self) -> &str {
+        &self.base_url
+    }
+    fn health_check_model(&self) -> &str {
+        &self.health_check_model
+    }
+    fn timeout_seconds(&self) -> u64 {
+        self.timeout_seconds
+    }
+    fn priority(&self) -> u32 {
+        self.priority
+    }
+
+    async fn list_models(&self, api_key: &str, _account_id: Option<&str>) -> GatewayResult<Vec<String>> {
+        let url = endpoint_url(&self.base_url, "models");
+        let client = http_client(self.timeout_seconds, self.proxy_url.as_deref())?;
+        let resp = client
+            .get(&url)
+            // Model listing gets the configured header only: OpenCode's
+            // `GET /models` rejects a request that carries a bearer token.
+            .auth_header(api_key, self.auth_header.as_deref(), false)
+            .timeout(std::time::Duration::from_secs(self.timeout_seconds))
+            .send()
+            .await?;
+
+        let status = resp.status().as_u16();
+        if !resp.status().is_success() {
+            let retry_after_seconds = retry_after_seconds(resp.headers());
+            let body = resp.text().await.unwrap_or_default();
+            if matches!(status, 404 | 405) && !self.health_check_model.trim().is_empty() {
+                if let Some(models_url) = cloudflare_models_search_url(&self.base_url) {
+                    match fetch_cloudflare_models(
+                        &client,
+                        &models_url,
+                        api_key,
+                        self.timeout_seconds,
+                    )
+                    .await
+                    {
+                        Ok(models) if !models.is_empty() => {
+                            tracing::info!(
+                                provider = %self.name,
+                                models = models.len(),
+                                "Discovered Cloudflare Workers AI models via models/search"
+                            );
+                            return Ok(models);
+                        }
+                        Ok(_) => {
+                            tracing::warn!(
+                                provider = %self.name,
+                                "Cloudflare models/search returned no models"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                provider = %self.name,
+                                error = %err,
+                                "Cloudflare models/search failed"
+                            );
+                        }
+                    }
+                }
+                tracing::warn!(
+                    provider = %self.name,
+                    status,
+                    "Provider does not support GET /models; using health_check_model as model inventory"
+                );
+                return Ok(vec![self.health_check_model.clone()]);
+            }
+            return Err(GatewayError::http_error(status, body, retry_after_seconds));
+        }
+
+        let (_, _, _, json) = parse_json_body(resp, &self.name, "models").await?;
+        // List everything the provider offers; do not pre-judge it.
+        //
+        // Deciding which models may be served belongs to the operator (the
+        // allowlist plus the per-model enable toggle). A filter here would hide
+        // candidates from the very control panel the operator uses to decide, and
+        // there would be no way to opt in. The OpenRouter catalog used to be
+        // narrowed to `:free` chat models at this point, which made paid models
+        // and registered-but-not-yet-routable free variants invisible.
+        let models = extract_openai_compatible_model_ids(&json);
+
+        Ok(models)
+    }
+
+    async fn chat(
+        &self,
+        api_key: &str,
+        mut request: ChatCompletionRequest,
+    ) -> GatewayResult<ChatResponse> {
+        strip_unsupported_extra_fields(&mut request, self.strip_reasoning_content);
+        clamp_request_limits(&self.name, &mut request);
+        let url = endpoint_url(&self.base_url, "chat/completions");
+        let client = http_client(self.timeout_seconds, self.proxy_url.as_deref())?;
+        let resp = client
+            .post(&url)
+            .auth_header(api_key, self.auth_header.as_deref(), true)
+            .header("Content-Type", "application/json")
+            .timeout(std::time::Duration::from_secs(self.timeout_seconds))
+            .json(&request)
+            .send()
+            .await?;
+
+        // Extract rate-limit headers from the response before consuming the body
+        let rate_limits = extract_rate_limit_headers(resp.headers());
+        let (status, is_success, retry_after_seconds, body) =
+            parse_json_body(resp, &self.name, "chat/completions").await?;
+        if !is_success {
+            // Extract error message, preferring nested details from OpenRouter-style errors
+            let msg = body["error"]["metadata"]["raw"]
+                .as_str()
+                .and_then(|raw| {
+                    serde_json::from_str::<serde_json::Value>(raw)
+                        .ok()
+                        .and_then(|v| v["error"]["message"].as_str().map(|s| s.to_string()))
+                })
+                .or_else(|| body["error"]["message"].as_str().map(|s| s.to_string()))
+                .unwrap_or_else(|| body.to_string());
+            return Err(GatewayError::http_error(status, msg, retry_after_seconds));
+        }
+
+        Ok(ChatResponse::new(body, status, Some(rate_limits)))
+    }
+
+    async fn chat_stream(
+        &self,
+        api_key: &str,
+        mut request: ChatCompletionRequest,
+    ) -> GatewayResult<StreamResponse> {
+        strip_unsupported_extra_fields(&mut request, self.strip_reasoning_content);
+        clamp_request_limits(&self.name, &mut request);
+        let mut stream_request = request.clone();
+        stream_request.stream = Some(true);
+        // A1：流式默认回 usage（客户端自带 stream_options 时不覆盖）
+        inject_stream_usage(&mut stream_request, self.request_stream_usage, &self.name);
+
+        let url = endpoint_url(&self.base_url, "chat/completions");
+        let client = streaming_client_with_proxy(self.timeout_seconds, self.proxy_url.as_deref())?;
+        let resp = send_stream_request(
+            client
+                .post(&url)
+                .auth_header(api_key, self.auth_header.as_deref(), true)
+                .header("Content-Type", "application/json")
+                .header("Accept-Encoding", "identity")
+                .json(&stream_request),
+            self.timeout_seconds,
+        )
+        .await?;
+
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let retry_after_seconds = retry_after_seconds(resp.headers());
+            let body = resp.text().await.unwrap_or_default();
+            return Err(GatewayError::http_error(status, body, retry_after_seconds));
+        }
+
+        let stream = futures::StreamExt::map(resp.bytes_stream(), |item| {
+            item.map_err(|e| GatewayError::UpstreamError(e.to_string()))
+        });
+        Ok(Box::pin(stream))
+    }
+
+    async fn health_check(&self, api_key: &str) -> GatewayResult<u64> {
+            let start = std::time::Instant::now();
+            let models = self.list_models(api_key, None).await?;
+            let elapsed = start.elapsed().as_millis() as u64;
+
+            if models.is_empty() {
+                return Err(GatewayError::UpstreamError("No models returned".into()));
+            }
+
+            Ok(elapsed)
+        }
+
+    async fn post_json(
+        &self,
+        api_key: &str,
+        endpoint: &str,
+        body: serde_json::Value,
+    ) -> GatewayResult<ChatResponse> {
+        let endpoint = endpoint.trim_start_matches('/');
+        let url = endpoint_url(&self.base_url, endpoint);
+        let client = http_client(self.timeout_seconds, self.proxy_url.as_deref())?;
+        let resp = client
+            .post(&url)
+            .auth_header(api_key, self.auth_header.as_deref(), true)
+            .header("Content-Type", "application/json")
+            .timeout(std::time::Duration::from_secs(self.timeout_seconds))
+            .json(&body)
+            .send()
+            .await?;
+
+        let rate_limits = extract_rate_limit_headers(resp.headers());
+        let (status, is_success, retry_after_seconds, body) =
+            parse_json_body(resp, &self.name, endpoint).await?;
+        if !is_success {
+            let msg = body["error"]["metadata"]["raw"]
+                .as_str()
+                .and_then(|raw| {
+                    serde_json::from_str::<serde_json::Value>(raw)
+                        .ok()
+                        .and_then(|v| v["error"]["message"].as_str().map(|s| s.to_string()))
+                })
+                .or_else(|| body["error"]["message"].as_str().map(|s| s.to_string()))
+                .unwrap_or_else(|| body.to_string());
+            return Err(GatewayError::http_error(status, msg, retry_after_seconds));
+        }
+
+        Ok(ChatResponse::new(body, status, Some(rate_limits)))
+    }
+}
+
+fn extract_openai_compatible_model_ids(json: &serde_json::Value) -> Vec<String> {
+    let entries = json["data"]
+        .as_array()
+        .or_else(|| json["models"].as_array())
+        .or_else(|| json["result"].as_array());
+
+    let Some(entries) = entries else {
+        return Vec::new();
+    };
+
+    let mut models: Vec<String> = entries
+        .iter()
+        .filter_map(|model| {
+            model["id"]
+                .as_str()
+                .or_else(|| model["name"].as_str())
+                .or_else(|| model.as_str())
+        })
+        .map(|model| model.strip_prefix("models/").unwrap_or(model).to_string())
+        .collect();
+    models.sort();
+    models.dedup();
+    models
+}
+
+
+fn retry_after_seconds(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_retry_after_value)
+}
+
+fn cloudflare_models_search_url(base_url: &str) -> Option<String> {
+    if !base_url.contains("/client/v4/accounts/") {
+        return None;
+    }
+
+    base_url
+        .strip_suffix("/ai/v1")
+        .map(|prefix| format!("{prefix}/ai/models/search"))
+}
+
+async fn fetch_cloudflare_models(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    timeout_seconds: u64,
+) -> GatewayResult<Vec<String>> {
+    let resp = client
+        .get(url)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .timeout(std::time::Duration::from_secs(timeout_seconds))
+        .send()
+        .await?;
+
+    let status = resp.status().as_u16();
+    if !resp.status().is_success() {
+        let retry_after_seconds = retry_after_seconds(resp.headers());
+        let body = resp.text().await.unwrap_or_default();
+        return Err(GatewayError::http_error(status, body, retry_after_seconds));
+    }
+
+    let json: serde_json::Value = resp.json().await?;
+    Ok(extract_cloudflare_model_ids(&json))
+}
+
+fn extract_cloudflare_model_ids(json: &serde_json::Value) -> Vec<String> {
+    let entries = match json["result"]
+        .as_array()
+        .or_else(|| json["data"].as_array())
+    {
+        Some(entries) => entries,
+        None => return Vec::new(),
+    };
+
+    let mut models: Vec<String> = entries
+        .iter()
+        .filter(|m| {
+            m["task"]["name"]
+                .as_str()
+                .is_none_or(|task| task.eq_ignore_ascii_case("Text Generation"))
+        })
+        .filter(|m| !cloudflare_requires_paid_plan(m))
+        .filter_map(cloudflare_callable_model_name)
+        .collect();
+
+    if models.is_empty() {
+        models = entries
+            .iter()
+            .filter_map(cloudflare_callable_model_name)
+            .collect();
+    }
+
+    models.sort();
+    models.dedup();
+    models
+}
+
+fn cloudflare_callable_model_name(model: &serde_json::Value) -> Option<String> {
+    ["name", "model", "id"]
+        .iter()
+        .filter_map(|field| model[*field].as_str())
+        .find(|candidate| candidate.starts_with("@cf/"))
+        .map(|candidate| candidate.to_string())
+}
+
+/// Cloudflare's catalogue advertises plan gating as a model property:
+/// `{"property_id": "require_workers_paid", "value": "true"}`. Those models
+/// answer `403` with `code 5035: Model is not available on the Workers Free
+/// plan` on a free account, so discovering them as free candidates only burns
+/// a request and a circuit-breaker slot per model. Filter them out at
+/// discovery time; the property is the authoritative answer, not a guess.
+fn cloudflare_requires_paid_plan(model: &serde_json::Value) -> bool {
+    let Some(properties) = model["properties"].as_array() else {
+        return false;
+    };
+    properties.iter().any(|property| {
+        property["property_id"].as_str() == Some("require_workers_paid")
+            && match &property["value"] {
+                serde_json::Value::Bool(value) => *value,
+                serde_json::Value::String(value) => value.trim().eq_ignore_ascii_case("true"),
+                serde_json::Value::Null => false,
+                _ => true,
+            }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloudflare_discovery_skips_models_that_require_a_paid_plan() {
+        // Measured: `@cf/deepseek-ai/deepseek-v4-flash-0731` advertises
+        // `require_workers_paid: true` and answers `403` / `code 5035` on a
+        // free account. Discovering it as a free candidate burns a request and
+        // a breaker slot on every selection.
+        let body = serde_json::json!({
+            "result": [
+                {
+                    "name": "@cf/meta/llama-3.1-8b",
+                    "task": {"name": "Text Generation"},
+                    "properties": [{"property_id": "context_window", "value": "8192"}]
+                },
+                {
+                    "name": "@cf/deepseek-ai/deepseek-v4-flash-0731",
+                    "task": {"name": "Text Generation"},
+                    "properties": [{"property_id": "require_workers_paid", "value": "true"}]
+                },
+                {
+                    "name": "@cf/paid-bool",
+                    "task": {"name": "Text Generation"},
+                    "properties": [{"property_id": "require_workers_paid", "value": true}]
+                },
+                {
+                    "name": "@cf/free-flag",
+                    "task": {"name": "Text Generation"},
+                    "properties": [{"property_id": "require_workers_paid", "value": "false"}]
+                },
+                {
+                    "name": "@cf/bge-m3",
+                    "task": {"name": "Embeddings"},
+                    "properties": []
+                }
+            ]
+        });
+
+        let models = extract_cloudflare_model_ids(&body);
+        assert_eq!(
+            models,
+            vec![
+                "@cf/free-flag".to_string(),
+                "@cf/meta/llama-3.1-8b".to_string()
+            ],
+            "paid-plan models and non-text tasks must be dropped"
+        );
+    }
+}

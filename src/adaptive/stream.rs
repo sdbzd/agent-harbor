@@ -1,0 +1,712 @@
+//! 自适应流包装与质量上报（2026-11-23 拆分）
+use super::*;
+use super::selection::*;
+
+pub fn status_for_adaptive_error(error: &GatewayError) -> StatusCode {
+    StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::BAD_GATEWAY)
+}
+
+/// Book a failed adaptive attempt across every learning system.
+///
+/// Shared by the non-streaming and streaming paths so a candidate that fails
+/// on its first chunk is penalised exactly like a candidate that fails the
+/// request outright.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn report_adaptive_failure(
+    state: &AppState,
+    scope: &AdaptiveScope,
+    profile: &profile::TaskProfile,
+    selection: &AdaptiveSelection,
+    error: &GatewayError,
+    attempt_index: usize,
+    attempt_count: usize,
+    request_id: &str,
+    started: std::time::Instant,
+) {
+    let status_code = error.http_status();
+    let honor_retry_after = state
+        .config
+        .load()
+        .routing
+        .retry
+        .as_ref()
+        .map(|r| r.honor_retry_after)
+        .unwrap_or(true);
+    let keywide_cooldown_seconds = report_real_model_key_cooldown_with(
+        &state.keyhub,
+        &selection.provider,
+        &selection.api_key,
+        &selection.model,
+        error,
+        honor_retry_after,
+    );
+    if keywide_cooldown_seconds.is_none() {
+        state
+            .keyhub
+            .report_gateway_error(&selection.provider, &selection.api_key, error);
+    }
+    if let Some(meta) = state.model_meta.as_ref() {
+        for task in &selection.task_kinds {
+            let _ = meta.record_task_usage(
+                &selection.provider,
+                &selection.model,
+                scope_agent(scope),
+                &format!("{task:?}").to_lowercase(),
+                false,
+                started.elapsed().as_millis() as i64,
+                None,
+                None,
+            );
+        }
+    }
+    // 把这次失败也写进 model_usage（请求级）。不写的话 model_usage 只反映 `/v1`，
+    // 成功率会虚高到 99.9%，`get_model_performance_summary` 改读 model_usage 后
+    // 就分不出好坏了。这里用 `record_usage_failure` 而不是 `record_model_usage`，
+    // 后者会额外写 `general` 行，把 `/auto` 的尝试级数据混进 `/v1` 的统计。
+    crate::router::core::record_usage_failure(
+        &state.model_meta,
+        &selection.provider,
+        &selection.model,
+        Some(started.elapsed().as_millis() as u64),
+    );
+    record_profile_observations(
+        state,
+        &selection.provider,
+        &selection.model,
+        profile,
+        "failure",
+    );
+    record_request_attempt(
+        &state.model_meta,
+        request_id,
+        (attempt_index + 1) as i64,
+        &selection.provider,
+        &selection.model,
+        &selection.api_key,
+        false,
+        error.category(),
+        Some(status_code),
+        Some(&error.to_string()),
+        keywide_cooldown_seconds.map(|v| v as i64).or_else(|| {
+            Some(model_deployment_cooldown_seconds_with(
+                &selection.provider,
+                error,
+                state.config.load().routing.cooldown_seconds as i64,
+                honor_retry_after,
+            ) as i64)
+        }),
+        attempt_index + 1 < attempt_count,
+    );
+    match state.route_learning.observe_chat_failure(
+        &selection.provider,
+        &selection.model,
+        error,
+        &state.disabled_models,
+        Some(&state.sse_tx),
+    ) {
+        crate::route_learning::RouteLearningAction::Recorded {
+            reason,
+            count,
+            threshold,
+        } => {
+            tracing::info!(
+                request_id,
+                provider = %selection.provider,
+                model = %selection.model,
+                reason,
+                count,
+                threshold,
+                "Adaptive route learning recorded failure evidence"
+            );
+        }
+        crate::route_learning::RouteLearningAction::Disabled { reason, count } => {
+            tracing::warn!(
+                request_id,
+                provider = %selection.provider,
+                model = %selection.model,
+                reason,
+                count,
+                "Adaptive route learning disabled model"
+            );
+        }
+        crate::route_learning::RouteLearningAction::Ignored => {}
+    }
+    tracing::warn!(
+        provider = %selection.provider,
+        model = %selection.model,
+        attempt = attempt_index + 1,
+        error = %error,
+        stage = "adaptive_route_failed",
+        "Adaptive route candidate failed, trying next fallback"
+    );
+}
+
+/// How long a candidate gets to produce its first chunk before the adaptive
+/// router gives up on it and moves to the next candidate.
+pub(super) const ADAPTIVE_FIRST_CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a client should wait before retrying while the model inventory is
+/// still empty. Discovery normally finishes in a few seconds; five seconds keeps
+/// a retry from stampeding the gateway while still being short enough to be
+/// useful.
+pub(super) const COLD_START_RETRY_AFTER_SECONDS: u64 = 5;
+
+/// A streaming completion already committed by the adaptive router.
+///
+/// The first chunk has been consumed and is re-injected by the time this is
+/// returned, so a candidate that dies on its first chunk is still replaced
+/// by the next one instead of being handed to the client.
+pub struct AdaptiveStream {
+    pub stream: crate::providers::traits::StreamResponse,
+    pub provider: String,
+    pub model: String,
+}
+
+/// 记录一次「质量失败」：上游返回 200，但正文不可用。
+///
+/// ⚠️ 与 [`report_adaptive_failure`] 的区别：**不做 24h 模型级冷却、不扣
+/// 长期额度**。这里的问题是模型能力，不是渠道/额度问题。
+///
+/// F1（11-14 复盘）修订——「不锁 key」改为**key 级短冷却**：此前本函数只记
+/// 账本不进 keyhub breaker，同一个 key 会被反复选中又反复被质量闸门拒绝
+/// （11-14 实测 openrouter 0bc8a 废 217 次仍 status=available、fail_count=0，
+/// 多跳请求内渠道内 key 集合恒为单元素）。现在每次质量拒绝调用
+/// [`KeyHub::report_quality_failure`]，连续 `routing.quality_threshold`（默认 2）
+/// 次废即短暂冷却该 key，free_candidates 自动跳过，下一候选自然换 key。
+/// 24h 级模型冷却仍由 [`report_adaptive_failure`] 独占，两者不重复。
+///
+/// ⚠️ 仍不要为了「省事」改成调用 `report_adaptive_failure`：那会把模型能力
+/// 问题当成渠道问题，把整个 key 打进 24h 冷却，免费额度被白白浪费。
+pub(super) fn report_quality_rejection(
+    state: &AppState,
+    scope: &AdaptiveScope,
+    profile: &profile::TaskProfile,
+    selection: &AdaptiveSelection,
+    issue: quality::QualityIssue,
+    attempt_index: usize,
+    attempt_count: usize,
+    request_id: &str,
+    started: std::time::Instant,
+) {
+    if let Some(meta) = state.model_meta.as_ref() {
+        for task in &selection.task_kinds {
+            let _ = meta.record_task_usage(
+                &selection.provider,
+                &selection.model,
+                scope_agent(scope),
+                &format!("{task:?}").to_lowercase(),
+                false,
+                started.elapsed().as_millis() as i64,
+                None,
+                None,
+            );
+        }
+    }
+    // 质量闸门拒掉也算一次失败，同样写进 model_usage（请求级）。
+    // 理由同 `report_adaptive_failure`：不写的话 model_usage 的失败项只有
+    // HTTP 错误，`empty_content` / `reasoning_only` 这类「200 但正文为空」
+    // 会被完全漏掉，模型看起来 100% 成功。
+    crate::router::core::record_usage_failure(
+        &state.model_meta,
+        &selection.provider,
+        &selection.model,
+        Some(started.elapsed().as_millis() as u64),
+    );
+    // 通用准则：能力观测的 `outcome` 只有 `success` / `failure` 两个值，
+    // 全仓其它调用点都按这个二元约定统计。质量失败属于 `failure`。
+    // 具体的失败类别（empty_content / repetition / thinking_exhausted）走
+    // `record_request_attempt` 的 `error_category`，不要在这里另开枚举值。
+    record_profile_observations(
+        state,
+        &selection.provider,
+        &selection.model,
+        profile,
+        "failure",
+    );
+    record_request_attempt(
+        &state.model_meta,
+        request_id,
+        (attempt_index + 1) as i64,
+        &selection.provider,
+        &selection.model,
+        &selection.api_key,
+        false,
+        issue.category(),
+        Some(200),
+        Some(issue.describe()),
+        None,
+        attempt_index + 1 < attempt_count,
+    );
+    // F1（11-14 复盘）：质量拒绝进 keyhub breaker——连续 quality_threshold 次废
+    // 即短冷却该 key（消灭「废 217 次 fail_count=0」的状态失真与黏滞）。
+    // key 级作用域正确：内容废的根因多在 key/账号级（11-14：0bc8a 废 217 而
+    // 同渠道 fa0e1 废 0），且冷却档从最短档起、探测机制自动恢复。
+    if !selection.api_key.is_empty() {
+        state
+            .keyhub
+            .report_quality_failure(&selection.provider, &selection.api_key, issue.category());
+    }
+    tracing::warn!(
+        provider = %selection.provider,
+        model = %selection.model,
+        attempt = attempt_index + 1,
+        issue = issue.category(),
+        stage = "adaptive_quality_rejected",
+        "Adaptive candidate returned HTTP 200 but unusable content; switching candidate"
+    );
+}
+
+/// Stream a chat completion through the adaptive router.
+///
+/// Mirrors [`chat`]: candidates are tried in score order and a candidate that
+/// fails before its first chunk is reported and replaced. The first chunk is
+/// only buffered until the quality gate has enough text to judge (see
+/// `src/adaptive/quality.rs`); once committed, the choice is final and later
+/// failures are only recorded, because SSE cannot be re-routed in-band.
+pub async fn chat_stream(
+    state: &AppState,
+    scope: AdaptiveScope,
+    request: ChatCompletionRequest,
+) -> GatewayResult<AdaptiveStream> {
+    use futures::StreamExt;
+
+    ensure_enabled(state)?;
+    // C5（2026-11-19）：死请求发前拦截 + null text parts 清洗——与 /v1 入口
+    // 同语义（一处策略多消费点同步，勿只修 router 侧）。
+    let mut request = request;
+    crate::router::core::sanitize_null_text_parts(&mut request);
+    if let Some(reason) = crate::router::core::validate_chat_request_shape(&request) {
+        return Err(GatewayError::InvalidRequest(reason));
+    }
+    let route_task = route_task(state, &scope, &request.model);
+    let agent = scope_agent(&scope).or(request.agent_name.as_deref());
+    let profile = build_task_profile(agent, &request, route_task.as_deref());
+    let selections = select_model_candidates(state, &scope, &request)?;
+    let mut last_error: Option<GatewayError> = None;
+    let request_id = request
+        .request_id
+        .clone()
+        .unwrap_or_else(|| "adaptive".to_string());
+    let attempt_count = selections.len();
+    // 质量闸门配置：热加载，一次请求只读一次。
+    let quality_config = state.config.load().routing.quality_guard;
+
+    for (attempt_index, selection) in selections.into_iter().enumerate() {
+        let Some(provider) = state.providers.get(&selection.provider) else {
+            last_error = Some(GatewayError::ProviderNotFound(selection.provider));
+            continue;
+        };
+        let Some(in_flight_guard) = state.keyhub.reserve_key_guard(&selection.provider, &selection.api_key) else {
+            // F2（11-14 复盘）：流式路径同样落账本（与非流式分支语义一致）。
+            record_request_attempt(
+                &state.model_meta,
+                &request_id,
+                (attempt_index + 1) as i64,
+                &selection.provider,
+                &selection.model,
+                &selection.api_key,
+                false,
+                "no_available_key",
+                None,
+                Some("reserve_key failed: all keys cooling"),
+                None,
+                attempt_index + 1 < attempt_count,
+            );
+            tracing::warn!(
+                request_id = %request_id,
+                provider = %selection.provider,
+                model = %selection.model,
+                stage = "candidate_dropped",
+                "Adaptive stream candidate dropped: no free key (reserve failed)"
+            );
+            last_error = Some(GatewayError::NoAvailableKeys {
+                provider: selection.provider.clone(),
+                retry_after_seconds: state.keyhub.earliest_recovery_secs(&selection.provider),
+            });
+            continue;
+        };
+
+        let mut attempt_request = request.clone();
+        attempt_request.model = selection.model.clone();
+        attempt_request.agent_name = scope_agent(&scope)
+            .map(str::to_string)
+            .or(attempt_request.agent_name);
+        attempt_request.stream = Some(true);
+        let started = std::time::Instant::now();
+
+        tracing::info!(
+            provider = %selection.provider,
+            model = %selection.model,
+            score = selection.score,
+            attempt = attempt_index + 1,
+            task_kinds = ?selection.task_kinds,
+            stage = "adaptive_route_decision",
+            "Adaptive route selected streaming candidate"
+        );
+
+        let mut stream = match provider
+            .chat_stream(&selection.api_key, attempt_request)
+            .await
+        {
+            Ok(stream) => crate::providers::sse::normalize(stream),
+            Err(error) => {
+                report_adaptive_failure(
+                    state,
+                    &scope,
+                    &profile,
+                    &selection,
+                    &error,
+                    attempt_index,
+                    attempt_count,
+                    &request_id,
+                    started,
+                )
+                .await;
+                last_error = Some(error);
+                continue;
+            }
+        };
+
+        // 流式质量闸门：先缓冲，攒够 `quality_guard.min_chars` 才判定。
+        // 客户端此时还没收到任何 token，所以在这里换候选是透明的。
+        // ⚠️ 不要为了「降低首字延迟」删掉这段缓冲：低能力模型会先吐几百个
+        // 正常字符，然后开始无限循环；删掉缓冲就等于把整段死循环推给客户端。
+        let stall_timeout = std::time::Duration::from_secs(
+            state.config.load().routing.stall_timeout_secs,
+        );
+        // 缓冲上限：短回合一到点就提交，不能整段缓冲到流结束。
+        // ⚠️ 没有这个上限，短回复（< min_chars）会完全失去流式体验。
+        // ⚠️ 计时必须从「首包到达」开始，不能从循环开始算：从循环开始算的话，
+        // 首包超过 max_wait_ms 的模型（大多数）会立刻触发到点提交，而那时
+        // `guard` 里一个字都没有，闸门等于没生效。
+        let max_wait_ms = quality_config.max_wait_ms;
+        let mut guard_deadline: Option<std::time::Instant> = None;
+        let mut guard = quality::StreamQualityGuard::new(quality_config);
+        let mut buffered: Vec<bytes::Bytes> = Vec::new();
+        let mut buffered_bytes = 0usize;
+        let mut replaceable: Option<GatewayError> = None;
+        let mut quality_issue: Option<quality::QualityIssue> = None;
+        let mut stream_finished = false;
+
+        while !guard.is_ready() {
+            let timeout = match guard_deadline {
+                None => ADAPTIVE_FIRST_CHUNK_TIMEOUT,
+                Some(deadline) => {
+                    // ⚠️ 只有正文有内容时才允许到点提交。
+                    // 如果只有 reasoning_content（正文为空），到点提交等于把
+                    // 「思考耗尽」原样交给客户端 —— `finish()` 永远跑不到，
+                    // 闸门就看不到这类失败。这时继续等正文或流结束。
+                    if guard.text().is_empty() {
+                        stall_timeout
+                    } else {
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            break; // 到点：提交已缓冲内容
+                        }
+                        stall_timeout.min(remaining)
+                    }
+                }
+            };
+            match tokio::time::timeout(timeout, stream.next()).await {
+                Ok(Some(Ok(chunk))) => {
+                    // 首包到达才开始计时。
+                    guard_deadline.get_or_insert_with(|| {
+                        std::time::Instant::now()
+                            + std::time::Duration::from_millis(max_wait_ms)
+                    });
+                    buffered_bytes = buffered_bytes.saturating_add(chunk.len());
+                    if buffered_bytes > 4 * 1024 * 1024 {
+                        replaceable = Some(GatewayError::UpstreamError(
+                            "adaptive quality preamble exceeds 4 MiB".into(),
+                        ));
+                        break;
+                    }
+                    if let Some(issue) = guard.push(&chunk) {
+                        quality_issue = Some(issue);
+                        break;
+                    }
+                    buffered.push(chunk);
+                }
+                Ok(Some(Err(error))) => {
+                    replaceable = Some(error);
+                    break;
+                }
+                Ok(None) => {
+                    stream_finished = true;
+                    break;
+                }
+                Err(_) => {
+                    if !guard.text().is_empty()
+                        && guard_deadline
+                            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                    {
+                        // 缓冲到点，不是上游故障：把已有内容提交出去。
+                        break;
+                    }
+                    replaceable = Some(if buffered.is_empty() {
+                        GatewayError::Timeout(format!(
+                            "first stream chunk not received within {}s",
+                            ADAPTIVE_FIRST_CHUNK_TIMEOUT.as_secs()
+                        ))
+                    } else {
+                        GatewayError::Timeout(format!(
+                            "stream stalled: no new chunks for {}s",
+                            timeout.as_secs()
+                        ))
+                    });
+                    break;
+                }
+            }
+        }
+
+        if let Some(issue) = quality_issue {
+            report_quality_rejection(
+                state,
+                &scope,
+                &profile,
+                &selection,
+                issue,
+                attempt_index,
+                attempt_count,
+                &request_id,
+                started,
+            );
+            last_error = Some(GatewayError::QualityRejected(format!(
+                "{}: {}",
+                selection.model,
+                issue.describe()
+            )));
+            continue;
+        }
+
+        if let Some(error) = replaceable {
+            report_stream_failure(state, &selection, &request_id, &error);
+            last_error = Some(error);
+            continue;
+        }
+
+        if stream_finished {
+            // 流在攒够 `min_chars` 前就结束了：用 finish() 做最后一次判定。
+            if let Some(issue) = guard.finish() {
+                report_quality_rejection(
+                    state,
+                    &scope,
+                    &profile,
+                    &selection,
+                    issue,
+                    attempt_index,
+                    attempt_count,
+                    &request_id,
+                    started,
+                );
+                last_error = Some(GatewayError::QualityRejected(format!(
+                    "{}: {}",
+                    selection.model,
+                    issue.describe()
+                )));
+                continue;
+            }
+            if buffered.is_empty() {
+                let error = GatewayError::UpstreamError(
+                    "upstream closed stream without data".into(),
+                );
+                report_stream_failure(state, &selection, &request_id, &error);
+                last_error = Some(error);
+                continue;
+            }
+        }
+
+        // Commit point: the candidate produced a first chunk.
+        let latency_ms = started.elapsed().as_millis() as u64;
+        crate::router::core::record_model_usage(
+            &state.model_meta,
+            &selection.provider,
+            &selection.model,
+            true,
+            None,
+            None,
+            false,
+            Some(latency_ms),
+        );
+        if let Some(meta) = state.model_meta.as_ref() {
+            for task in &selection.task_kinds {
+                let _ = meta.record_task_usage(
+                    &selection.provider,
+                    &selection.model,
+                    scope_agent(&scope),
+                    &format!("{task:?}").to_lowercase(),
+                    true,
+                    latency_ms as i64,
+                    None,
+                    None,
+                );
+            }
+        }
+        record_profile_observations(
+            state,
+            &selection.provider,
+            &selection.model,
+            &profile,
+            "success",
+        );
+        record_request_attempt(
+            &state.model_meta,
+            &request_id,
+            (attempt_index + 1) as i64,
+            &selection.provider,
+            &selection.model,
+            &selection.api_key,
+            true,
+            "success",
+            Some(200),
+            None,
+            None,
+            false,
+        );
+
+        let keyhub = state.keyhub.clone();
+        let cb_registry = state.circuit_breaker_registry.clone();
+        let model_meta = state.model_meta.clone();
+        let route_learning = state.route_learning.clone();
+        let disabled_models = state.disabled_models.clone();
+        let provider_name = selection.provider.clone();
+        let route_model = selection.model.clone();
+        let api_key = selection.api_key.clone();
+        let provider_cb_key = format!("{provider_name}:{route_model}");
+        let key_cb_key = format!("{provider_name}:{api_key}");
+        let stream_request_id = request_id.clone();
+        // A1（2026-11-16）：prompt 估算——上游流没回 usage 时补账用。
+        let prompt_token_estimate = crate::models::estimate_message_tokens(&request.messages);
+        // ⑤ 流中停滞判定窗口（config 可配，缺省 90s，中文注释见 RoutingConfig）
+        // 注意：`stall_timeout` 已在上面质量闸门缓冲阶段声明，这里不再重复。
+
+        let wrapped = async_stream::stream! {
+            let _in_flight_guard = in_flight_guard;
+            // 质量闸门已放行：把缓冲的首段一次性提交给客户端。
+            // A1：缓冲首段同样计入可见输出文本与 usage 捕获。
+            let mut stream_chars = 0u32;
+            let mut last_usage: (Option<u32>, Option<u32>) = (None, None);
+            for chunk in buffered {
+                if chunk.as_ref() == b"data: [DONE]\n\n" { continue; }
+                crate::router::core::accumulate_stream_delta_chars(&chunk, &mut stream_chars);
+                let chunk_usage = crate::router::core::extract_chunk_usage(&chunk);
+                if chunk_usage.0.is_some() || chunk_usage.1.is_some() {
+                    last_usage = (chunk_usage.0.or(last_usage.0), chunk_usage.1.or(last_usage.1));
+                }
+                yield Ok(chunk);
+            }
+            let mut stream = stream;
+            // ⑤ 流中停滞超时：合成为 Timeout 错误走既有失败臂（同 chat.rs 的处理）
+            loop {
+                let next = match tokio::time::timeout(stall_timeout, stream.next()).await {
+                    Ok(next) => next,
+                    Err(_elapsed) => Some(Err(crate::error::GatewayError::Timeout(format!(
+                        "stream stalled: no new chunks for {}s",
+                        stall_timeout.as_secs()
+                    )))),
+                };
+                let Some(chunk) = next else {
+                    // 上游正常收尾 —— A1（2026-11-16）：流末补记 token。
+                    // 请求计数已在首 chunk 提交点记过（record_model_usage），
+                    // 这里只把 token 写进账本（reported 或估算）与 keyhub 的
+                    // TPM/TPD 窗口，不新增请求计数，避免双记。
+                    let reported =
+                        last_usage.0.is_some() || last_usage.1.is_some();
+                    let final_prompt = last_usage.0.or(Some(prompt_token_estimate));
+                    let final_completion = last_usage.1.or(Some(
+                        stream_chars.div_ceil(4),
+                    ));
+                    if let Some(meta) = model_meta.as_ref() {
+                        meta.update_usage_tokens(
+                            &provider_name,
+                            &route_model,
+                            final_prompt.map(i64::from),
+                            final_completion.map(i64::from),
+                            reported,
+                        );
+                    }
+                    keyhub.add_stream_token_usage(
+                        &provider_name,
+                        &api_key,
+                        final_prompt,
+                        final_completion,
+                    );
+                    yield Ok(bytes::Bytes::from_static(b"data: [DONE]\n\n"));
+                    break;
+                };
+                match chunk {
+                    Ok(bytes) => {
+                        if bytes.as_ref() == b"data: [DONE]\n\n" { continue; }
+                        crate::router::core::accumulate_stream_delta_chars(
+                            &bytes,
+                            &mut stream_chars,
+                        );
+                        // A1 修复：剥 data: 前缀解析 usage（整帧 from_slice 必败）。
+                        let chunk_usage = crate::router::core::extract_chunk_usage(&bytes);
+                        if chunk_usage.0.is_some() || chunk_usage.1.is_some() {
+                            last_usage = (chunk_usage.0.or(last_usage.0), chunk_usage.1.or(last_usage.1));
+                        }
+                        yield Ok(bytes)
+                    }
+                    Err(error) => {
+                        if error.is_client_disconnect() {
+                            // The downstream client went away; the upstream is
+                            // not at fault, so no state is penalised.
+                            yield Err(error);
+                            return;
+                        }
+                        crate::router::chat::record_stream_failure(
+                            &cb_registry,
+                            &keyhub,
+                            &model_meta,
+                            &route_learning,
+                            &disabled_models,
+                            &provider_cb_key,
+                            &key_cb_key,
+                            &provider_name,
+                            &api_key,
+                            &route_model,
+                            &stream_request_id,
+                            &error,
+                        );
+
+                        yield Err(error);
+                        return;
+                    }
+                }
+            }
+        };
+
+        return Ok(AdaptiveStream {
+            provider: selection.provider,
+            model: selection.model,
+            stream: Box::pin(wrapped),
+        });
+    }
+
+    Err(last_error.unwrap_or_else(|| GatewayError::ModelNotFound(request.model.clone())))
+}
+
+/// Record a failure that happened before the first chunk was committed.
+pub(super) fn report_stream_failure(
+    state: &AppState,
+    selection: &AdaptiveSelection,
+    request_id: &str,
+    error: &GatewayError,
+) {
+    crate::router::chat::record_stream_failure(
+        &state.circuit_breaker_registry,
+        &state.keyhub,
+        &state.model_meta,
+        &state.route_learning,
+        &state.disabled_models,
+        &format!("{}:{}", selection.provider, selection.model),
+        &format!("{}:{}", selection.provider, selection.api_key),
+        &selection.provider,
+        &selection.api_key,
+        &selection.model,
+        request_id,
+        error,
+    );
+}

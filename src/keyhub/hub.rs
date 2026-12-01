@@ -1,0 +1,1502 @@
+//! KeyHub：全渠道 key 管理入口（2026-11-23 拆分）
+/// - Key recovery after cooldown expiry
+
+use std::sync::atomic::Ordering;
+
+use dashmap::DashMap;
+
+use crate::config::{KeyConfig, KeyTier, RoutingConfig, RoutingStrategy};
+use crate::models::{KeyState, KeyStatus};
+use crate::error::{GatewayError, GatewayResult};
+use super::pool::KeyPool;
+use super::selection::*;
+use super::types::*;
+
+/// KeyHub: manages key pools for all providers.
+pub struct KeyHub {
+    pools: DashMap<String, KeyPool>,
+    routing: RoutingConfig,
+}
+
+impl KeyHub {
+    /// Create a new KeyHub.
+    pub fn new(routing: RoutingConfig) -> Self {
+        Self {
+            pools: DashMap::new(),
+            routing,
+        }
+    }
+
+    /// Register a provider's keys.
+    pub fn register_provider(&self, provider_name: &str, keys: Vec<KeyConfig>) {
+        let key_count = keys.len();
+        let pool = KeyPool::new(provider_name, keys, self.routing.clone());
+        self.pools.insert(provider_name.to_string(), pool);
+        tracing::info!(provider = %provider_name, keys_count = key_count, "Registered provider keys");
+    }
+
+    /// R49 消费端：给指定渠道注入规则库句柄与平台域名锚（base_url 取
+    /// config.yaml 的 base_url——锚定平台域名，渠道改名不丢规则）。
+    pub fn set_provider_rules(
+        &self,
+        provider_name: &str,
+        store: std::sync::Arc<crate::provider_rules::ProviderRuleStore>,
+        base_url: String,
+    ) {
+        if let Some(mut pool) = self.pools.get_mut(provider_name) {
+            pool.rules = Some(store);
+            pool.base_url = Some(base_url);
+        }
+    }
+
+    /// F1（11-14 复盘）：KeyHub 级入口——按渠道名定位池后调用
+    /// [`KeyPool::report_quality_failure`]（内容废入熔断：HTTP 200 但正文不可用，
+    /// 连续 quality_threshold 次废即短冷却该 key）。
+    pub fn report_quality_failure(&self, provider_name: &str, key: &str, category: &str) {
+        if let Some(pool) = self.pools.get(provider_name) {
+            pool.report_quality_failure(key, category);
+        }
+    }
+
+    /// Remove a provider and all its keys (hot reload: provider deleted).
+    pub fn remove_provider(&self, provider_name: &str) {
+        if self.pools.remove(provider_name).is_some() {
+            tracing::info!(provider = %provider_name, "Removed provider keys");
+        }
+    }
+
+    /// Remove a specific key from a provider's pool.
+    pub fn remove_key(&self, provider_name: &str, key: &str) -> bool {
+        self.pools
+            .get(provider_name)
+            .map(|pool| pool.remove_key(key))
+            .unwrap_or(false)
+    }
+
+    /// Update a provider's keys while preserving state for existing keys.
+    /// Used by hot reload when keys change but provider remains.
+    pub fn update_provider_keys(&self, provider_name: &str, keys: Vec<KeyConfig>) {
+        if let Some(pool) = self.pools.get(provider_name) {
+            pool.update_keys(keys.clone());
+            tracing::info!(provider = %provider_name, keys_count = keys.len(), "Updated provider keys (preserved state)");
+        } else {
+            // Provider doesn't exist yet, register it
+            self.register_provider(provider_name, keys);
+        }
+    }
+
+    /// Adopt the provider's own count of today's usage for one key.
+    ///
+    /// The gateway counts only the requests it sent itself, so its local day
+    /// counter drifts from what the provider actually charged. Adopting the
+    /// provider's own figure (with the provider's own cap) lets a spent key drop
+    /// out of rotation *before* it earns a 429, and keeps the boundary aligned
+    /// because OpenRouter settles on the same UTC day.
+    ///
+    /// Only ever called with numbers the provider itself reported — never with a
+    /// figure inferred from a defaults table or from a single observed 429.
+    pub fn adopt_provider_daily_usage(
+        &self,
+        provider_name: &str,
+        key: &str,
+        used: Option<u32>,
+        limit: Option<u32>,
+    ) -> bool {
+        let Some(used) = used else {
+            return false;
+        };
+        let Some(pool) = self.pools.get(provider_name) else {
+            return false;
+        };
+        let mut keys = pool.keys.write();
+        let now_day = chrono::Utc::now().timestamp() as u64 / 86400;
+        let Some(state) = keys.iter_mut().find(|state| state.key == key) else {
+            return false;
+        };
+        state.rpd_window_start = now_day;
+        state.rpd_count = used;
+        if let Some(limit) = limit {
+            state.rpd_limit = Some(limit);
+            state.rpd_limit_source = Some("official_api".to_string());
+        }
+        true
+    }
+
+    /// Acquire an available key for a provider.
+    pub fn acquire_key(&self, provider_name: &str) -> GatewayResult<String> {
+        self.pools
+            .get(provider_name)
+            .ok_or_else(|| GatewayError::ProviderNotFound(provider_name.to_string()))?
+            .acquire_key()
+    }
+
+    /// Reserve with relaxed gating (cross-model fallback) — see KeyPool::reserve_key_relaxed.
+    pub fn reserve_key_relaxed(&self, provider_name: &str, key: &str) -> bool {
+        self.pools
+            .get(provider_name)
+            .map(|pool| pool.reserve_key_relaxed(key))
+            .unwrap_or(false)
+    }
+
+    /// 依据是否处于跨模型 fallback 的备选尝试，选择放宽或严格预留闸。
+    pub fn reserve_key_relaxed_flagged(
+        &self,
+        provider_name: &str,
+        key: &str,
+        relaxed: bool,
+    ) -> bool {
+        if relaxed {
+            self.reserve_key_relaxed(provider_name, key)
+        } else {
+            self.reserve_key(provider_name, key)
+        }
+    }
+
+    /// Report success for a provider's key.
+    pub fn report_success(
+        &self,
+        provider_name: &str,
+        key: &str,
+        prompt_tokens: Option<u32>,
+        completion_tokens: Option<u32>,
+    ) {
+        if let Some(pool) = self.pools.get(provider_name) {
+            pool.report_success(key, prompt_tokens, completion_tokens);
+        }
+    }
+
+    /// Reserve one request before sending it upstream.
+    pub fn reserve_key_guard(&self, provider_name: &str, key: &str) -> Option<InFlightGuard> {
+        self.pools.get(provider_name)?.reserve_key_guard(key)
+    }
+
+    pub fn reserve_key(&self, provider_name: &str, key: &str) -> bool {
+        self.pools
+            .get(provider_name)
+            .map(|pool| pool.reserve_key(key))
+            .unwrap_or(false)
+    }
+
+    /// Report success for a provider key whose request was already reserved.
+    pub fn report_reserved_success(
+        &self,
+        provider_name: &str,
+        key: &str,
+        prompt_tokens: Option<u32>,
+        completion_tokens: Option<u32>,
+    ) {
+        if let Some(pool) = self.pools.get(provider_name) {
+            pool.report_reserved_success(key, prompt_tokens, completion_tokens);
+        }
+    }
+
+    /// Add late-learned token usage (stream end) to a provider key's TPM/TPD
+    /// windows without re-booking the request or touching key state (A1).
+    pub fn add_stream_token_usage(
+        &self,
+        provider_name: &str,
+        key: &str,
+        prompt_tokens: Option<u32>,
+        completion_tokens: Option<u32>,
+    ) {
+        if let Some(pool) = self.pools.get(provider_name) {
+            pool.add_token_usage(key, prompt_tokens, completion_tokens);
+        }
+    }
+
+    /// Update rate limits from upstream response headers for a specific key.
+    pub fn update_observed_limit(
+        &self,
+        provider_name: &str,
+        key: &str,
+        limits: &crate::providers::traits::RateLimitInfo,
+    ) {
+        if let Some(pool) = self.pools.get(provider_name) {
+            pool.update_observed_limits(key, limits);
+        }
+    }
+
+    /// Report failure for a provider's key.
+    pub fn report_failure(&self, provider_name: &str, key: &str, http_status: u16) {
+        self.report_failure_with_retry_after(provider_name, key, http_status, None);
+    }
+
+    /// Report a transient provider/key failure that should not disable auth.
+    pub fn report_transient_failure(&self, provider_name: &str, key: &str, http_status: u16) {
+        if let Some(pool) = self.pools.get(provider_name) {
+            pool.report_transient_failure(key, http_status);
+        }
+    }
+
+    /// Count a failed attempt against a key without benching it (provider-side failure).
+    pub fn record_attempt_failure(&self, provider_name: &str, key: &str, http_status: u16) {
+        if let Some(pool) = self.pools.get(provider_name) {
+            pool.record_attempt_failure(key, http_status);
+        }
+    }
+
+    /// Force a transient key cooldown when the response body fails after a stream was accepted.
+    pub fn force_transient_cooldown(
+        &self,
+        provider_name: &str,
+        key: &str,
+        http_status: u16,
+        reason: &str,
+    ) {
+        if let Some(pool) = self.pools.get(provider_name) {
+            pool.force_transient_cooldown(key, http_status, reason);
+        }
+    }
+
+    /// Put a key into a key-wide recovery cooldown for a real requested model failure.
+    pub fn report_real_model_failure(
+        &self,
+        provider_name: &str,
+        key: &str,
+        http_status: u16,
+        model: &str,
+        reason: &str,
+        retry_after_seconds: Option<u64>,
+    ) {
+        if let Some(pool) = self.pools.get(provider_name) {
+            pool.report_real_model_failure(key, http_status, model, reason, retry_after_seconds);
+        }
+    }
+
+    /// Report failure with optional upstream retry guidance.
+    pub fn report_failure_with_retry_after(
+        &self,
+        provider_name: &str,
+        key: &str,
+        http_status: u16,
+        retry_after_seconds: Option<u64>,
+    ) {
+        if let Some(pool) = self.pools.get(provider_name) {
+            pool.report_failure_with_retry_after(key, http_status, retry_after_seconds);
+        }
+    }
+
+    /// Lock a key whose account has no credits left (out of balance).
+        pub fn report_quota_exhausted(&self, provider_name: &str, key: &str, http_status: u16, retry_after_seconds: Option<u64>) -> u64 {
+            if let Some(pool) = self.pools.get(provider_name) {
+                return pool.report_quota_exhausted(key, http_status, retry_after_seconds);
+            }
+            3600 // fallback if pool not found
+        }
+
+        /// Report a structured upstream error, preserving auth vs WAF/Cloudflare semantics.
+        pub fn report_gateway_error(&self, provider_name: &str, key: &str, error: &GatewayError) {
+            if !error.is_key_attributable_failure() {
+                tracing::debug!(
+                    provider = %provider_name,
+                    key_id = %key_fingerprint(key),
+                    http_status = error.http_status(),
+                    error_category = error.category(),
+                    "Skipping key state penalty for non-key-attributable upstream error"
+                );
+                return;
+            }
+            let status = error.http_status();
+            // Out of credits is a terminal state for this key, not a rate limit:
+            // bench it for the whole window so the next request switches to a
+            // different key instead of re-discovering the same dead balance.
+            if error.category() == "quota_exhausted" {
+                self.report_quota_exhausted(provider_name, key, status, error.retry_after_seconds());
+                return;
+            }
+            if status == 429 || error.is_auth_failure() {
+                self.report_failure_with_retry_after(
+                    provider_name,
+                    key,
+                    status,
+                    error.retry_after_seconds(),
+                );
+            } else {
+                self.report_transient_failure(provider_name, key, status);
+            }
+        }
+
+    /// Restore persisted key metadata for a registered provider.
+    pub fn restore_provider_states(&self, provider_name: &str, states: &[KeyState]) {
+        if let Some(pool) = self.pools.get(provider_name) {
+            pool.restore_states(states);
+        }
+    }
+
+    /// Manually restore a key by provider and key fingerprint.
+    /// ㉔ KeyHub 转发:按渠道定位 pool 后递增该 key 的 in-flight。
+    pub fn bump_in_flight_by_key(
+        &self,
+        provider_name: &str,
+        key: &str,
+    ) -> Option<InFlightGuard> {
+        self.pools.get(provider_name)?.bump_in_flight_by_key(key)
+    }
+
+    pub fn restore_key(&self, provider_name: &str, key_id: &str) -> GatewayResult<KeyState> {
+        self.pools
+            .get(provider_name)
+            .ok_or_else(|| GatewayError::ProviderNotFound(provider_name.to_string()))?
+            .restore_key_by_id(key_id)
+    }
+
+    /// Return raw key material for a provider for internal rule sync.
+    /// ⑧ 懒探测主动版：枚举全部渠道中处于 Probing 态（冷却已到期、等真实请求
+    /// 验活的 key）的真键。被动等待=该 key 冷却结束后首个用户请求承担验证成本；
+    /// 主动探测=后台低频 1-token 请求提前验活，成功即 report_success 回 Available。
+    pub fn probing_real_keys_by_provider(&self) -> Vec<(String, Vec<String>)> {
+        self.pools
+            .iter()
+            .map(|entry| {
+                let keys = entry
+                    .value()
+                    .keys
+                    .read()
+                    .iter()
+                    .filter(|k| k.status == crate::models::KeyStatus::Probing)
+                    .map(|k| k.key.clone())
+                    .collect();
+                (entry.key().clone(), keys)
+            })
+            .collect()
+    }
+
+    pub fn provider_keys(&self, provider_name: &str) -> Vec<String> {
+        self.pools
+            .get(provider_name)
+            .map(|pool| pool.keys.read().iter().map(|key| key.key.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Return raw key material and per-key account metadata for internal rule sync.
+    pub fn provider_key_accounts(&self, provider_name: &str) -> Vec<(String, Option<String>)> {
+        self.pools
+            .get(provider_name)
+            .map(|pool| {
+                pool.keys
+                    .read()
+                    .iter()
+                    .map(|key| (key.key.clone(), key.account_id.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Return raw key material by stable fingerprint for explicit admin validation.
+    pub fn key_by_id(&self, provider_name: &str, key_id: &str) -> GatewayResult<String> {
+        self.pools
+            .get(provider_name)
+            .ok_or_else(|| GatewayError::ProviderNotFound(provider_name.to_string()))?
+            .keys
+            .read()
+            .iter()
+            .find(|key| key_fingerprint(&key.key) == key_id)
+            .map(|key| key.key.clone())
+            .ok_or_else(|| GatewayError::InvalidRequest(format!("Key id not found: {key_id}")))
+    }
+
+    /// Return full KeyState by stable fingerprint for admin key details.
+    pub fn key_state_by_id(&self, provider_name: &str, key_id: &str) -> GatewayResult<crate::models::KeyState> {
+        self.pools
+            .get(provider_name)
+            .ok_or_else(|| GatewayError::ProviderNotFound(provider_name.to_string()))?
+            .keys
+            .read()
+            .iter()
+            .find(|key| key_fingerprint(&key.key) == key_id)
+            .cloned()
+            .ok_or_else(|| GatewayError::InvalidRequest(format!("Key id not found: {key_id}")))
+    }
+
+    /// Return the discovered model inventory for one raw key.
+    pub fn models_for_key(&self, provider_name: &str, key: &str) -> Vec<String> {
+        self.pools
+            .get(provider_name)
+            .and_then(|pool| {
+                pool.keys
+                    .read()
+                    .iter()
+                    .find(|state| state.key == key)
+                    .map(|state| state.models.clone())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Return the discovered model inventory for one key fingerprint.
+    pub fn models_for_key_id(&self, provider_name: &str, key_id: &str) -> Vec<String> {
+        self.pools
+            .get(provider_name)
+            .and_then(|pool| {
+                pool.keys
+                    .read()
+                    .iter()
+                    .find(|state| key_fingerprint(&state.key) == key_id)
+                    .map(|state| state.models.clone())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Return models that are not currently known for any key under this
+    /// provider. Call this before `update_models()` to identify newly discovered
+    /// provider inventory that should default to disabled until explicitly
+    /// enabled by the user.
+    pub fn newly_discovered_provider_models(
+        &self,
+        provider_name: &str,
+        models: &[String],
+    ) -> Vec<String> {
+        let Some(pool) = self.pools.get(provider_name) else {
+            return Vec::new();
+        };
+        let keys = pool.keys.read();
+        let known: std::collections::HashSet<&str> = keys
+            .iter()
+            .flat_map(|state| state.models.iter().map(String::as_str))
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut newly_discovered = models
+            .iter()
+            .filter(|model| !model.trim().is_empty())
+            .filter(|model| !known.contains(model.as_str()))
+            .filter(|model| seen.insert((*model).clone()))
+            .cloned()
+            .collect::<Vec<_>>();
+        newly_discovered.sort();
+        newly_discovered
+    }
+
+    /// Apply discovered request limits for a key without touching config files.
+    pub fn apply_request_limits(
+        &self,
+        provider_name: &str,
+        key: &str,
+        rpm_limit: Option<u32>,
+        rpd_limit: Option<u32>,
+        source: &str,
+    ) -> bool {
+        self._apply_sync(provider_name, key, rpm_limit, rpd_limit, None, None, source)
+    }
+
+    /// Apply RPM, RPD, TPM, and TPD limits from an authoritative source (config or official API).
+    /// Returns true if any limit was updated.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_all_limits(
+        &self,
+        provider_name: &str,
+        key: &str,
+        rpm_limit: Option<u32>,
+        rpd_limit: Option<u32>,
+        tpm_limit: Option<u32>,
+        tpd_limit: Option<u32>,
+        source: &str,
+    ) -> bool {
+        self._apply_sync(
+            provider_name,
+            key,
+            rpm_limit,
+            rpd_limit,
+            tpm_limit,
+            tpd_limit,
+            source,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn _apply_sync(
+        &self,
+        provider_name: &str,
+        key: &str,
+        rpm_limit: Option<u32>,
+        rpd_limit: Option<u32>,
+        tpm_limit: Option<u32>,
+        tpd_limit: Option<u32>,
+        source: &str,
+    ) -> bool {
+        let Some(pool) = self.pools.get(provider_name) else {
+            return false;
+        };
+        // 一个「每分钟/每天请求数」窗口只对按固定边界重置的 provider 有意义。
+        // 对持续补充的 provider（token bucket）不存在这样的边界，装一个请求窗口
+        // 等于拿一个 provider 根本没有的限额去冻结 key。
+        //
+        // 但 provider 自己 API 报的限额是权威的，不受 regime 影响：只有从默认表
+        // 或 429 推导出来的限额才需要过 `local_window_meaningful` 这道门槛。
+        // 未列入表的 provider 默认 `local_window_meaningful = false`（fail-closed），
+        // 所以这里必须显式放行 `official_api`，否则官方限额会被静默丢掉。
+        let policy = crate::limit_policy::policy_for(provider_name);
+        let authoritative = source == "official_api";
+        let window_meaningful = policy.local_window_meaningful || authoritative;
+
+        let mut keys = pool.keys.write();
+        let Some(state) = keys.iter_mut().find(|state| state.key == key) else {
+            return false;
+        };
+        if let Some(limit) = rpm_limit
+            && window_meaningful
+        {
+            set_request_limit(
+                &mut state.rpm_limit,
+                &mut state.rpm_limit_source,
+                limit,
+                source,
+            );
+        }
+        if let Some(limit) = rpd_limit
+            && window_meaningful
+        {
+            set_request_limit(
+                &mut state.rpd_limit,
+                &mut state.rpd_limit_source,
+                limit,
+                source,
+            );
+        }
+        // Token limits — only apply if source is "official_api" (authoritative)
+        if let Some(limit) = tpm_limit
+            && (source == "official_api" || state.tpm_limit.is_none())
+        {
+            state.tpm_limit = Some(limit);
+        }
+        if let Some(limit) = tpd_limit
+            && (source == "official_api" || state.tpd_limit.is_none())
+        {
+            state.tpd_limit = Some(limit);
+        }
+        true
+    }
+
+    /// Get a snapshot of all key pools.
+    pub fn snapshot(&self) -> Vec<(String, Vec<KeyState>)> {
+        self.pools
+            .iter()
+            .map(|entry| {
+                let (name, pool) = (entry.key().clone(), entry.value().snapshot());
+                (name, pool)
+            })
+            .collect()
+    }
+
+    /// Get raw-key route candidates for internal model selection.
+    pub fn routing_candidate_infos(
+        &self,
+        allow_paid: bool,
+    ) -> Vec<(String, Vec<RouteKeyCandidate>)> {
+        self.pools
+            .iter()
+            .map(|entry| {
+                let provider_name = entry.key().clone();
+                let pool = entry.value();
+                let now = chrono::Utc::now().timestamp() as u64;
+                let cooldown_until = pool.provider_cooldown_until.load(Ordering::Relaxed);
+                if cooldown_until > 0 {
+                    if now < cooldown_until {
+                        return (provider_name, Vec::new());
+                    }
+                    pool.provider_cooldown_until.store(0, Ordering::Relaxed);
+                    pool.provider_fail_count.store(0, Ordering::Relaxed);
+                }
+
+                let mut keys = pool.keys.write();
+                pool.recover_expired(&mut keys);
+                for key in keys.iter_mut() {
+                    key.reset_rate_windows(now);
+                }
+                let candidates = keys
+                    .iter()
+                    .filter(|key| is_request_selectable(key, now))
+                    .filter(|key| allow_paid || key.tier == KeyTier::Free)
+                    .map(|key| RouteKeyCandidate {
+                        key: key.key.clone(),
+                        tier: key.tier,
+                        models: key.models.clone(),
+                        success_count: key.success_count,
+                        total_fail_count: key.total_fail_count,
+                        last_error_status: key.last_error_status,
+                        quota_headroom: key_quota_headroom(key, now),
+                        quota_capacity: key_request_capacity(key),
+                        usage_sort_key: key_usage_sort_key(key, now),
+                    })
+                    .collect();
+                (provider_name, candidates)
+            })
+            .collect()
+    }
+
+    /// Key candidates ordered by the configured routing strategy.
+    ///
+    /// `routing_candidate_infos` returns config order, which pins every request
+    /// to the first key. The adaptive router needs the same least-used /
+    /// round-robin ordering that `free_candidates` applies to the `/v1` path,
+    /// otherwise sibling keys are never used.
+    pub fn routing_candidate_infos_ordered(
+        &self,
+        allow_paid: bool,
+    ) -> Vec<(String, Vec<RouteKeyCandidate>)> {
+        let mut infos = self.routing_candidate_infos(allow_paid);
+        for (provider_name, keys) in infos.iter_mut() {
+            match self.routing.strategy {
+                RoutingStrategy::LeastRate | RoutingStrategy::LoadBalance => {
+                    keys.sort_by_key(|key| key.usage_sort_key);
+                }
+                RoutingStrategy::LeastFailed => {
+                    keys.sort_by_key(|key| {
+                        (
+                            key.usage_sort_key,
+                            key.total_fail_count.min(u32::MAX as u64) as u32,
+                        )
+                    });
+                }
+                RoutingStrategy::Priority | RoutingStrategy::Fallback => {}
+                // F4b（11-14 复盘 P3 补漏）：Scored 的池内排序不能只落在
+                // acquire_key——adaptive 候选生成走本函数，/v1 候选走
+                // free_candidates，两处的 Scored 空分支让候选顺序退回 config
+                // 顺序（实测 24h：config 第一把 key 独占 92% 流量，其余三把
+                // 饥饿）。与 F4 的 min_by 同一把 usage_sort_key，语义对齐。
+                RoutingStrategy::Scored => {
+                    keys.sort_by_key(|key| key.usage_sort_key);
+                }
+                RoutingStrategy::RoundRobin | RoutingStrategy::Conditional => {
+                    // 按池取偏移：共享计数器会让一次调用推进「池数」步，
+                    // 池数能被池大小整除时所有池都钉在同一把 key 上。
+                    if let Some(pool) = self.pools.get(provider_name.as_str()) {
+                        let shift = pool.next_rotation_shift(keys.len());
+                        keys.rotate_left(shift);
+                    }
+                }
+                RoutingStrategy::Random => {
+                    if keys.len() > 1 {
+                        let shift = rand::random::<usize>() % keys.len();
+                        keys.rotate_left(shift);
+                    }
+                }
+            }
+        }
+        infos
+    }
+
+    /// Check if a provider has any available keys.
+    pub fn has_available_keys(&self, provider_name: &str) -> bool {
+        self.available_count(provider_name) > 0
+    }
+
+    /// Get the exact number of currently available keys for a provider.
+    pub fn available_count(&self, provider_name: &str) -> usize {
+        self.pools
+            .get(provider_name)
+            .map(|pool| pool.available_count())
+            .unwrap_or(0)
+    }
+
+    /// 该 provider 配置的 key 总数（现算，不读 watcher 快照）。
+    ///
+    /// `/health` 的 `available_keys` 原本是 watcher 每 10 分钟写一次的快照，
+    /// 而 `total_keys` 是注册时的配置值。两者一起看会得到「1/1 healthy」这种
+    /// 假象，实际 key 已经 rate_limited。所以这里提供现算的入口。
+    pub fn total_count(&self, provider_name: &str) -> usize {
+        self.pools
+            .get(provider_name)
+            .map(|pool| pool.total_count())
+            .unwrap_or(0)
+    }
+
+    /// Summarize key status for diagnostics without exposing key material.
+    /// G1：某 provider 池的最早恢复秒数（min over key+provider 冷却）。
+    /// 无有效冷却时刻（如全部 Disabled）→ None。只读语义：与
+    /// `provider_key_status_summary` 同样先 recover 过期再取 min。
+    pub fn earliest_recovery_secs(&self, provider_name: &str) -> Option<u64> {
+        let pool = self.pools.get(provider_name)?;
+        let now = chrono::Utc::now().timestamp() as u64;
+        let mut keys = pool.keys.write();
+        pool.recover_expired(&mut keys);
+        let mut candidates: Vec<u64> = keys
+            .iter()
+            .filter_map(|k| k.cooldown_until)
+            .filter(|until| *until > now)
+            .collect();
+        let pcb = pool.provider_cooldown_until.load(Ordering::Relaxed);
+        if pcb > now {
+            candidates.push(pcb);
+        }
+        candidates
+            .iter()
+            .map(|until| (until - now).clamp(1, 3600))
+            .min()
+    }
+
+    pub fn provider_key_status_summary(&self, provider_name: &str) -> String {
+        self.pools
+            .get(provider_name)
+            .map(|pool| {
+                let now = chrono::Utc::now().timestamp() as u64;
+                let mut keys = pool.keys.write();
+                pool.recover_expired(&mut keys);
+                for key in keys.iter_mut() {
+                    key.reset_rate_windows(now);
+                }
+
+                let provider_cooldown_until =
+                    pool.provider_cooldown_until.load(Ordering::Relaxed);
+                let provider_cooldown_remaining = provider_cooldown_until.saturating_sub(now);
+                let mut available = 0usize;
+                let mut free_available = 0usize;
+                let mut free_probing = 0usize;
+                let mut free_cooldown = 0usize;
+                let mut free_rate_limited = 0usize;
+                let mut free_disabled = 0usize;
+                let mut paid_or_unknown = 0usize;
+
+                for key in keys.iter() {
+                    if key.status == KeyStatus::Available && !key.is_rate_limited(now) {
+                        available += 1;
+                    }
+                    if key.tier != KeyTier::Free {
+                        paid_or_unknown += 1;
+                        continue;
+                    }
+                    match key.status {
+                        KeyStatus::Available if !key.is_rate_limited(now) => free_available += 1,
+                        KeyStatus::Available => free_rate_limited += 1,
+                        KeyStatus::Probing => free_probing += 1,
+                        KeyStatus::Cooldown => free_cooldown += 1,
+                        KeyStatus::RateLimited => free_rate_limited += 1,
+                        KeyStatus::Disabled => free_disabled += 1,
+                    }
+                }
+
+                format!(
+                    "available={}, free_available={}, free_probing={}, free_cooldown={}, free_rate_limited={}, free_disabled={}, paid_or_unknown={}, provider_cooldown_remaining_s={}",
+                    available,
+                    free_available,
+                    free_probing,
+                    free_cooldown,
+                    free_rate_limited,
+                    free_disabled,
+                    paid_or_unknown,
+                    provider_cooldown_remaining
+                )
+            })
+            .unwrap_or_else(|| "provider_not_registered".to_string())
+    }
+
+    pub fn discovery_keys(&self, provider_name: &str) -> Vec<(String, KeyTier)> {
+        self.pools
+            .get(provider_name)
+            .map(|pool| {
+                let now = chrono::Utc::now().timestamp() as u64;
+                let mut keys = pool.keys.write();
+                pool.recover_expired(&mut keys);
+                for key in keys.iter_mut() {
+                    key.reset_rate_windows(now);
+                }
+                keys.iter()
+                    .filter(|key| key.status == KeyStatus::Available && !key.is_rate_limited(now))
+                    .map(|key| (key.key.clone(), key.tier))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn model_probe_keys(&self, provider_name: &str) -> Vec<(String, KeyTier)> {
+        self.pools
+            .get(provider_name)
+            .map(|pool| {
+                let now = chrono::Utc::now().timestamp() as u64;
+                let mut keys = pool.keys.write();
+                pool.recover_expired(&mut keys);
+                for key in keys.iter_mut() {
+                    key.reset_rate_windows(now);
+                }
+                keys.iter()
+                    .filter(|key| {
+                        (key.status == KeyStatus::Available && !key.is_rate_limited(now))
+                            || key.status == KeyStatus::Disabled
+                            || key.status == KeyStatus::Probing
+                    })
+                    .map(|key| (key.key.clone(), key.tier))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn key_status(&self, provider_name: &str, key: &str) -> Option<KeyStatus> {
+            self.pools.get(provider_name).and_then(|pool| {
+                pool.keys
+                    .read()
+                    .iter()
+                    .find(|state| state.key == key)
+                    .map(|state| state.status)
+            })
+        }
+
+        /// Get the account_id associated with a key (for Cloudflare Workers AI).
+        pub fn key_account_id(&self, provider_name: &str, key: &str) -> Option<String> {
+            self.pools.get(provider_name).and_then(|pool| {
+                pool.keys
+                    .read()
+                    .iter()
+                    .find(|state| state.key == key)
+                    .and_then(|state| state.account_id.clone())
+            })
+        }
+
+        pub fn update_models(&self, provider_name: &str, key: &str, mut models: Vec<String>) {
+        models.sort();
+        models.dedup();
+        if let Some(pool) = self.pools.get(provider_name) {
+            let mut keys = pool.keys.write();
+            if let Some(state) = keys.iter_mut().find(|state| state.key == key) {
+                let now = chrono::Utc::now().timestamp();
+                state.models = models;
+                state.models_updated_at = Some(now);
+                state.models_last_error.clear();
+                // ⚠️ 绝对不要在这里根据「模型发现成功」把 Disabled 恢复成 Available。
+                //
+                // 旧实现（should_recover_disabled）在拿到非空模型列表时就把 status
+                // 改回 Available，且不清 availability_reason，导致 UI 出现两个假状态：
+                //   ① 401 auth_failed 的 key 显示成「正常 / 鉴权失败」自相矛盾；
+                //   ② /admin/models/available 把该 key 计入 available_keys，
+                //      该模型被虚报成「可用」，实际请求必然 401。
+                //
+                // 为什么这不是小事：上游 /models 目录接口不校验 key 也能返回 200，
+                // 所以「模型发现成功」≠「鉴权成功」。Disabled 的恢复只能由真实请求
+                // 成功（report_success / report_reserved_success）或显式 restore 触发，
+                // 与 update_keys 里「401 的 auth_failed 保持不动」的语义一致。
+                // 不要为了「看起来好看」把这段加回来。
+            }
+        }
+    }
+
+    pub fn record_model_error(&self, provider_name: &str, key: &str, error: &str) {
+        if let Some(pool) = self.pools.get(provider_name) {
+            let mut keys = pool.keys.write();
+            if let Some(state) = keys.iter_mut().find(|state| state.key == key) {
+                state.models_last_error = error.to_string();
+            }
+        }
+    }
+
+    pub fn free_candidates(
+        &self,
+        provider_name: &str,
+        model: &str,
+        agent_name: Option<&str>,
+    ) -> Vec<String> {
+        let mut candidates = self.free_candidate_infos(provider_name, model);
+        match self.routing.strategy {
+            RoutingStrategy::LeastRate => {
+                candidates.sort_by_key(|candidate| candidate.usage_sort_key);
+            }
+            RoutingStrategy::LeastFailed => {
+                candidates.sort_by_key(|candidate| {
+                    (
+                        candidate.fail_count,
+                        candidate.usage_sort_key,
+                        candidate.total_fail_count.min(u32::MAX as u64) as u32,
+                    )
+                });
+            }
+            RoutingStrategy::Priority => {}
+            // F4b（11-14 复盘 P3 补漏）：同 routing_candidate_infos_ordered——
+            // Scored 只定渠道起点，池内 key 顺序按 usage_sort_key（容量惩罚/
+            // 日耗/分钟耗/fail_count/total_fail），消灭「config 第一把独占流量」。
+            RoutingStrategy::Scored => {
+                candidates.sort_by_key(|candidate| candidate.usage_sort_key);
+            }
+            RoutingStrategy::RoundRobin => {
+                // 按池取偏移：同一个 provider 的多个 key 各自轮转，
+                // 不与其它 provider 的计数器互相推进。
+                if let Some(pool) = self.pools.get(provider_name) {
+                    let shift = pool.next_rotation_shift(candidates.len());
+                    candidates.rotate_left(shift);
+                }
+            }
+            RoutingStrategy::Random => {
+                if candidates.len() > 1 {
+                    let shift = rand::random::<usize>() % candidates.len();
+                    candidates.rotate_left(shift);
+                }
+            }
+            RoutingStrategy::LoadBalance => {
+                candidates.sort_by_key(|candidate| candidate.usage_sort_key);
+            }
+            RoutingStrategy::Fallback => {
+                // No sorting for fallback - use priority order
+            }
+            RoutingStrategy::Conditional => {
+                // 按池取偏移：同一个 provider 的多个 key 各自轮转，
+                // 不与其它 provider 的计数器互相推进。
+                if let Some(pool) = self.pools.get(provider_name) {
+                    let shift = pool.next_rotation_shift(candidates.len());
+                    candidates.rotate_left(shift);
+                }
+            }
+        }
+        let mut result: Vec<String> = candidates
+            .into_iter()
+            .map(|candidate| candidate.key)
+            .collect();
+
+        // Agent-aware key distribution: rotate the candidate list so
+        // different agents start at different keys. This prevents
+        // Agent A from exhausting a single key and affecting others.
+        if result.len() > 1
+            && let Some(agent) = agent_name.filter(|a| !a.is_empty())
+        {
+            let hash: u32 = agent.bytes().fold(0u32, |a, b| a.wrapping_add(b as u32));
+            let shift = (hash as usize) % result.len();
+            result.rotate_left(shift);
+        }
+
+        result
+    }
+
+    /// 跨模型 fallback 的放宽候选：返回该 provider 所有仍处限流冷却的免费 key。
+    /// 冷却证据针对主模型（如模型饱和 429），不应阻塞备选模型；仍排除
+    /// Disabled 等死 key。正常路径用 free_candidates（严格遵守限流）。
+    pub fn rate_limited_keys_for_model(&self, provider_name: &str) -> Vec<String> {
+        self.pools
+            .get(provider_name)
+            .map(|pool| {
+                let keys = pool.keys.read();
+                keys.iter()
+                    .filter(|k| k.tier == KeyTier::Free && k.status == KeyStatus::RateLimited)
+                    .map(|k| k.key.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Normalize a model id for equivalence matching: lowercase, drop any
+    /// `:suffix` (pricing/serving variant such as `:free`) and all
+    /// non-alphanumeric characters.
+    ///
+    /// This is purely a comparison helper — it knows nothing about specific
+    /// models, only about how providers spell them differently.
+    fn normalize_model_id(model: &str) -> String {
+        let base = match model.rfind(':') {
+            Some(position) => &model[..position],
+            None => model,
+        };
+        base.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    }
+
+    /// The final path segment of a model id (`vendor/model` -> `model`).
+    fn model_id_leaf(model: &str) -> &str {
+        model.rsplit('/').next().unwrap_or(model)
+    }
+
+    /// Resolve the exact name under which `requested` is published by
+    /// `provider_name`, using that provider's most recently discovered
+    /// inventory (kept fresh by the model watcher).
+    ///
+    /// No model name is hardcoded: every candidate spelling is derived from
+    /// `requested` and matched against the refreshed inventory, so a request
+    /// for `vendor/model:free` can be served by a provider that publishes
+    /// `model`. Returns `None` when the provider does not currently publish an
+    /// equivalent model, which lets the router *skip* that provider instead of
+    /// asking it for a name it does not know.
+    pub fn resolve_model_for_provider(
+        &self,
+        provider_name: &str,
+        requested: &str,
+    ) -> Option<String> {
+        let pool = self.pools.get(provider_name)?;
+        let keys = pool.keys.read();
+        let mut published: Vec<String> = Vec::new();
+        for key in keys.iter() {
+            for name in key.models.iter() {
+                if !published.contains(name) {
+                    published.push(name.clone());
+                }
+            }
+        }
+        let matched = Self::match_published_model(provider_name, requested, &published);
+        if matched.is_some() {
+            return matched;
+        }
+
+        // The catalogue must not veto a model the operator released. Two cases:
+        //
+        // * the provider published nothing at all — the inventory was never fetched,
+        //   or the provider is unreachable — so there is no evidence to veto with;
+        // * the operator released this model for this provider, which is an explicit
+        //   instruction to try it, and providers do register models they omit from
+        //   their catalogue (OpenCode serves chat models its own public list does not
+        //   carry).
+        //
+        // Without this, a released model could not be served by a provider whose
+        // inventory merely failed to list it, and the request died as `no_keys`
+        // with nothing on the provider to blame.
+        let released_here = {
+            let allowlist = crate::model_allowlist::allowlist();
+            allowlist.is_enabled() && allowlist.permits_on(requested, provider_name)
+        };
+        if published.is_empty() || released_here {
+            return Some(requested.to_string());
+        }
+        None
+    }
+
+    /// Pick the name a provider publishes that best matches `requested`.
+    ///
+    /// Pure and inventory-driven: nothing about specific models is hardcoded —
+    /// every candidate spelling is derived from `requested` and compared
+    /// against the provider's refreshed inventory.
+    pub(super) fn match_published_model(
+        provider_name: &str,
+        requested: &str,
+        published: &[String],
+    ) -> Option<String> {
+        // Exact spellings derived from the request, most specific first.
+        let leaf = Self::model_id_leaf(requested);
+        let mut exact_candidates = vec![requested.to_string()];
+        if leaf != requested {
+            exact_candidates.push(leaf.to_string());
+        }
+        exact_candidates.push(format!("{provider_name}/{requested}"));
+
+        for candidate in &exact_candidates {
+            if published.iter().any(|name| name == candidate) {
+                return Some(candidate.clone());
+            }
+        }
+
+        // Normalized equivalence, so `vendor/model:free` can match a provider
+        // publishing `model`. Prefer the shortest published name: that is the
+        // bare id most providers accept.
+        let wanted_full = Self::normalize_model_id(requested);
+        let wanted_leaf = Self::normalize_model_id(leaf);
+
+        let mut best: Option<&String> = None;
+        for name in published {
+            let name_full = Self::normalize_model_id(name);
+            let name_leaf = Self::normalize_model_id(Self::model_id_leaf(name));
+            let matches = (!wanted_full.is_empty() && name_full == wanted_full)
+                || (!wanted_leaf.is_empty() && name_leaf == wanted_leaf);
+            if !matches {
+                continue;
+            }
+            match best {
+                Some(current) if current.len() <= name.len() => {}
+                _ => best = Some(name),
+            }
+        }
+
+        best.cloned()
+    }
+
+    /// Which providers have at least one available free key that lists `model`
+    /// in its discovered model inventory. Used by the router to pick the
+    /// fallback provider that can actually serve a model.
+    pub fn providers_serving_model(&self, model: &str) -> Vec<String> {
+        let mut result = Vec::new();
+        for entry in self.pools.iter() {
+            let provider = entry.key().clone();
+            let pool = entry.value();
+            let keys = pool.keys.read();
+            // ⑰修订（审查轮2）：目录判定不看 key 瞬时状态——冷却/Probing 是
+            // 运行时态，chat 层选 key 时会处理；这里只回答「该渠道目录里
+            // 有没有这个免费模型」。原 Available 条件会在主 key 429 冷却时
+            // 把同渠道备选模型连坐挡掉（serving=[] → 备选 404）。
+            let serves = keys.iter().any(|key| {
+                key.tier == KeyTier::Free
+                    && key.status != crate::models::KeyStatus::Disabled
+                    && key.models.iter().any(|m| m == model)
+            });
+            if serves {
+                result.push(provider);
+            }
+        }
+        result
+    }
+
+    /// Whether any key of `provider` lists `model` in its discovered
+    /// inventory, ignoring key availability/cooldown state.
+    /// Used for request-path diagnostics only.
+    /// 渠道是否注册了至少一把密钥(0 key 渠道是厂商前缀路由的死胡同:
+    /// 拆给它必然失败,且裸名会让真正发布厂商全名的渠道匹配不上——见 resolve_raw)。
+    pub fn provider_has_registered_keys(&self, provider_name: &str) -> bool {
+        self.pools
+            .get(provider_name)
+            .map(|pool| !pool.keys.read().is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn provider_lists_model(&self, provider_name: &str, model: &str) -> bool {
+        self.pools
+            .get(provider_name)
+            .map(|pool| {
+                let keys = pool.keys.read();
+                keys.iter().any(|key| key.models.iter().any(|m| m == model))
+            })
+            .unwrap_or(false)
+    }
+
+    /// Providers that list `model` in any key's discovered inventory,
+    /// ignoring key availability/cooldown state. Used for request-path
+    /// diagnostics only (distinguishing model_not_found from no_keys).
+    pub fn providers_listing_model(&self, model: &str) -> Vec<String> {
+        self.pools
+            .iter()
+            .filter(|entry| {
+                let keys = entry.value().keys.read();
+                keys.iter().any(|key| key.models.iter().any(|m| m == model))
+            })
+            .map(|entry| entry.key().clone())
+            .collect()
+    }
+
+    /// Providers that list this model on a **free** key.
+    ///
+    /// The free tier is all this gateway serves, so a model that appears only on
+    /// paid/unclassified keys is not short of capacity — it cannot be served at all,
+    /// and the caller should be told it is a paid model rather than being sent looking
+    /// for a key shortage.
+    pub fn free_providers_listing_model(&self, model: &str) -> Vec<String> {
+        self.pools
+            .iter()
+            .filter(|entry| {
+                let keys = entry.value().keys.read();
+                keys.iter().any(|key| {
+                    key.tier == KeyTier::Free && key.models.iter().any(|m| m == model)
+                })
+            })
+            .map(|entry| entry.key().clone())
+            .collect()
+    }
+
+    /// Whether `provider` failed its last model lookup on **every** free key.
+    ///
+    /// Returns the recorded discovery error, so an empty candidate list can be reported as
+    /// "provider unreachable" rather than "no keys". A key that holds an inventory proves
+    /// the provider is reachable, and a key that was never probed (no error recorded) is
+    /// not evidence of failure — silence must not be read as a fault.
+    pub fn provider_lookup_failure(&self, provider_name: &str) -> Option<String> {
+        let pool = self.pools.get(provider_name)?;
+        let keys = pool.keys.read();
+        let free: Vec<_> = keys
+            .iter()
+            .filter(|key| key.tier == KeyTier::Free)
+            .collect();
+        if free.is_empty() {
+            return None;
+        }
+        let mut last_error = None;
+        for key in free {
+            if !key.models.is_empty() {
+                return None;
+            }
+            let error = key.models_last_error.trim();
+            if error.is_empty() {
+                return None;
+            }
+            last_error = Some(error.to_string());
+        }
+        last_error
+    }
+
+    /// ⑰修订（fail-closed）：任一渠道的 Free key「从未成功拉到目录且留下
+    /// lookup 错误」→ 渠道不可达。resolve 在「目录无渠道含该模型」时先查
+    /// 这个，保住 ProviderUnreachable 语义（否则 4b 删除后 404 会吞掉诊断）。
+    pub fn any_provider_lookup_failure(&self) -> Option<String> {
+        for entry in self.pools.iter() {
+            if let Some(error) = self.provider_lookup_failure(entry.key()) {
+                return Some(format!("{} (last model lookup failed: {error})", entry.key()));
+            }
+        }
+        None
+    }
+
+    /// ㉑ 控制台禁用/启用某把 key（按指纹）。改内存 KeyState.status 并返回
+/// 改后状态；持久化由调用方负责（PersistedState.disabled_keys）。
+pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool) -> Option<KeyState> {
+    let pool = self.pools.get(provider)?;
+    let mut keys = pool.keys.write();
+    for k in keys.iter_mut() {
+        // 按注册时烘焙的 key_id（稳定指纹）匹配——pool 内存里的 key 值可能
+        // 已被 snapshot 掩码，直接对掩码求指纹会错位。
+        if k.key_id == fingerprint {
+            if disabled {
+                k.status = KeyStatus::Disabled;
+                k.availability_reason = Some("operator_disabled".to_string());
+            } else if k.status == KeyStatus::Disabled {
+                k.status = KeyStatus::Available;
+                k.availability_reason = None;
+            }
+            return Some(k.clone());
+        }
+    }
+    None
+}
+
+/// Whether any key anywhere has discovered inventory loaded.
+    /// Guards diagnostics from claiming model_not_found before discovery ran.
+    pub fn any_inventory_loaded(&self) -> bool {
+        self.pools.iter().any(|entry| {
+            let keys = entry.value().keys.read();
+            keys.iter().any(|key| !key.models.is_empty())
+        })
+    }
+
+    /// Candidate info for one provider/model, in config order. Ordering is the
+    /// caller's job — `free_candidates` is the strategy-aware entry point.
+    pub fn free_candidate_infos(&self, provider_name: &str, model: &str) -> Vec<FreeKeyCandidate> {
+        self.pools
+            .get(provider_name)
+            .map(|pool| {
+                // Provider-level cooldown check
+                let now = chrono::Utc::now().timestamp() as u64;
+                let cooldown_until = pool.provider_cooldown_until.load(Ordering::Relaxed);
+                if cooldown_until > 0 {
+                    if now < cooldown_until {
+                        tracing::debug!(
+                            provider = %provider_name,
+                            "Provider in cooldown, skipping candidate selection"
+                        );
+                        return vec![];
+                    }
+                    // Expired cooldown — reset
+                    pool.provider_cooldown_until.store(0, Ordering::Relaxed);
+                    pool.provider_fail_count.store(0, Ordering::Relaxed);
+                }
+
+                let mut keys = pool.keys.write();
+                pool.recover_expired(&mut keys);
+                // Reset rate windows for all keys
+                for k in keys.iter_mut() {
+                    k.reset_rate_windows(now);
+                }
+                // The inventory may not veto a model the operator released, and a key
+                // that has discovered nothing yet is not evidence against the model
+                // either. Requiring the inventory to list the model made a released
+                // model unresolvable until a refresh happened to include it, which is
+                // how a request could die as `no_keys` with healthy keys sitting right
+                // there.
+                let released_here = {
+                    let allowlist = crate::model_allowlist::allowlist();
+                    allowlist.is_enabled() && allowlist.permits_on(model, provider_name)
+                };
+                keys.iter()
+                    .filter(|key| {
+                        key.tier == KeyTier::Free
+                            && is_request_selectable(key, now)
+                            && (key.models.iter().any(|candidate| candidate == model)
+                                || key.models.is_empty()
+                                || released_here)
+                    })
+                    .map(|key| FreeKeyCandidate {
+                        key: key.key.clone(),
+                        usage_sort_key: key_usage_sort_key_for_selection(key, now),
+                        fail_count: key.fail_count,
+                        total_fail_count: key.total_fail_count,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn free_provider_candidate_infos(&self, provider_name: &str) -> Vec<FreeKeyCandidate> {
+        self.pools
+            .get(provider_name)
+            .map(|pool| {
+                // Provider-level cooldown check
+                let now = chrono::Utc::now().timestamp() as u64;
+                let cooldown_until = pool.provider_cooldown_until.load(Ordering::Relaxed);
+                if cooldown_until > 0 {
+                    if now < cooldown_until {
+                        tracing::debug!(
+                            provider = %provider_name,
+                            "Provider in cooldown, skipping provider-level candidate selection"
+                        );
+                        return vec![];
+                    }
+                    pool.provider_cooldown_until.store(0, Ordering::Relaxed);
+                    pool.provider_fail_count.store(0, Ordering::Relaxed);
+                }
+
+                let mut keys = pool.keys.write();
+                pool.recover_expired(&mut keys);
+                for key in keys.iter_mut() {
+                    key.reset_rate_windows(now);
+                }
+                keys.iter()
+                    .filter(|key| key.tier == KeyTier::Free && is_request_selectable(key, now))
+                    .map(|key| FreeKeyCandidate {
+                        key: key.key.clone(),
+                        usage_sort_key: key_usage_sort_key_for_selection(key, now),
+                        fail_count: key.fail_count,
+                        total_fail_count: key.total_fail_count,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Get any available free key from a provider, ignoring model inventory.
+    /// Used for emergency cross-provider fallback when model-specific
+    /// candidates are exhausted or unreachable.
+    pub fn any_free_key(&self, provider_name: &str) -> Option<String> {
+        self.pools.get(provider_name).and_then(|pool| {
+            // Provider-level cooldown check
+            let now = chrono::Utc::now().timestamp() as u64;
+            let cooldown_until = pool.provider_cooldown_until.load(Ordering::Relaxed);
+            if cooldown_until > 0 {
+                if now < cooldown_until {
+                    tracing::debug!(
+                        provider = %provider_name,
+                        "Provider in cooldown, any_free_key returns None"
+                    );
+                    return None;
+                }
+                // Expired cooldown — reset
+                pool.provider_cooldown_until.store(0, Ordering::Relaxed);
+                pool.provider_fail_count.store(0, Ordering::Relaxed);
+            }
+
+            let mut keys = pool.keys.write();
+            pool.recover_expired(&mut keys);
+            for k in keys.iter_mut() {
+                k.reset_rate_windows(now);
+            }
+            keys.iter()
+                .find(|k| {
+                    k.tier == KeyTier::Free
+                        && k.status == KeyStatus::Available
+                        && !k.is_rate_limited(now)
+                })
+                .map(|k| k.key.clone())
+        })
+    }
+
+    /// Get an available paid key that can serve the requested model.
+    /// Used only for last-resort paid escalation after free keys are exhausted.
+    pub fn paid_candidate_for_model(&self, provider_name: &str, model: &str) -> Option<String> {
+        self.pools.get(provider_name).and_then(|pool| {
+            // Provider-level cooldown check
+            let now = chrono::Utc::now().timestamp() as u64;
+            let cooldown_until = pool.provider_cooldown_until.load(Ordering::Relaxed);
+            if cooldown_until > 0 {
+                if now < cooldown_until {
+                    tracing::debug!(
+                        provider = %provider_name,
+                        "Provider in cooldown, paid_candidate_for_model returns None"
+                    );
+                    return None;
+                }
+                pool.provider_cooldown_until.store(0, Ordering::Relaxed);
+                pool.provider_fail_count.store(0, Ordering::Relaxed);
+            }
+
+            let mut keys = pool.keys.write();
+            pool.recover_expired(&mut keys);
+            for k in keys.iter_mut() {
+                k.reset_rate_windows(now);
+            }
+            keys.iter()
+                .find(|k| {
+                    // Same rule as the free path: an unreleased model must not be
+                    // reached through paid escalation, but an empty or unlisted
+                    // inventory must not block one the operator released.
+                    let released_here = {
+                        let allowlist = crate::model_allowlist::allowlist();
+                        allowlist.is_enabled() && allowlist.permits_on(model, provider_name)
+                    };
+                    k.tier == KeyTier::Paid
+                        && k.status == KeyStatus::Available
+                        && !k.is_rate_limited(now)
+                        && (k.models.iter().any(|candidate| candidate == model)
+                            || k.models.is_empty()
+                            || released_here)
+                })
+                .map(|k| k.key.clone())
+        })
+    }
+
+    /// Lightweight summary of free key model counts per provider.
+    /// Uses read-only snapshot — no write locks, no side effects.
+    /// Returns e.g. "nvidia=42, github=15"
+    pub fn free_model_summary(&self) -> String {
+        let mut counts: Vec<(String, usize)> = self
+            .pools
+            .iter()
+            .map(|pool| {
+                let provider = pool.key().clone();
+                let model_count: usize = pool
+                    .value()
+                    .snapshot()
+                    .iter()
+                    .filter(|k| k.tier == KeyTier::Free && k.status == KeyStatus::Available)
+                    .map(|k| k.models.len())
+                    .sum();
+                (provider, model_count)
+            })
+            .filter(|(_, c)| *c > 0)
+            .collect();
+        counts.sort_by_key(|b| std::cmp::Reverse(b.1));
+        counts
+            .into_iter()
+            .map(|(p, c)| format!("{p}={c}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub fn available_free_models(&self) -> Vec<(String, String)> {
+        let mut models = Vec::new();
+        let now = chrono::Utc::now().timestamp() as u64;
+        for pool in self.pools.iter() {
+            let provider = pool.key().clone();
+            let mut keys = pool.value().keys.write();
+            pool.value().recover_expired(&mut keys);
+            for k in keys.iter_mut() {
+                k.reset_rate_windows(now);
+            }
+            for key in keys.iter().filter(|key| {
+                key.tier == KeyTier::Free
+                    && key.status == KeyStatus::Available
+                    && !key.is_rate_limited(now)
+            }) {
+                models.extend(
+                    key.models
+                        .iter()
+                        .cloned()
+                        .map(|model| (provider.clone(), model)),
+                );
+            }
+        }
+        models.sort();
+        models.dedup();
+        models
+    }
+
+    /// Return models observed on configured free-tier keys, regardless of
+    /// temporary rate-limit/cooldown state.
+    ///
+    /// This is intentionally different from `available_free_models()`: the
+    /// latter is appropriate for routing, while public model catalogs for
+    /// Hermes/OpenClaw must not make an already-approved free model disappear
+    /// just because every free key is temporarily cooling down. The caller is
+    /// still responsible for applying the manually maintained disabled-model
+    /// allowlist.
+    pub fn known_free_models(&self) -> Vec<(String, String)> {
+        let mut models = Vec::new();
+        for (provider, keys) in self.snapshot() {
+            for key in keys
+                .into_iter()
+                .filter(|key| key.tier == KeyTier::Free && key.status != KeyStatus::Disabled)
+            {
+                models.extend(
+                    key.models
+                        .into_iter()
+                        .map(|model| (provider.clone(), model)),
+                );
+            }
+        }
+        models.sort();
+        models.dedup();
+        models
+    }
+}
+
