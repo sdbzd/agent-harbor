@@ -478,8 +478,10 @@ impl KeyPool {
         }
 
         // Any success resets provider-level failure tracking
-        self.provider_fail_count.store(0, Ordering::Relaxed);
-        self.provider_cooldown_until.store(0, Ordering::Relaxed);
+        if self.provider_cooldown_until.load(Ordering::Relaxed) <= now {
+            self.provider_fail_count.store(0, Ordering::Relaxed);
+            self.provider_cooldown_until.store(0, Ordering::Relaxed);
+        }
     }
 
     /// Reserve one request against RPM/RPD before sending it upstream.
@@ -489,6 +491,7 @@ impl KeyPool {
     pub fn reserve_key(&self, key: &str) -> bool {
         let mut keys = self.keys.write();
         let now = chrono::Utc::now().timestamp() as u64;
+        if self.provider_cooldown_until.load(Ordering::Relaxed) > now { return false; }
         self.recover_expired(&mut keys);
         let Some(k) = keys.iter_mut().find(|k| k.key == key) else {
             return false;
@@ -525,6 +528,7 @@ impl KeyPool {
     pub fn reserve_key_with_tokens(&self, key: &str, estimate: u64) -> Option<InFlightGuard> {
         let mut keys = self.keys.write();
         let now = chrono::Utc::now().timestamp() as u64;
+        if self.provider_cooldown_until.load(Ordering::Relaxed) > now { return None; }
         self.recover_expired(&mut keys);
         let k = keys.iter_mut().find(|k| k.key == key)?;
         k.reset_rate_windows(now);
@@ -722,8 +726,10 @@ impl KeyPool {
             }
         }
 
-        self.provider_fail_count.store(0, Ordering::Relaxed);
-        self.provider_cooldown_until.store(0, Ordering::Relaxed);
+        if self.provider_cooldown_until.load(Ordering::Relaxed) <= now {
+            self.provider_fail_count.store(0, Ordering::Relaxed);
+            self.provider_cooldown_until.store(0, Ordering::Relaxed);
+        }
     }
 
     /// Add token consumption to the TPM/TPD windows without touching the key
@@ -755,6 +761,22 @@ impl KeyPool {
         }
     }
 
+    /// An already-disabled key must never be returned to rotation by a late
+    /// request failure. Keep stronger cooldown decisions until they expire.
+    fn preserve_key_state(k: &mut KeyState, now: u64, status: u16) -> bool {
+        if k.status == KeyStatus::Disabled
+            || (matches!(k.status, KeyStatus::Cooldown | KeyStatus::RateLimited)
+                && k.cooldown_until.is_some_and(|until| until > now))
+        {
+            k.total_fail_count = k.total_fail_count.saturating_add(1);
+            // Do not overwrite the error/reason associated with the stronger state.
+            tracing::debug!(key_id = %key_fingerprint(&k.key), http_status = status,
+                stage = "late_outcome", "Preserved stronger key state");
+            return true;
+        }
+        false
+    }
+
     /// Report a failure for a key, handling automatic status transitions.
     pub fn report_failure(&self, key: &str, http_status: u16) {
         self.report_failure_with_retry_after(key, http_status, None);
@@ -765,6 +787,7 @@ impl KeyPool {
         let mut keys = self.keys.write();
         let now = chrono::Utc::now().timestamp() as u64;
         if let Some(k) = keys.iter_mut().find(|k| k.key == key) {
+            if Self::preserve_key_state(k, now, http_status) { return; }
             self.record_general_failure(k, http_status, now);
         }
         self.record_provider_failure(keys.len() as u64, now);
@@ -789,6 +812,7 @@ impl KeyPool {
         let now = chrono::Utc::now().timestamp() as u64;
         let threshold = self.routing.quality_threshold.max(1);
         if let Some(k) = keys.iter_mut().find(|k| k.key == key) {
+            if Self::preserve_key_state(k, now, 200) { return; }
             k.last_error_at = Some(now);
             k.last_error_status = Some(200);
             k.fail_count = k.fail_count.saturating_add(1);
@@ -840,6 +864,7 @@ impl KeyPool {
         let mut keys = self.keys.write();
         let now = chrono::Utc::now().timestamp() as u64;
         if let Some(k) = keys.iter_mut().find(|k| k.key == key) {
+            if Self::preserve_key_state(k, now, http_status) { return; }
             k.last_error_at = Some(now);
             k.last_error_status = Some(http_status);
             k.fail_count = k.fail_count.saturating_add(1);
@@ -883,6 +908,7 @@ impl KeyPool {
         let mut keys = self.keys.write();
         let now = chrono::Utc::now().timestamp() as u64;
         if let Some(k) = keys.iter_mut().find(|k| k.key == key) {
+            if Self::preserve_key_state(k, now, http_status) { return; }
             let cooldown_s = retry_after_seconds
                 .filter(|seconds| *seconds > 0)
                 .unwrap_or(REAL_MODEL_RECOVERY_COOLDOWN_S);
@@ -939,6 +965,11 @@ impl KeyPool {
         let mut keys = self.keys.write();
         let now = chrono::Utc::now().timestamp() as u64;
         if let Some(k) = keys.iter_mut().find(|k| k.key == key) {
+            if k.status == KeyStatus::Disabled {
+                Self::preserve_key_state(k, now, http_status);
+                return;
+            }
+            if !matches!(http_status, 401 | 403 | 429) && Self::preserve_key_state(k, now, http_status) { return; }
             k.last_error_at = Some(now);
             k.last_error_status = Some(http_status);
             match http_status {
@@ -1008,8 +1039,13 @@ impl KeyPool {
                             "recovery mode applied from provider rules"
                         );
                     }
+                    let proposed = now.saturating_add(cooldown_s);
+                    if k.cooldown_until.is_some_and(|until| until > proposed) {
+                        k.total_fail_count = k.total_fail_count.saturating_add(1);
+                        return;
+                    }
                     k.status = KeyStatus::RateLimited;
-                    k.cooldown_until = Some(now.saturating_add(cooldown_s));
+                    k.cooldown_until = Some(proposed);
                     k.cooldown_source = Some(cooldown_source.into());
                     k.next_probe_at = k.cooldown_until;
                     k.availability_reason = Some("rate_limited".to_string());
@@ -1052,9 +1088,10 @@ impl KeyPool {
             let mut keys = self.keys.write();
             let now = chrono::Utc::now().timestamp() as u64;
             if let Some(k) = keys.iter_mut().find(|k| k.key == key) {
-                k.last_error_at = Some(now);
-                k.last_error_status = Some(http_status);
-                k.status = KeyStatus::RateLimited;
+                if k.status == KeyStatus::Disabled {
+                    Self::preserve_key_state(k, now, http_status);
+                    return 3600;
+                }
 
                 // Determine cooldown: upstream Retry-After > provider reset boundary > 1h fallback
                 let cooldown_s = if let Some(ra) = retry_after_seconds {
@@ -1065,7 +1102,15 @@ impl KeyPool {
                     3600 // 1h fallback for undisclosed providers (not 24h)
                 };
 
-                k.cooldown_until = Some(now.saturating_add(cooldown_s));
+                let proposed = now.saturating_add(cooldown_s);
+                if let Some(until) = k.cooldown_until.filter(|until| *until > proposed) {
+                    k.total_fail_count = k.total_fail_count.saturating_add(1);
+                    return until.saturating_sub(now);
+                }
+                k.last_error_at = Some(now);
+                k.last_error_status = Some(http_status);
+                k.status = KeyStatus::RateLimited;
+                k.cooldown_until = Some(proposed);
                 k.cooldown_source = Some(if retry_after_seconds.is_some() {
                     "upstream_retry_after"
                 } else if crate::limit_policy::policy_for(&self.provider_name).reset_boundary_utc.is_some() {
@@ -1476,5 +1521,46 @@ mod state_precedence_tests {
         assert_eq!(snapshot[0].tpm_limit, Some(100));
         assert_eq!(snapshot[0].tpd_limit, Some(1000));
         assert_eq!(snapshot[0].tpm_limit_source.as_deref(), Some("config"));
+    }
+}
+
+#[cfg(test)]
+mod late_outcome_tests {
+    use super::*;
+
+    #[test]
+    fn late_errors_do_not_reactivate_disabled_key() {
+        let pool = KeyPool::new("test", vec![KeyConfig::from("dummy")], RoutingConfig::default());
+        pool.report_failure("dummy", 401);
+        pool.report_failure_with_retry_after("dummy", 429, Some(10));
+        pool.force_transient_cooldown("dummy", 504, "late_stream_error");
+        pool.report_quota_exhausted("dummy", 429, Some(60));
+        pool.report_quality_failure("dummy", "late_quality");
+        let key = &pool.snapshot()[0];
+        assert_eq!(key.status, KeyStatus::Disabled);
+        assert_eq!(key.availability_reason.as_deref(), Some("auth_failed"));
+        assert!(pool.reserve_key_guard("dummy").is_none());
+    }
+
+    #[test]
+    fn shorter_late_limit_cannot_reduce_existing_cooldown() {
+        let pool = KeyPool::new("test", vec![KeyConfig::from("dummy")], RoutingConfig::default());
+        pool.report_failure_with_retry_after("dummy", 429, Some(600));
+        let before = pool.snapshot()[0].cooldown_until;
+        pool.report_failure_with_retry_after("dummy", 429, Some(5));
+        pool.force_transient_cooldown("dummy", 504, "late");
+        assert_eq!(pool.snapshot()[0].cooldown_until, before);
+    }
+
+    #[test]
+    fn late_success_preserves_active_provider_cooldown_and_admission_rechecks_it() {
+        let pool = KeyPool::new("test", vec![KeyConfig::from("dummy")], RoutingConfig::default());
+        let lease = pool.reserve_key_guard("dummy").unwrap();
+        let until = chrono::Utc::now().timestamp() as u64 + 600;
+        pool.provider_cooldown_until.store(until, Ordering::Relaxed);
+        pool.report_reserved_success("dummy", Some(3), Some(2));
+        drop(lease);
+        assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), until);
+        assert!(pool.reserve_key_with_tokens("dummy", 1).is_none());
     }
 }
