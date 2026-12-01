@@ -532,8 +532,14 @@ impl KeyPool {
         let projected = outstanding.saturating_add(estimate);
         let minute = u64::from(k.tpm_prompt_count).saturating_add(u64::from(k.tpm_completion_count)).saturating_add(projected);
         let day = u64::from(k.tpd_prompt_count).saturating_add(u64::from(k.tpd_completion_count)).saturating_add(projected);
-        if k.tpm_limit.is_some_and(|limit| minute > u64::from(limit))
-            || k.tpd_limit.is_some_and(|limit| day > u64::from(limit)) {
+        // A caller without a token estimate is not permission to dispatch
+        // into a fully reserved window. Keep its estimate unknown (zero)
+        // but reject admission when no headroom remains.
+        let exceeds = |used: u64, limit: u32| {
+            used > u64::from(limit) || (estimate == 0 && used == u64::from(limit))
+        };
+        if k.tpm_limit.is_some_and(|limit| exceeds(minute, limit))
+            || k.tpd_limit.is_some_and(|limit| exceeds(day, limit)) {
             tracing::info!(provider = %self.provider_name, key_id, stage = "token_reservation_rejected",
                 estimated_tokens = estimate, outstanding_tokens = outstanding, tpm_limit = ?k.tpm_limit,
                 tpd_limit = ?k.tpd_limit, "Estimated request would exceed configured/observed token cap");
@@ -1376,6 +1382,51 @@ mod token_reservation_tests {
         drop(next);
         assert_eq!(pool.pending_tokens_for_key_id(&id), 0);
     }
+    #[test]
+    fn full_pending_window_blocks_unestimated_dispatch() {
+        let mut pool = KeyPool::new("test", vec![KeyConfig::from("test-key")], RoutingConfig::default());
+        pool.max_key_concurrency = 10;
+        pool.keys.write()[0].tpd_limit = Some(100);
+        let pending = pool.reserve_key_with_tokens("test-key", 100).unwrap();
+        assert!(pool.reserve_key_guard("test-key").is_none());
+        assert_eq!(pool.snapshot()[0].rpd_count, 1);
+        drop(pending);
+        assert!(pool.reserve_key_guard("test-key").is_some());
+    }
+
+    #[test]
+    fn simultaneous_requests_cannot_oversubscribe_known_daily_cap() {
+        use std::sync::{Arc, Barrier};
+        let mut pool = KeyPool::new("test", vec![KeyConfig::from("test-key")], RoutingConfig::default());
+        pool.max_key_concurrency = 16;
+        pool.keys.write()[0].tpd_limit = Some(100);
+        let start = Arc::new(Barrier::new(9));
+        let admitted = Arc::new(Barrier::new(9));
+        let release = Arc::new(Barrier::new(9));
+        std::thread::scope(|scope| {
+            let pool_ref = &pool;
+            for _ in 0..8 {
+                let (start, admitted, release) = (start.clone(), admitted.clone(), release.clone());
+                scope.spawn(move || {
+                    start.wait();
+                    let guard = pool_ref.reserve_key_with_tokens("test-key", 30);
+                    admitted.wait();
+                    release.wait();
+                    drop(guard);
+                });
+            }
+            start.wait();
+            admitted.wait();
+            let pending = pool.pending_tokens_for_key_id(&key_fingerprint("test-key"));
+            let count = pool.snapshot()[0].in_flight.load(Ordering::Relaxed);
+            release.wait();
+            assert_eq!(pending, 90);
+            assert_eq!(count, 3);
+        });
+        assert_eq!(pool.pending_tokens_for_key_id(&key_fingerprint("test-key")), 0);
+        assert_eq!(pool.snapshot()[0].in_flight.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn unknown_caps_do_not_manufacture_token_limits() {
         let pool = KeyPool::new("test", vec![KeyConfig::from("test-key")], RoutingConfig::default());
