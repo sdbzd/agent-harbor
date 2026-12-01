@@ -19,6 +19,7 @@ exe = Path(sys.argv[1]).resolve()
 
 class MockUpstream(BaseHTTPRequestHandler):
     dispatched_models = []
+    tool_sizes = []
     models = ("mock-model", "paid-model", "unconfirmed-model")
 
     def log_message(self, *args):
@@ -38,6 +39,9 @@ class MockUpstream(BaseHTTPRequestHandler):
         params = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.dispatched_models.append(params["model"])
         prompt = params.get("messages", [{}])[0].get("content")
+        if prompt == "compression-replay":
+            tool_text = next(m["content"] for m in params["messages"] if m["role"] == "tool")
+            self.tool_sizes.append(len(tool_text))
         if prompt == "timeout-headers":
             time.sleep(3)
             return
@@ -166,6 +170,34 @@ providers:
                 assert b"data: [DONE]" not in response, response
                 assert MockUpstream.dispatched_models[seen:] == ["mock-model"]
                 print("Interrupted fallback stream surfaced to client with one upstream dispatch")
+
+                # Send the same local tool transcript with compression off and on.
+                transcript = "completed step successfully\n" * 256
+                replay = {"model": "mock-model", "messages": [
+                    {"role": "user", "content": "compression-replay"},
+                    {"role": "assistant", "content": None, "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "run", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": transcript},
+                ]}
+                config = root / "config.yaml"
+                baseline = config.read_text(encoding="utf-8")
+                # Python serves as a deterministic RTK stand-in on both CI platforms.
+                (root / "log").write_text('print("summary")', encoding="utf-8")
+                for enabled in (False, True):
+                    if enabled:
+                        config.write_text(baseline + "\ncontext_compression:\n  enabled: true\n"
+                            + "  min_message_tokens: 1\n  command: " + json.dumps(sys.executable) + "\n",
+                            encoding="utf-8")
+                        code, result = request("/admin/hot-reload/reload", {})
+                        assert code == 200 and json.loads(result)["success"], result
+                    started = time.monotonic()
+                    code, result = request("/v1/chat/completions", replay)
+                    assert code == 200 and json.loads(result)["choices"][0]["message"]["content"] == "ok", result
+                    print("Local compression replay", enabled, "elapsed_ms", round(1000 * (time.monotonic() - started)))
+                assert MockUpstream.tool_sizes == [len(transcript), len("summary")], MockUpstream.tool_sizes
+                config.write_text(baseline, encoding="utf-8")
+                code, result = request("/admin/hot-reload/reload", {})
+                assert code == 200 and json.loads(result)["success"], result
 
                 def model_usage(db):
                     return db.execute("""

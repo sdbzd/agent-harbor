@@ -1233,10 +1233,12 @@ impl crate::Router {
         request: &ChatCompletionRequest,
         budget: &crate::router::core::AttemptBudget,
     ) -> GatewayResult<ChatCompletionRequest> {
+        let started = Instant::now();
         tokio::time::timeout_at(budget.deadline(), self.compress_context_if_enabled(request))
             .await
             .map_err(|_| {
                 tracing::warn!(request_id = ?request.request_id, stage = "context_compression_deadline",
+                    requested_model = %request.model, elapsed_ms = started.elapsed().as_millis() as u64,
                     "Request deadline reached during context compression");
                 budget.error()
             })
@@ -1247,7 +1249,13 @@ impl crate::Router {
         request: &ChatCompletionRequest,
     ) -> ChatCompletionRequest {
         let cfg = &self.config.load().context_compression;
+        let has_tool = request.messages.iter().any(|message| message.role == "tool");
         if !cfg.enabled {
+            if has_tool {
+                tracing::info!(request_id = ?request.request_id, requested_model = %request.model,
+                    stage = "rtk_request", outcome = "disabled", saved_chars = 0, elapsed_ms = 0,
+                    "Tool context forwarded");
+            }
             return request.clone();
         }
         let started = std::time::Instant::now();
@@ -1269,14 +1277,16 @@ impl crate::Router {
                 }
             }
         }
-        if attempted > 0 {
+        if has_tool {
             tracing::info!(
                 request_id = ?request.request_id,
                 stage = "rtk_request",
                 attempts = attempted,
                 blocks = replaced,
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                process_metrics = %crate::context_compression::metrics_snapshot(),
+                requested_model = %request.model,
+                outcome = if replaced > 0 { "compressed" } else if attempted > 0 { "unchanged" } else { "ineligible" },
+                saved_chars = before.saturating_sub(after),
                 before_chars = before,
                 after_chars = after,
                 saved_pct = (100.0 * (before - after) as f64 / before.max(1) as f64) as u32,
