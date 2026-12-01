@@ -169,6 +169,8 @@ pub(crate) fn relay_sse(
     let keepalive = std::time::Duration::from_secs(state.config.load().server.sse_keepalive.max(1));
     tokio::spawn(async move {
         let mut stream = stream;
+        let relay_started = std::time::Instant::now();
+        let mut terminal_seen = false;
         let mut sent_data = false;
         let mut total_chunks: u64 = 0;
         let send_timeout = std::time::Duration::from_secs(30);
@@ -178,7 +180,7 @@ pub(crate) fn relay_sse(
         loop {
             let result = tokio::select! {
                 _ = tx.closed() => {
-                    tracing::debug!(request_id = %req_id, "Downstream disconnected");
+                    tracing::info!(request_id = %req_id, stage = "relay_end", outcome = "downstream_cancelled", chunks = total_chunks, elapsed_ms = relay_started.elapsed().as_millis() as u64, "Stream relay ended");
                     return;
                 }
                 result = stream.next() => result,
@@ -186,6 +188,7 @@ pub(crate) fn relay_sse(
                     // Router streams yield complete events; never split event bytes.
                     if !matches!(tokio::time::timeout(send_timeout,
                         tx.send(Ok(Bytes::from_static(b": keep-alive\n\n")))).await, Ok(Ok(()))) {
+                        tracing::info!(request_id = %req_id, stage = "relay_end", outcome = "downstream_unavailable", chunks = total_chunks, elapsed_ms = relay_started.elapsed().as_millis() as u64, "Stream relay ended during heartbeat");
                         return;
                     }
                     continue;
@@ -194,15 +197,16 @@ pub(crate) fn relay_sse(
             match result {
                 Some(Ok(bytes)) => {
                     sent_data = true;
+                    terminal_seen |= bytes.as_ref() == b"data: [DONE]\n\n";
                     total_chunks += 1;
                     if !matches!(tokio::time::timeout(send_timeout, tx.send(Ok(bytes))).await, Ok(Ok(()))) {
-                        tracing::debug!(request_id = %req_id, "Downstream closed or too slow");
+                        tracing::info!(request_id = %req_id, stage = "relay_end", outcome = "downstream_unavailable", chunks = total_chunks, elapsed_ms = relay_started.elapsed().as_millis() as u64, "Stream relay ended");
                         return;
                     }
                 }
                 Some(Err(e)) => {
                     error_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    tracing::error!(request_id = %req_id, error = %sanitize_error(&e.to_string()), "Stream error");
+                    tracing::error!(request_id = %req_id, stage = "relay_end", outcome = "upstream_error", error_kind = e.category(), chunks = total_chunks, elapsed_ms = relay_started.elapsed().as_millis() as u64, "Stream error");
                     let error_body = serde_json::json!({"error": {
                         "message": sanitize_error(&e.to_string()),
                         "type": e.category(), "param": null, "code": "stream_error"
@@ -216,13 +220,14 @@ pub(crate) fn relay_sse(
             }
         }
         if !sent_data {
+            tracing::warn!(request_id = %req_id, stage = "relay_end", outcome = "empty", elapsed_ms = relay_started.elapsed().as_millis() as u64, "Stream relay ended");
             error_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let _ = tokio::time::timeout(send_timeout, tx.send(Ok(Bytes::from_static(
                 b"data: {\"error\":{\"message\":\"Empty response from provider\",\"type\":\"upstream_error\",\"code\":\"empty_stream\"}}\n\n"
             )))).await;
             return;
         }
-        tracing::debug!(request_id = %req_id, chunks = total_chunks, "Stream completed");
+        tracing::info!(request_id = %req_id, stage = "relay_end", outcome = if terminal_seen { "terminal_forwarded" } else { "eof_without_marker" }, chunks = total_chunks, elapsed_ms = relay_started.elapsed().as_millis() as u64, "Stream relay ended");
     });
 
     let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));

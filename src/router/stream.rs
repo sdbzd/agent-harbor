@@ -34,6 +34,8 @@ pub(super) enum OpenedStream {
         first: Bytes,
         candidate: StreamCandidate,
         in_flight_guard: crate::keyhub::InFlightGuard,
+        probe_permits: (crate::circuit_breaker::ProbePermit, crate::circuit_breaker::ProbePermit),
+        attempt_started: std::time::Instant,
     },
     /// Every candidate failed.
     Failed(GatewayError),
@@ -65,7 +67,9 @@ pub(super) async fn open_failover_stream(
 ) -> OpenedStream {
     let mut last_error: Option<GatewayError> = None;
 
+    let mut failed_deployments = std::collections::HashSet::new();
     for candidate in candidates {
+        if failed_deployments.contains(&candidate.provider_cb_key) { continue; }
         let provider = match providers.get(&candidate.provider_name) {
             Some(p) => p,
             None => continue,
@@ -86,9 +90,8 @@ pub(super) async fn open_failover_stream(
         // Re-check circuit breakers at attempt time.
         let provider_cb = cb_registry.get_or_create(&candidate.provider_cb_key);
         let key_cb = cb_registry.get_or_create(&candidate.key_cb_key);
-        if !provider_cb.check().0 || !key_cb.check().0 {
-            continue;
-        }
+        let Some(provider_probe) = provider_cb.acquire() else { continue; };
+        let Some(key_probe) = key_cb.acquire() else { continue; };
 
         let Some(in_flight_guard) = keyhub.reserve_key_guard(&candidate.provider_name, &candidate.api_key) else {
             continue;
@@ -97,9 +100,15 @@ pub(super) async fn open_failover_stream(
         let mut attempt_request = request.clone();
         attempt_request.model = model_for_provider;
 
-        let result = provider
-            .chat_stream(&candidate.api_key, attempt_request)
-            .await;
+        let attempt_started = std::time::Instant::now();
+        tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
+            key_id = %crate::keyhub::key_fingerprint(&candidate.api_key), attempt_index = candidate.attempt_index,
+            stage = "attempt_start", "Dispatch upstream stream");
+        let result = match tokio::time::timeout(FIRST_CHUNK_TIMEOUT,
+            provider.chat_stream(&candidate.api_key, attempt_request)).await {
+            Ok(result) => result,
+            Err(_) => Err(GatewayError::Timeout("upstream stream open timed out".into())),
+        };
 
         let mut stream = match result {
             Ok(stream) => crate::providers::sse::normalize_with_policy(
@@ -150,12 +159,24 @@ pub(super) async fn open_failover_stream(
                 }
 
                 if blocks_sibling_candidates_for_request(&candidate.provider_name, &error) {
-                    return OpenedStream::Failed(error);
+                    failed_deployments.insert(candidate.provider_cb_key.clone());
+                    last_error = Some(error);
+                    continue;
                 }
                 if is_request_size_error(&error) {
                     return OpenedStream::Failed(error);
                 }
 
+                let kind = classify_error(error.http_status(), &reqwest::header::HeaderMap::new(), &error.to_string());
+                let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::Timeout
+                    | crate::error_classifier::ErrorKind::ConnectionError
+                    | crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
+                    | crate::error_classifier::ErrorKind::ServerError);
+                if stop_siblings { failed_deployments.insert(candidate.provider_cb_key.clone()); }
+                tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
+                    key_id = %crate::keyhub::key_fingerprint(&candidate.api_key), attempt_index = candidate.attempt_index,
+                    stage = "attempt_end", outcome = "error", error_kind = ?kind, stop_siblings,
+                    elapsed_ms = attempt_started.elapsed().as_millis() as u64, "Upstream stream attempt ended before commit");
                 last_error = Some(error);
                 continue;
             }
@@ -164,7 +185,7 @@ pub(super) async fn open_failover_stream(
         // Probe the first chunk before committing to this candidate.
         // Bounded by FIRST_CHUNK_TIMEOUT: a hung upstream must not stall the
         // whole request — it fails over to the next candidate instead.
-        let first_chunk = tokio::time::timeout(FIRST_CHUNK_TIMEOUT, stream.next()).await;
+        let first_chunk = tokio::time::timeout(FIRST_CHUNK_TIMEOUT.saturating_sub(attempt_started.elapsed()), stream.next()).await;
         match first_chunk {
             Ok(Some(Ok(first))) => {
                 // Healthy first chunk: commit. 请求/成功记账**不在首 chunk**——
@@ -172,11 +193,17 @@ pub(super) async fn open_failover_stream(
                 // loop 收尾分支）并带上末 chunk 的 usage token 数；注释原称
                 // 「转发 loop 会记」但该调用从未落地（流式账本 token/请求缺失）。
                 // 首 chunk 后流死 → record_stream_failure 记 failed，不双记。
+                tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
+                    key_id = %crate::keyhub::key_fingerprint(&candidate.api_key), attempt_index = candidate.attempt_index,
+                    stage = "stream_commit", first_event_ms = attempt_started.elapsed().as_millis() as u64,
+                    "First usable upstream event");
                 return OpenedStream::Healthy {
                     stream,
                     first,
                     candidate: candidate.clone(),
                     in_flight_guard,
+                    probe_permits: (provider_probe, key_probe),
+                    attempt_started,
                 };
             }
             Ok(Some(Err(error))) => {
@@ -188,11 +215,23 @@ pub(super) async fn open_failover_stream(
                     &candidate.provider_name, &candidate.api_key, &candidate.model, request_id, &error,
                 );
                 if blocks_sibling_candidates_for_request(&candidate.provider_name, &error) {
-                    return OpenedStream::Failed(error);
+                    failed_deployments.insert(candidate.provider_cb_key.clone());
+                    last_error = Some(error);
+                    continue;
                 }
                 if is_request_size_error(&error) {
                     return OpenedStream::Failed(error);
                 }
+                let kind = classify_error(error.http_status(), &reqwest::header::HeaderMap::new(), &error.to_string());
+                let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::Timeout
+                    | crate::error_classifier::ErrorKind::ConnectionError
+                    | crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
+                    | crate::error_classifier::ErrorKind::ServerError);
+                if stop_siblings { failed_deployments.insert(candidate.provider_cb_key.clone()); }
+                tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
+                    key_id = %crate::keyhub::key_fingerprint(&candidate.api_key), attempt_index = candidate.attempt_index,
+                    stage = "attempt_end", outcome = "error", error_kind = ?kind, stop_siblings,
+                    elapsed_ms = attempt_started.elapsed().as_millis() as u64, "Upstream stream attempt ended before commit");
                 last_error = Some(error);
                 continue;
             }
@@ -207,6 +246,16 @@ pub(super) async fn open_failover_stream(
                     &candidate.provider_cb_key, &candidate.key_cb_key,
                     &candidate.provider_name, &candidate.api_key, &candidate.model, request_id, &error,
                 );
+                let kind = classify_error(error.http_status(), &reqwest::header::HeaderMap::new(), &error.to_string());
+                let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::Timeout
+                    | crate::error_classifier::ErrorKind::ConnectionError
+                    | crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
+                    | crate::error_classifier::ErrorKind::ServerError);
+                if stop_siblings { failed_deployments.insert(candidate.provider_cb_key.clone()); }
+                tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
+                    key_id = %crate::keyhub::key_fingerprint(&candidate.api_key), attempt_index = candidate.attempt_index,
+                    stage = "attempt_end", outcome = "error", error_kind = ?kind, stop_siblings,
+                    elapsed_ms = attempt_started.elapsed().as_millis() as u64, "Upstream stream attempt ended before commit");
                 last_error = Some(error);
                 continue;
             }
@@ -225,6 +274,16 @@ pub(super) async fn open_failover_stream(
                 );
                 // A timeout does not indicate the request itself is oversized;
                 // keep trying the remaining candidates.
+                let kind = classify_error(error.http_status(), &reqwest::header::HeaderMap::new(), &error.to_string());
+                let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::Timeout
+                    | crate::error_classifier::ErrorKind::ConnectionError
+                    | crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
+                    | crate::error_classifier::ErrorKind::ServerError);
+                if stop_siblings { failed_deployments.insert(candidate.provider_cb_key.clone()); }
+                tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
+                    key_id = %crate::keyhub::key_fingerprint(&candidate.api_key), attempt_index = candidate.attempt_index,
+                    stage = "attempt_end", outcome = "error", error_kind = ?kind, stop_siblings,
+                    elapsed_ms = attempt_started.elapsed().as_millis() as u64, "Upstream stream attempt ended before commit");
                 last_error = Some(error);
                 continue;
             }

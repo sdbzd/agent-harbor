@@ -61,3 +61,17 @@ on restore while counters remain intact. The console distinguishes local
 eligibility from a subsequent successful response. Regression tests added;
 full validation pending on the new revision. Existing legacy response-header
 caps and provider-specific quota scope reconciliation remain to be reviewed.
+
+### Log-driven routing improvements
+
+Ordinary chat uses read-only candidate screening and scoped half-open permits
+for actual dispatches. Network/timeout/shared/server failures skip sibling
+keys for that provider+model within the current candidate traversal, not a
+permanent provider ban. Stream open and first usable event share a 30-second
+candidate budget. Pre-commit upstream errors permit model fallback; builder
+errors do not. New INFO logs include attempt_start, stream_commit, attempt_end,
+and relay_end, with key fingerprints, timings, outcome and observed usage.
+Relay outcome means the event was queued, not acknowledged by the client.
+CI and real workload replay are required. Adaptive admission, global
+cross-model deadlines, stale outcome epochs and model-concurrency semantics
+remain separate release gates.

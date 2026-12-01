@@ -302,7 +302,11 @@ impl GatewayError {
             | Self::ProviderUnreachable(_)
             | Self::CircuitOpen { .. }
             | Self::Timeout(_)
-            | Self::ModelNotFound(_) => true,
+            | Self::ModelNotFound(_)
+            | Self::AllProvidersFailed
+            | Self::RateLimited
+            | Self::UpstreamError(_) => true,
+            Self::Reqwest(e) => !e.is_builder(),
             Self::HttpError { status, .. } => (400..=599).contains(status),
             _ => false,
         }
@@ -372,7 +376,6 @@ impl GatewayError {
                     None | Some(reqwest::StatusCode::REQUEST_TIMEOUT)
                 ) && e.to_string().to_lowercase().contains("cancel")
                     || e.to_string().to_lowercase().contains("operation was cancelled")
-                    || e.is_request()
             }
             Self::Io(e) => matches!(
                 e.kind(),

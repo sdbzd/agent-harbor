@@ -100,13 +100,65 @@ pub struct CircuitBreaker {
     /// `last_failure_time + config.timeout_seconds`.
     open_until: AtomicU64,
     half_open_requests: AtomicU32,
+    probe_epoch: AtomicU64,
     /// ⑧ 最近一次放行半开探测的时刻（Unix 秒）：活锁自救的窗口基准
     last_probe_at: AtomicU64,
     config: CircuitBreakerConfig,
     name: String, // For logging
 }
 
+/// Scoped permit for an actual dispatch. Candidate enumeration never acquires one.
+pub(crate) struct ProbePermit {
+    breaker: Arc<CircuitBreaker>,
+    epoch: Option<u64>,
+}
+
+impl Drop for ProbePermit {
+    fn drop(&mut self) {
+        if let Some(epoch) = self.epoch {
+            let state = self.breaker.state.write();
+            if *state == CircuitState::HalfOpen && self.breaker.probe_epoch.load(Ordering::Relaxed) == epoch {
+                let _ = self.breaker.half_open_requests.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
+            }
+        }
+    }
+}
+
 impl CircuitBreaker {
+    /// Read-only eligibility, including an expired open circuit.
+    pub(crate) fn peek(&self) -> (bool, CircuitState) {
+        let state = *self.state.read();
+        let allowed = match state {
+            CircuitState::Closed => true,
+            CircuitState::Open => chrono::Utc::now().timestamp() as u64 >= self.open_deadline(),
+            CircuitState::HalfOpen => self.half_open_requests.load(Ordering::Relaxed) < self.config.half_open_max_requests.max(1),
+        };
+        (allowed, state)
+    }
+
+    /// Acquire a bounded probe slot only for an actual attempt. Drop releases
+    /// cancelled, rejected and completed probes without a timeout-based eviction.
+    pub(crate) fn acquire(self: &Arc<Self>) -> Option<ProbePermit> {
+        let mut state = self.state.write();
+        if *state == CircuitState::Open {
+            let now = chrono::Utc::now().timestamp() as u64;
+            if now < self.open_deadline() { return None; }
+            *state = CircuitState::HalfOpen;
+            self.probe_epoch.fetch_add(1, Ordering::Relaxed);
+            self.half_open_requests.store(0, Ordering::Relaxed);
+            self.success_count.store(0, Ordering::Relaxed);
+            tracing::info!(circuit = %self.name, stage = "probe_admission", "Circuit breaker transitioned to half-open");
+        }
+        let epoch = if *state == CircuitState::HalfOpen {
+            if self.half_open_requests.load(Ordering::Relaxed) >= self.config.half_open_max_requests.max(1) {
+                return None;
+            }
+            self.half_open_requests.fetch_add(1, Ordering::Relaxed);
+            Some(self.probe_epoch.load(Ordering::Relaxed))
+        } else { None };
+        Some(ProbePermit { breaker: self.clone(), epoch })
+    }
+
     pub fn new(name: impl Into<String>, config: CircuitBreakerConfig) -> Self {
         Self {
             state: Arc::new(parking_lot::RwLock::new(CircuitState::Closed)),
@@ -115,6 +167,7 @@ impl CircuitBreaker {
             last_failure_time: AtomicU64::new(0),
             open_until: AtomicU64::new(0),
             half_open_requests: AtomicU32::new(0),
+            probe_epoch: AtomicU64::new(0),
             last_probe_at: AtomicU64::new(0),
             config,
             name: name.into(),
@@ -166,6 +219,7 @@ impl CircuitBreaker {
                     let mut state_write = self.state.write();
                     if *state_write == CircuitState::Open {
                         *state_write = CircuitState::HalfOpen;
+                        self.probe_epoch.fetch_add(1, Ordering::Relaxed);
                         self.half_open_requests.store(0, Ordering::Relaxed);
                         self.success_count.store(0, Ordering::Relaxed);
                         tracing::info!(circuit = %self.name, "Circuit breaker transitioned to half-open");
@@ -724,5 +778,22 @@ mod tests {
             ErrorKind::RequestInvalid.failure_scope(),
             FailureScope::None
         );
+    }
+}
+#[cfg(test)]
+mod scoped_probe_tests {
+    use super::*;
+    #[test]
+    fn peek_is_read_only_and_cancelled_probe_releases_slot() {
+        let cb = Arc::new(CircuitBreaker::new("probe", CircuitBreakerConfig {
+            timeout_seconds: 0, half_open_max_requests: 1, ..Default::default()
+        }));
+        cb.force_open();
+        for _ in 0..20 { assert!(cb.peek().0); }
+        assert_eq!(cb.state(), CircuitState::Open);
+        let permit = cb.acquire().unwrap();
+        assert!(cb.acquire().is_none());
+        drop(permit);
+        assert!(cb.acquire().is_some());
     }
 }

@@ -215,7 +215,7 @@ impl crate::Router {
             // Check circuit breaker for this provider
             let cb_key = format!("{}::{}", provider_name, route.model);
             let circuit_breaker = self.circuit_breaker_registry.get_or_create(&cb_key);
-            let (allowed, cb_state) = circuit_breaker.check();
+            let (allowed, cb_state) = circuit_breaker.peek();
             if !allowed {
                 tracing::debug!(provider = %provider_name, model = %route.model, state = %cb_state, "Circuit breaker open, skipping provider");
                 blocked_circuits.push((cb_key.clone(), circuit_breaker.cooldown_remaining_secs()));
@@ -293,13 +293,15 @@ impl crate::Router {
                     crate::keyhub::key_fingerprint(&api_key)
                 );
                 let key_circuit_breaker = self.circuit_breaker_registry.get_or_create(&key_cb_key);
-                let (allowed, cb_state) = key_circuit_breaker.check();
+                let (allowed, cb_state) = key_circuit_breaker.peek();
                 if !allowed {
                     tracing::debug!(provider = %provider_name, model = %route.model, key = %crate::keyhub::mask_key(&api_key), state = %cb_state, "Key circuit breaker open, skipping key");
                     blocked_circuits.push((key_cb_key.clone(), key_circuit_breaker.cooldown_remaining_secs()));
                     continue;
                 }
 
+                let Some(_provider_probe) = circuit_breaker.acquire() else { continue; };
+                let Some(_key_probe) = key_circuit_breaker.acquire() else { continue; };
                 // Reserve the key
                 let Some(_in_flight_guard) = self.keyhub.reserve_key_guard(provider_name, &api_key) else {
                     // F2（11-14 复盘）：预留失败同样落哨兵行——账本可还原完整候选链。
@@ -390,6 +392,10 @@ impl crate::Router {
                             attempt_index > 0 || key_idx > 0,
                         );
 
+                        tracing::info!(request_id = %request_id, provider = %provider_name, model = %route.model,
+                            key_id = %crate::keyhub::key_fingerprint(&api_key), stage = "attempt_end", outcome = "success",
+                            elapsed_ms = started.elapsed().as_millis() as u64, prompt_tokens = ?usage_prompt,
+                            completion_tokens = ?usage_completion, tokens_reported = usage_reported, "Upstream nonstream attempt ended");
                         return Ok(response);
                     }
                     Err(error) => {
@@ -488,7 +494,15 @@ impl crate::Router {
                             &error,
                         );
 
+                        let stop_siblings = matches!(error_kind,
+                            crate::error_classifier::ErrorKind::Timeout | crate::error_classifier::ErrorKind::ConnectionError
+                            | crate::error_classifier::ErrorKind::UpstreamSharedRateLimit | crate::error_classifier::ErrorKind::ServerError);
+                        tracing::info!(request_id = %request_id, provider = %provider_name, model = %route.model,
+                            key_id = %crate::keyhub::key_fingerprint(&api_key), stage = "attempt_end", outcome = "error",
+                            error_kind = ?error_kind, elapsed_ms = started.elapsed().as_millis() as u64, stop_siblings,
+                            "Upstream nonstream attempt ended");
                         last_error = Some(error);
+                        if stop_siblings { break; }
                     }
                 }
             }
@@ -670,7 +684,7 @@ impl crate::Router {
         for (attempt_index, provider_name) in provider_chain.iter().enumerate() {
             let provider_cb_key = format!("{}::{}", provider_name, route.model);
             let provider_cb = self.circuit_breaker_registry.get_or_create(&provider_cb_key);
-            if !provider_cb.check().0 {
+            if !provider_cb.peek().0 {
                 let remaining = provider_cb.cooldown_remaining_secs();
                 tracing::debug!(
                     provider = %provider_name,
@@ -740,7 +754,7 @@ impl crate::Router {
                     crate::keyhub::key_fingerprint(&api_key)
                 );
                 let key_cb = self.circuit_breaker_registry.get_or_create(&key_cb_key);
-                if !key_cb.check().0 {
+                if !key_cb.peek().0 {
                     let remaining = key_cb.cooldown_remaining_secs();
                     tracing::debug!(
                         provider = %provider_name,
@@ -814,6 +828,8 @@ impl crate::Router {
                 first,
                 candidate,
                 in_flight_guard,
+                probe_permits,
+                attempt_started,
             } => {
                 // Context needed to record mid-stream failures.
                 let keyhub = self.keyhub.clone();
@@ -833,6 +849,7 @@ impl crate::Router {
 
                 let wrapped = async_stream::stream! {
                     let _in_flight_guard = in_flight_guard;
+                    let _probe_permits = probe_permits;
                     // First chunk was already validated by open_failover_stream.
                     // A1（2026-11-16）：同时开始累积可见输出文本——上游没回 usage 时，
                     // 用「prompt 估算 + 累计文本估算」补记账（此前流式 token 约 97% 缺账）。
@@ -893,6 +910,10 @@ impl crate::Router {
                                 yield Ok(bytes)
                             }
                             Err(error) => {
+                                tracing::info!(request_id = %request_id, provider = %provider_name, model = %route_model,
+                                    key_id = %crate::keyhub::key_fingerprint(&api_key), stage = "attempt_end", outcome = "error",
+                                    elapsed_ms = attempt_started.elapsed().as_millis() as u64, error_kind = error.category(),
+                                    "Upstream stream ended with error");
                                 // A failed stream may still consume upstream tokens.
                                 keyhub.add_stream_token_usage(
                                     &provider_name, &api_key,
@@ -979,6 +1000,11 @@ impl crate::Router {
                         None,
                         attempt_index > 0,
                     );
+                    tracing::info!(request_id = %request_id, provider = %provider_name, model = %route_model,
+                        key_id = %crate::keyhub::key_fingerprint(&api_key), stage = "attempt_end", outcome = "success",
+                        elapsed_ms = attempt_started.elapsed().as_millis() as u64, prompt_tokens = ?usage_final.0,
+                        completion_tokens = ?usage_final.1, tokens_reported = last_usage.0.is_some() && last_usage.1.is_some(),
+                        "Upstream stream completed");
                     yield Ok(bytes::Bytes::from_static(b"data: [DONE]\n\n"));
                 };
 
