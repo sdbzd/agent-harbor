@@ -51,3 +51,13 @@ Generation from runtime migrations passed [CI 46598442879](https://github.com/sd
 The new read-only verification of the checked-in binaries against current
 migrations and artifact packaging are pending CI. Live databases and sidecars
 remain excluded from Git; the templates must not be opened as live state.
+
+### Quota evidence hardening
+
+The generic HTTP header parser accepts only explicitly named units/windows.
+Ambiguous headers require a verified provider-specific mapping. A 429 or
+Retry-After alone never establishes RPM/RPD. Old runtime_429 caps are discarded
+on restore while counters remain intact. The console distinguishes local
+eligibility from a subsequent successful response. Regression tests added;
+full validation pending on the new revision. Existing legacy response-header
+caps and provider-specific quota scope reconciliation remain to be reviewed.

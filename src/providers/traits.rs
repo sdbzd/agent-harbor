@@ -37,13 +37,10 @@ pub struct RateLimitInfo {
     pub tpd_remaining: Option<u32>,
 }
 
-/// Parse common X-RateLimit-* response headers into structured info.
-/// Handles multiple naming conventions:
-///   - Groq:   x-ratelimit-limit-requests, x-ratelimit-remaining-requests
-///   - Cerebras: x-ratelimit-requests-limit, x-ratelimit-requests-remaining,
-///     x-ratelimit-tokens-limit, x-ratelimit-tokens-remaining
-///   - NVIDIA/OpenRouter: x-ratelimit-limit, x-ratelimit-remaining
-///   - Generic: x-rate-limit-limit, x-rate-limit-remaining
+/// Parse only headers whose field name identifies both unit and period.
+/// Generic request/token limit headers are ambiguous across providers.
+/// Provider-specific adapters may supply other limits once their scope and
+/// window are established. Absence is unknown, never an unlimited quota.
 pub fn extract_rate_limit_headers(headers: &reqwest::header::HeaderMap) -> RateLimitInfo {
     fn get_header(h: &reqwest::header::HeaderMap, names: &[&str]) -> Option<u32> {
         for name in names {
@@ -58,41 +55,44 @@ pub fn extract_rate_limit_headers(headers: &reqwest::header::HeaderMap) -> RateL
         None
     }
 
-    let rpm_limit = get_header(
-        headers,
-        &[
-            "x-ratelimit-limit-requests",
-            "x-ratelimit-requests-limit",
-            "x-ratelimit-limit",
-            "x-rate-limit-limit",
-        ],
-    );
-    let rpm_remaining = get_header(
-        headers,
-        &[
-            "x-ratelimit-remaining-requests",
-            "x-ratelimit-requests-remaining",
-            "x-ratelimit-remaining",
-            "x-rate-limit-remaining",
-        ],
-    );
-    // Token limits — Cerebras-style
-    let tpm_limit = get_header(headers, &["x-ratelimit-tokens-limit"]);
-    let tpm_remaining = get_header(headers, &["x-ratelimit-tokens-remaining"]);
-
-    // No standard per-day headers, but we can infer if we see a high limit
-    // that's clearly daily (e.g. 50000 tokens) vs per-minute (e.g. 30 req).
-    let (rpd_limit, rpd_remaining) = (None, None);
-
     RateLimitInfo {
-        rpm_limit,
-        rpm_remaining,
-        rpd_limit,
-        rpd_remaining,
-        tpm_limit,
-        tpm_remaining,
-        tpd_limit: None,
-        tpd_remaining: None,
+        rpm_limit: get_header(headers, &["x-ratelimit-limit-requests-per-minute"]),
+        rpm_remaining: get_header(headers, &["x-ratelimit-remaining-requests-per-minute"]),
+        rpd_limit: get_header(headers, &["x-ratelimit-limit-requests-per-day"]),
+        rpd_remaining: get_header(headers, &["x-ratelimit-remaining-requests-per-day"]),
+        tpm_limit: get_header(headers, &["x-ratelimit-limit-tokens-per-minute"]),
+        tpm_remaining: get_header(headers, &["x-ratelimit-remaining-tokens-per-minute"]),
+        tpd_limit: get_header(headers, &["x-ratelimit-limit-tokens-per-day"]),
+        tpd_remaining: get_header(headers, &["x-ratelimit-remaining-tokens-per-day"]),
+    }
+}
+
+#[cfg(test)]
+mod rate_header_tests {
+    use super::*;
+    #[test]
+    fn ambiguous_headers_do_not_create_minute_limits() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-ratelimit-limit", "100".parse().unwrap());
+        headers.insert("x-ratelimit-limit-requests", "200".parse().unwrap());
+        headers.insert("x-ratelimit-tokens-limit", "1000".parse().unwrap());
+        let info = extract_rate_limit_headers(&headers);
+        assert_eq!(info.rpm_limit, None);
+        assert_eq!(info.tpm_limit, None);
+        assert_eq!(info.rpd_limit, None);
+        assert_eq!(info.tpd_limit, None);
+    }
+
+    #[test]
+    fn explicitly_named_windows_are_not_mixed() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-ratelimit-limit-requests-per-day", "50".parse().unwrap());
+        headers.insert("x-ratelimit-remaining-tokens-per-minute", "0".parse().unwrap());
+        let info = extract_rate_limit_headers(&headers);
+        assert_eq!(info.rpd_limit, Some(50));
+        assert_eq!(info.tpm_remaining, Some(0));
+        assert_eq!(info.rpm_limit, None);
+        assert_eq!(info.tpd_limit, None);
     }
 }
 

@@ -282,30 +282,15 @@ impl KeyPool {
                 configured.rpd_limit = saved.rpd_limit;
                 configured.rpd_limit_source = saved.rpd_limit_source.clone();
             }
-            // 把 fail-closed 规则回溯到持久化状态上。
-            //
-            // `runtime_429` 来源的限额是「从一次 429 反推出来的猜测」，不是配置。
-            // 旧版 `default()` 对未列入 provider-limit-defaults.yaml 的 provider
-            // 返回 `infer_limit_from_429: true`，于是 modelscope 的一次 429 被钉成
-            // `rpd_limit = 19` 并写进 state.json；重启后上面的代码又把 19 读回来，
-            // 于是代码修好了、key 照样被锁死到窗口结束。
-            //
-            // 所以恢复时按「当前」策略再判一次：策略说这个 provider 的 429 不能当
-            // 限额依据，就丢掉这条猜测。`config` / `official_api` / `response_headers`
-            // 都不动 —— 那些是有依据的，不是猜测。
-            //
-            // 只丢限额、不丢计数：`rpd_count` 是真实发生过的请求数，不是猜测；
-            // 窗口滚过之后它自己会归零。`is_rate_limited` 在 `limit = None` 时
-            // 直接跳过该维度，所以不会因此继续挡请求。
-            if !crate::limit_policy::policy_for(&self.provider_name).infer_limit_from_429 {
-                if configured.rpm_limit_source.as_deref() == Some("runtime_429") {
-                    configured.rpm_limit = None;
-                    configured.rpm_limit_source = None;
-                }
-                if configured.rpd_limit_source.as_deref() == Some("runtime_429") {
-                    configured.rpd_limit = None;
-                    configured.rpd_limit_source = None;
-                }
+            // A 429 delay does not establish the quota unit, window or scope.
+            // Discard old inferred limits without discarding observed usage.
+            if configured.rpm_limit_source.as_deref() == Some("runtime_429") {
+                configured.rpm_limit = None;
+                configured.rpm_limit_source = None;
+            }
+            if configured.rpd_limit_source.as_deref() == Some("runtime_429") {
+                configured.rpd_limit = None;
+                configured.rpd_limit_source = None;
             }
             if configured.tpm_limit.is_none() && matches!(saved.tpm_limit_source.as_deref(), Some("official_api" | "response_headers")) {
                 configured.tpm_limit = saved.tpm_limit;
@@ -929,53 +914,8 @@ impl KeyPool {
                     // Stored as a simple counter in the key state's fail_count field
                     // (we reset fail_count on success but preserve it for 429 tracking).
                     k.reset_rate_windows(now);
-                    let now_min = now / 60;
-                    let now_day = now / 86400;
-                    let observed_minute =
-                        current_minute_count(k.rpm_window_start, k.rpm_count, now_min);
-                    let observed_day = current_day_count(k.rpd_window_start, k.rpd_count, now_day);
-                    // Learning a limit from a 429 is what lets the gateway bench
-                    // a spent key locally instead of discovering it upstream
-                    // again. But a single 429 is weak evidence about *where* the
-                    // limit sits — the trigger may have been token usage rather
-                    // than request count — and tighten_observed_limit only ever
-                    // lowers a limit, never raises it. Pinning a key far below
-                    // its real quota on the first observation would leave it
-                    // looking permanently exhausted. So: learn a limit that was
-                    // never configured, but only re-tighten a configured one
-                    // once the same key has 429'd before.
-                    let revisit = k.fail_count >= 1;
-                    // An undisclosed provider's 429 may reflect a per-model or
-                    // per-account cap rather than this key's own quota, so it
-                    // must not become a local limit that would then bench a
-                    // healthy key for the rest of the window. The regime comes
-                    // from provider-limit-defaults.yaml (see limit_policy).
-                    let may_infer =
-                        crate::limit_policy::policy_for(&self.provider_name).infer_limit_from_429;
-                    match retry_after_seconds {
-                        Some(seconds) if seconds <= 300 => {
-                            if may_infer
-                                && can_observed_limit_update(&k.rpm_limit_source)
-                                && (k.rpm_limit.is_none() || revisit)
-                            {
-                                tighten_observed_limit(&mut k.rpm_limit, observed_minute);
-                                if k.rpm_limit.is_some() {
-                                    k.rpm_limit_source = Some("runtime_429".to_string());
-                                }
-                            }
-                        }
-                        Some(_) | None => {
-                            if may_infer
-                                && can_observed_limit_update(&k.rpd_limit_source)
-                                && (k.rpd_limit.is_none() || revisit)
-                            {
-                                tighten_observed_limit(&mut k.rpd_limit, observed_day);
-                                if k.rpd_limit.is_some() {
-                                    k.rpd_limit_source = Some("runtime_429".to_string());
-                                }
-                            }
-                        }
-                    }
+                    // Retry-After is a retry constraint, not an RPM/RPD declaration.
+                    // Keep local counters and use bounded cooldown only.
                     let tier = (k.fail_count as usize).min(COOLDOWN_ESCALATION_S.len() - 1);
                     // R49 消费端：渠道规则库的 cooldown_seconds 是该渠道的
                     // 权威起步值（如 amd 实测 15s 恢复、agnes 600s），一旦配置
@@ -1344,3 +1284,39 @@ impl KeyPool {
     }
 }
 
+
+#[cfg(test)]
+mod quota_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn retry_delay_never_creates_request_caps() {
+        let pool = KeyPool::new("openrouter", vec![KeyConfig::from("test-only")], RoutingConfig::default());
+        for delay in [None, Some(15), Some(7200)] {
+            pool.report_failure_with_retry_after("test-only", 429, delay);
+            let state = &pool.snapshot()[0];
+            assert_eq!(state.rpm_limit, None);
+            assert_eq!(state.rpd_limit, None);
+            assert_eq!(state.status, KeyStatus::RateLimited);
+            if let Some(seconds) = delay {
+                assert!(state.cooldown_until.unwrap() >= state.last_error_at.unwrap().saturating_add(seconds));
+            }
+        }
+    }
+
+    #[test]
+    fn persisted_guesses_are_not_restored_as_hard_limits() {
+        let pool = KeyPool::new("openrouter", vec![KeyConfig::from("test-only")], RoutingConfig::default());
+        let mut saved = pool.snapshot();
+        saved[0].rpm_limit = Some(2);
+        saved[0].rpm_limit_source = Some("runtime_429".into());
+        saved[0].rpd_limit = Some(3);
+        saved[0].rpd_limit_source = Some("runtime_429".into());
+        saved[0].rpd_count = 2;
+        pool.restore_states(&saved);
+        let state = &pool.snapshot()[0];
+        assert_eq!(state.rpm_limit, None);
+        assert_eq!(state.rpd_limit, None);
+        assert_eq!(state.rpd_count, 2);
+    }
+}

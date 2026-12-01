@@ -27,7 +27,7 @@ function render(data){
  for(const [provider,keys] of Object.entries(data.providers||{})){
   if(!Array.isArray(keys))continue;
   for(const k of keys){
-   const row=node('tr','');cell(row,provider,k.key_id||'未知 Key');cell(row,String(k.status??'unknown'),k.availability_reason||'');
+   const row=node('tr','');cell(row,provider,k.key_id||'未知 Key');cell(row,String(k.status??'unknown'),k.status==='available'&&!k.success_since_last_error?'可尝试；尚无后续成功证据':k.availability_reason||'');
    for(const axis of ['rpm','rpd','tpm','tpd']){
     const a=k.rate_limits?.[axis]||{};
     cell(row,fmt(a.used)+' / '+fmt(a.limit),a.limit==null?'限额未知':sourceLabel(a.source));

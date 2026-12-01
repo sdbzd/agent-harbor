@@ -367,6 +367,11 @@ pub async fn admin_keys(State(state): State<AppState>) -> Json<serde_json::Value
                     "total_fail_count": k.total_fail_count,
                     "last_success_at": k.last_success_at,
                     "last_error_at": k.last_error_at,
+                    "success_since_last_error": match (k.last_success_at, k.last_error_at) {
+                        (Some(success), Some(error)) => success > error,
+                        (Some(_), None) => true,
+                        _ => false,
+                    },
                     "last_error_status": k.last_error_status,
                     "status_updated_at": k.status_updated_at,
                     "last_recovered_at": k.last_recovered_at,
