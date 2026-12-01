@@ -276,7 +276,12 @@ pub async fn chat_stream(
     use futures::StreamExt;
 
     ensure_enabled(state)?;
-    let deadline = adaptive_deadline(state);
+    let mut budget = {
+        let cfg = state.config.load();
+        crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
+    };
+    budget.restrict_deadline(adaptive_deadline(state));
+    let deadline = budget.deadline();
     // C5（2026-11-19）：死请求发前拦截 + null text parts 清洗——与 /v1 入口
     // 同语义（一处策略多消费点同步，勿只修 router 侧）。
     let mut request = request;
@@ -300,8 +305,8 @@ pub async fn chat_stream(
     let stream_end_policies = state.config.load().routing.stream_end_policies.clone();
 
     for (attempt_index, selection) in selections.into_iter().enumerate() {
-        if tokio::time::Instant::now() >= deadline {
-            return Err(adaptive_budget_error());
+        if !budget.available() {
+            return Err(last_error.unwrap_or_else(|| budget.error()));
         }
         let Some(provider) = state.providers.get(&selection.provider) else {
             last_error = Some(GatewayError::ProviderNotFound(selection.provider));
@@ -343,6 +348,7 @@ pub async fn chat_stream(
             .map(str::to_string)
             .or(attempt_request.agent_name);
         attempt_request.stream = Some(true);
+        let dispatch_id = budget.dispatch();
         let started = std::time::Instant::now();
 
         tracing::info!(
@@ -351,6 +357,7 @@ pub async fn chat_stream(
             score = selection.score,
             attempt = attempt_index + 1,
             task_kinds = ?selection.task_kinds,
+            dispatch_id,
             stage = "adaptive_route_decision",
             "Adaptive route selected streaming candidate"
         );

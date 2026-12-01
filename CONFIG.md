@@ -580,3 +580,17 @@ providers:
 ```
 
 This configuration uses only Ollama locally with no external providers.
+
+### Request-wide retry budget
+
+For ordinary and adaptive chat, all actual upstream dispatches share one
+pre-commit attempt counter and deadline across candidates. When routing.retry
+is present, attempts is the total number of dispatches (including the initial
+attempt; zero is treated as one), and max_total_time_seconds caps the server
+request timeout (zero keeps the server timeout). Without that section, the
+limit is eight dispatches and the server request timeout. Adaptive routing
+also applies its own shorter budget. Stream opening and first usable event
+share a maximum 30-second candidate interval, bounded by remaining total time.
+Already committed streams continue under the existing stall policy. A global
+deadline is not upstream failure evidence. Other endpoint types are not yet
+covered by this shared budget.

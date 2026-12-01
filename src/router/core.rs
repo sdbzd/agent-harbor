@@ -5,6 +5,62 @@ use crate::error::GatewayError;
 use crate::keyhub::{KeyHub, key_fingerprint};
 use crate::metadata::{DeploymentStateRow, ModelMetaStore};
 
+/// One pre-commit budget per logical request, shared by every fallback model.
+pub(crate) struct AttemptBudget {
+    deadline: tokio::time::Instant,
+    max_attempts: u32,
+    dispatched: u32,
+}
+
+impl AttemptBudget {
+    pub(crate) fn new(server_secs: u64, retry: Option<&crate::config::RetryConfig>) -> Self {
+        let total_secs = retry.map_or(server_secs, |r| {
+            if r.max_total_time_seconds == 0 { server_secs } else { server_secs.min(r.max_total_time_seconds) }
+        });
+        Self {
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(total_secs),
+            max_attempts: retry.map_or(8, |r| r.attempts.max(1)),
+            dispatched: 0,
+        }
+    }
+    pub(crate) fn restrict_deadline(&mut self, deadline: tokio::time::Instant) {
+        self.deadline = self.deadline.min(deadline);
+    }
+    pub(crate) fn deadline(&self) -> tokio::time::Instant { self.deadline }
+    pub(crate) fn available(&self) -> bool {
+        self.dispatched < self.max_attempts && tokio::time::Instant::now() < self.deadline
+    }
+    pub(crate) fn dispatch(&mut self) -> i64 {
+        self.dispatched = self.dispatched.saturating_add(1);
+        i64::from(self.dispatched)
+    }
+    pub(crate) fn error(&self) -> GatewayError {
+        tracing::warn!(stage = "retry_budget_exhausted", attempts = self.dispatched, max_attempts = self.max_attempts,
+            deadline_expired = tokio::time::Instant::now() >= self.deadline, "Request retry budget exhausted");
+        GatewayError::Timeout("Gateway request retry budget exhausted".into())
+    }
+}
+
+#[cfg(test)]
+mod attempt_budget_tests {
+    use super::*;
+    #[test]
+    fn budget_counts_dispatches_across_fallback_layers() {
+        let mut budget = AttemptBudget::new(120, None);
+        for n in 1..=8 {
+            assert!(budget.available());
+            assert_eq!(budget.dispatch(), n);
+        }
+        assert!(!budget.available());
+    }
+    #[tokio::test]
+    async fn expired_budget_refuses_dispatch() {
+        let mut budget = AttemptBudget::new(120, None);
+        budget.restrict_deadline(tokio::time::Instant::now());
+        assert!(!budget.available());
+    }
+}
+
 pub static ROUTER_CANDIDATE_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[allow(dead_code)] // Reserved: cross-provider fallback guard
 const ALLOW_UNVERIFIED_CROSS_PROVIDER_FALLBACK: bool = false;

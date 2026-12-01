@@ -64,11 +64,13 @@ pub(super) async fn open_failover_stream(
     request_id: &str,
     _allow_rate_limited_keys: bool,
     stream_end_policies: &std::collections::HashMap<String, crate::config::StreamEndPolicy>,
+    budget: &mut crate::router::core::AttemptBudget,
 ) -> OpenedStream {
     let mut last_error: Option<GatewayError> = None;
 
     let mut failed_deployments = std::collections::HashSet::new();
     for candidate in candidates {
+        if !budget.available() { return OpenedStream::Failed(last_error.unwrap_or_else(|| budget.error())); }
         if failed_deployments.contains(&candidate.provider_cb_key) { continue; }
         let provider = match providers.get(&candidate.provider_name) {
             Some(p) => p,
@@ -100,13 +102,22 @@ pub(super) async fn open_failover_stream(
         let mut attempt_request = request.clone();
         attempt_request.model = model_for_provider;
 
+        let mut dispatched_candidate = candidate.clone();
+        dispatched_candidate.attempt_index = budget.dispatch();
+        let candidate = &dispatched_candidate;
         let attempt_started = std::time::Instant::now();
+        let candidate_deadline = budget.deadline().min(tokio::time::Instant::now() + FIRST_CHUNK_TIMEOUT);
         tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
             key_id = %crate::keyhub::key_fingerprint(&candidate.api_key), attempt_index = candidate.attempt_index,
             stage = "attempt_start", "Dispatch upstream stream");
-        let result = match tokio::time::timeout(FIRST_CHUNK_TIMEOUT,
+        let result = match tokio::time::timeout_at(candidate_deadline,
             provider.chat_stream(&candidate.api_key, attempt_request)).await {
             Ok(result) => result,
+            Err(_) if tokio::time::Instant::now() >= budget.deadline() => {
+                let error = budget.error();
+                record_attempt_failure(model_meta, request_id, candidate, &error);
+                return OpenedStream::Failed(error);
+            }
             Err(_) => Err(GatewayError::Timeout("upstream stream open timed out".into())),
         };
 
@@ -185,7 +196,7 @@ pub(super) async fn open_failover_stream(
         // Probe the first chunk before committing to this candidate.
         // Bounded by FIRST_CHUNK_TIMEOUT: a hung upstream must not stall the
         // whole request — it fails over to the next candidate instead.
-        let first_chunk = tokio::time::timeout(FIRST_CHUNK_TIMEOUT.saturating_sub(attempt_started.elapsed()), stream.next()).await;
+        let first_chunk = tokio::time::timeout_at(candidate_deadline, stream.next()).await;
         match first_chunk {
             Ok(Some(Ok(first))) => {
                 // Healthy first chunk: commit. 请求/成功记账**不在首 chunk**——
@@ -258,6 +269,11 @@ pub(super) async fn open_failover_stream(
                     elapsed_ms = attempt_started.elapsed().as_millis() as u64, "Upstream stream attempt ended before commit");
                 last_error = Some(error);
                 continue;
+            }
+            Err(_elapsed) if tokio::time::Instant::now() >= budget.deadline() => {
+                let error = budget.error();
+                record_attempt_failure(model_meta, request_id, candidate, &error);
+                return OpenedStream::Failed(error);
             }
             Err(_elapsed) => {
                 // First chunk did not arrive within FIRST_CHUNK_TIMEOUT:

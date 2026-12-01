@@ -93,16 +93,21 @@ impl crate::Router {
     ) -> GatewayResult<ChatResponse> {
         let request_id = request.request_id.clone()
             .unwrap_or_else(|| format!("req-{}", Uuid::new_v4()));
+        let mut budget = {
+            let cfg = self.config.load();
+            crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
+        };
         let request = self.compress_context_if_enabled(&request).await;
         let chain = self.model_fallback_chain(&request.model);
         let mut last_error = None;
         for (idx, model) in chain.iter().enumerate() {
+            if !budget.available() { return Err(last_error.unwrap_or_else(|| budget.error())); }
             let mut req = request.clone();
             req.request_id = Some(request_id.clone());
             req.model = model.clone();
             // 全局降级期间：不再放宽 key 探测（探索预算留给已验证健康的 key）。
             let allow_relaxed = false;
-            match self.chat_inner(&req, allow_relaxed).await {
+            match self.chat_inner(&req, allow_relaxed, &mut budget).await {
                 Ok(resp) => return Ok(resp),
                 Err(e) => {
                     let retryable = e.model_level_retryable();
@@ -140,16 +145,21 @@ impl crate::Router {
         }
         let request_id = request.request_id.clone()
             .unwrap_or_else(|| format!("req-{}", Uuid::new_v4()));
+        let mut budget = {
+            let cfg = self.config.load();
+            crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
+        };
         let request = self.compress_context_if_enabled(&request).await;
         let chain = self.model_fallback_chain(&request.model);
         let mut last_error = None;
         for (idx, model) in chain.iter().enumerate() {
+            if !budget.available() { return Err(last_error.unwrap_or_else(|| budget.error())); }
             let mut req = request.clone();
             req.request_id = Some(request_id.clone());
             req.model = model.clone();
             // 全局降级期间：不再放宽 key 探测（探索预算留给已验证健康的 key）。
             let allow_relaxed = false;
-            match self.chat_stream_inner(&req, allow_relaxed).await {
+            match self.chat_stream_inner(&req, allow_relaxed, &mut budget).await {
                 Ok(stream) => return Ok(stream),
                 Err(e) => {
                     let retryable = e.model_level_retryable();
@@ -180,8 +190,12 @@ impl crate::Router {
         if let Some(reason) = crate::router::core::validate_chat_request_shape(&request) {
             return Err(GatewayError::InvalidRequest(reason));
         }
+        let mut budget = {
+            let cfg = self.config.load();
+            crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
+        };
         let request = self.compress_context_if_enabled(&request).await;
-        self.chat_inner(&request, false).await
+        self.chat_inner(&request, false, &mut budget).await
     }
 
     /// 实际执行体。`allow_rate_limited_keys` 供跨模型 fallback 的备选尝试：
@@ -190,6 +204,7 @@ impl crate::Router {
         &self,
         request: &ChatCompletionRequest,
         allow_rate_limited_keys: bool,
+        budget: &mut crate::router::core::AttemptBudget,
     ) -> GatewayResult<ChatResponse> {
         let model = &request.model;
         let agent_name = request.agent_name.clone();
@@ -282,6 +297,7 @@ impl crate::Router {
 
             // Try each key
             for (key_idx, api_key) in keys.into_iter().enumerate() {
+                if !budget.available() { return Err(last_error.unwrap_or_else(|| budget.error())); }
                 let attempt_index = attempt_index as i64;
                 let _is_fallback = attempt_index > 0 || key_idx > 0;
 
@@ -325,15 +341,24 @@ impl crate::Router {
                 request.model = published_model.clone();
 
                 // Send request
+                let dispatch_id = budget.dispatch();
                 let started = Instant::now();
+                tracing::info!(request_id = %request_id, provider = %provider_name, model = %route.model,
+                    key_id = %crate::keyhub::key_fingerprint(&api_key), attempt_index = dispatch_id,
+                    stage = "attempt_start", "Dispatch upstream nonstream request");
                 // A `200` whose message carries nothing is not a usable result. Providers
                 // do return one when they drop a response mid-flight, and passing it on
                 // looks exactly like success — so it is surfaced as an upstream failure and
                 // the request fails over instead.
-                let result = provider
-                    .chat(&api_key, request.clone())
-                    .await
-                    .and_then(|response| {
+                let response = match tokio::time::timeout_at(budget.deadline(), provider.chat(&api_key, request.clone())).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        crate::router::core::record_request_attempt(&self.model_meta, &request_id, dispatch_id,
+                            provider_name, &route.model, &api_key, false, "gateway_deadline", None, None, None, false);
+                        return Err(budget.error());
+                    }
+                };
+                let result = response.and_then(|response| {
                         if crate::router::core::is_empty_completion(&response.body) {
                             Err(GatewayError::UpstreamError(
                                 "empty chat completion response".into(),
@@ -380,7 +405,7 @@ impl crate::Router {
                         crate::router::core::record_request_attempt(
                             &self.model_meta,
                             &request_id,
-                            attempt_index * 100 + key_idx as i64,
+                            dispatch_id,
                             provider_name,
                             &route.model,
                             &api_key,
@@ -408,7 +433,7 @@ impl crate::Router {
                         crate::router::core::record_request_attempt(
                             &self.model_meta,
                             &request_id,
-                            attempt_index * 100 + key_idx as i64,
+                            dispatch_id,
                             provider_name,
                             &route.model,
                             &api_key,
@@ -648,8 +673,12 @@ impl crate::Router {
         &self,
         request: &ChatCompletionRequest,
     ) -> GatewayResult<StreamResponse> {
+        let mut budget = {
+            let cfg = self.config.load();
+            crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
+        };
         let request = self.compress_context_if_enabled(request).await;
-        self.chat_stream_inner(&request, false).await
+        self.chat_stream_inner(&request, false, &mut budget).await
     }
 
     /// 实际执行体（流式）。`allow_rate_limited_keys` 供跨模型 fallback 的备选
@@ -658,6 +687,7 @@ impl crate::Router {
         &self,
         request: &ChatCompletionRequest,
         allow_rate_limited_keys: bool,
+        budget: &mut crate::router::core::AttemptBudget,
     ) -> GatewayResult<StreamResponse> {
         // ⑤ 流中停滞判定窗口（config 可配，缺省 90s；Duration 是 Copy，可直接进生成器）
         let stall_timeout =
@@ -819,6 +849,7 @@ impl crate::Router {
             &request_id,
             allow_rate_limited_keys,
             &stream_end_policies,
+            budget,
         )
         .await;
 
