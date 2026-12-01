@@ -105,6 +105,62 @@ impl QuotaJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Run only when spawned by the parent test. A live reservation remains
+    // in memory until the parent force-terminates this test process.
+    #[test]
+    fn crash_child() {
+        let Some(dir) = std::env::var_os("AGENT_HARBOR_CRASH_TEST_DIR") else { return; };
+        let dir = std::path::PathBuf::from(dir);
+        let path = dir.join("state.db");
+        let _lock = crate::state::StateProcessLock::acquire(&path).unwrap();
+        let hub = super::super::KeyHub::with_quota_journal(crate::config::RoutingConfig::default(), QuotaJournal::open(&path).unwrap());
+        hub.register_provider("p", vec![crate::config::KeyConfig::from("test-key")]);
+        let lease = hub.reserve_key_with_tokens("p", "test-key", 30).unwrap();
+        std::fs::write(dir.join("ready"), b"ready").unwrap();
+        loop {
+            std::hint::black_box(&lease);
+            std::thread::park_timeout(Duration::from_secs(1));
+        }
+    }
+
+    #[test]
+    fn forced_process_exit_recovers_reservation_and_releases_instance_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact").arg("keyhub::journal::tests::crash_child")
+            .env("AGENT_HARBOR_CRASH_TEST_DIR", dir.path())
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .spawn().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut ready = false;
+        while std::time::Instant::now() < deadline {
+            if dir.path().join("ready").is_file() { ready = true; break; }
+            if child.try_wait().unwrap().is_some() { break; }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let second_lock_blocked = ready && crate::state::StateProcessLock::acquire(&path).is_err();
+        // Always stop the child before asserting, including on failure.
+        let _ = child.kill();
+        let status = child.wait().unwrap();
+        assert!(ready, "child did not persist admission");
+        assert!(second_lock_blocked, "second process acquired active database lock");
+        assert!(!status.success());
+        let _lock = crate::state::StateProcessLock::acquire(&path).unwrap();
+        let journal = QuotaJournal::open(&path).unwrap();
+        let json: String = journal.lock().unwrap().query_row(
+            "SELECT checkpoint_json FROM quota_checkpoints WHERE provider='p'", [], |r| r.get(0)
+        ).unwrap();
+        let cp: Checkpoint = serde_json::from_str(&json).unwrap();
+        let mut k = KeyState::new("test-key".into());
+        // Use the admission minute to keep this assertion deterministic even
+        // when the actual test crosses a minute or UTC day boundary.
+        journal.restore("p", &mut k, cp.minute * 60).unwrap();
+        assert_eq!(k.rpd_count, 1);
+        assert_eq!(k.recovered_tpd_hold, 30);
+        assert_eq!(k.tpd_prompt_count, 0);
+    }
+
     #[test]
     fn incomplete_admission_recovers_once_and_expires_by_window() {
         let dir = tempfile::tempdir().unwrap();

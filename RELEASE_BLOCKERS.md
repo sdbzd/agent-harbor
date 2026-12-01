@@ -176,3 +176,16 @@ Legacy single-source inferred limits require a fresh observation. The admin API
 exposes both sources and the effective cap. This assumes aligned scope/window;
 shared upstream pools and header expiration remain separate validation gates.
 No SQLite schema change. Regression tests added; CI pending.
+
+### Single-instance protection and actual process termination test
+
+The executable holds an OS-exclusive sidecar lock for its state database
+before opening the quota journal. A second process using the same canonical
+path fails at startup. The sidecar remains in place; the operating system
+releases its lock at exit or forced termination. This protects normal local
+filesystem use, not hard-link aliases, network filesystems or unrelated tools
+writing directly to the DB. The regression test spawns the test executable,
+waits for a real guarded durable admission, verifies second-lock refusal,
+force-terminates the child, then reopens and verifies uncertain quota recovery.
+The read-only console displays separate configured/official/header constraints
+and recovered uncertain token holds. CI pending.

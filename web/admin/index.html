@@ -30,7 +30,12 @@ function render(data){
    const row=node('tr','');cell(row,provider,k.key_id||'未知 Key');cell(row,String(k.status??'unknown'),k.status==='available'&&!k.success_since_last_error?'可尝试；尚无后续成功证据':k.availability_reason||'');
    for(const axis of ['rpm','rpd','tpm','tpd']){
     const a=k.rate_limits?.[axis]||{};
-    cell(row,fmt(a.used)+' / '+fmt(a.limit),a.limit==null?'限额未知':sourceLabel(a.source));
+    const evidence=[a.limit==null?'限额未知':'生效：'+sourceLabel(a.source)];
+    if(a.configured_limit!=null)evidence.push('配置 '+fmt(a.configured_limit));
+    if(a.official_limit!=null)evidence.push('官方 '+fmt(a.official_limit));
+    if(a.header_limit!=null)evidence.push('响应头 '+fmt(a.header_limit));
+    if(a.recovered_uncertain_tokens>0)evidence.push('异常恢复占用 '+fmt(a.recovered_uncertain_tokens));
+    cell(row,fmt(a.used)+' / '+fmt(a.limit),evidence.join(' · '));
    }
    cell(row,fmt(k.in_flight));
    const cd=cell(row,'—');

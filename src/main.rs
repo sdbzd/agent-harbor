@@ -74,6 +74,7 @@ async fn main() -> anyhow::Result<()> {
         let live_config = free_agent_gateway::config::LiveConfig::new(config.clone());
         let providers: Arc<DashMap<String, _>> = Arc::new(DashMap::new());
         let meta_db_path = format!("{}.db", config.state.state_file.trim_end_matches(".json"));
+        let _instance_lock = free_agent_gateway::state::StateProcessLock::acquire(&meta_db_path)?;
         let quota_journal = free_agent_gateway::keyhub::QuotaJournal::open(&meta_db_path)?;
         let keyhub = Arc::new(KeyHub::with_quota_journal(config.routing.clone(), quota_journal));
 

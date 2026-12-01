@@ -12,6 +12,30 @@ use serde::{Deserialize, Serialize};
 use crate::error::{GatewayError, GatewayResult};
 use crate::models::KeyState;
 
+/// Hold an OS-owned exclusive lock for the lifetime of the gateway process.
+/// The sidecar is intentionally never removed: unlinking a locked file can
+/// allow another process to lock a different inode at the same path.
+pub struct StateProcessLock {
+    _file: fs::File,
+}
+
+impl StateProcessLock {
+    pub fn acquire(db_path: impl AsRef<Path>) -> GatewayResult<Self> {
+        let db_path = db_path.as_ref();
+        let parent = db_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let parent = parent.canonicalize().map_err(|e| GatewayError::StateError(format!("State directory unavailable: {e}")))?;
+        let name = db_path.file_name().ok_or_else(|| GatewayError::StateError("Missing database filename".into()))?;
+        // Resolve an existing database symlink so ordinary aliases share the lock.
+        let resolved = if db_path.exists() { db_path.canonicalize().map_err(|e| GatewayError::StateError(format!("State database path unavailable: {e}")))? } else { parent.join(name) };
+        let mut lock_name = resolved.into_os_string();
+        lock_name.push("-instance.lock");
+        let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(lock_name).map_err(|e| GatewayError::StateError(format!("Cannot open gateway instance lock: {e}")))?;
+        file.try_lock().map_err(|e| GatewayError::StateError(format!("State database already in use or instance lock unavailable: {e}")))?;
+        Ok(Self { _file: file })
+    }
+}
+
 /// Persistable state for all keys across providers.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PersistedState {
