@@ -285,7 +285,12 @@ async fn main() -> anyhow::Result<()> {
 
     // ─── Initialize metadata database ───────────────────────────────
     let model_meta = match ModelMetaStore::open(&meta_db_path) {
-        Ok(store) => {
+        Ok(mut store) => {
+            if let Err(e) = store.enable_background_telemetry() {
+                tracing::warn!(error = %e, "Background telemetry unavailable; using synchronous diagnostic writes");
+            } else {
+                tracing::info!(stage = "telemetry_ready", "Bounded diagnostic write worker started");
+            }
             tracing::info!("📚 Model metadata DB opened: {meta_db_path}");
             Some(store)
         }
@@ -708,6 +713,17 @@ tokio::spawn(async move {
     .with_graceful_shutdown(shutdown_signal())
         .await?;
 
+    if let Some(meta) = model_meta {
+        let flushed = tokio::task::spawn_blocking(move || {
+            let ok = meta.flush_telemetry(std::time::Duration::from_secs(5));
+            tracing::info!(stage = "telemetry_shutdown", drained = ok, counters = %meta.telemetry_status_json(),
+                "Diagnostic queue shutdown summary");
+            ok
+        }).await.unwrap_or(false);
+        if !flushed {
+            tracing::warn!("Diagnostic queue drain deadline exceeded; pending statistics may be lost");
+        }
+    }
     free_agent_gateway::api::admin::state::persist_state(&shutdown_state).map_err(anyhow::Error::msg)?;
     tracing::info!("Gateway shutdown complete");
     Ok(())
