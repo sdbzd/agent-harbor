@@ -41,19 +41,20 @@ pub(super) async fn report_adaptive_failure(
         .as_ref()
         .map(|r| r.honor_retry_after)
         .unwrap_or(true);
-    let keywide_cooldown_seconds = report_real_model_key_cooldown_with(
-        &state.keyhub,
-        &selection.provider,
-        &selection.api_key,
-        &selection.model,
-        error,
-        honor_retry_after,
-    );
-    if keywide_cooldown_seconds.is_none() {
-        state
-            .keyhub
-            .report_gateway_error(&selection.provider, &selection.api_key, error);
-    }
+    // Do not route provider/request failures through key-wide cooldown.
+    // Authentication must reach the persistent KeyHub state, even when the
+    // model-level cooldown helper returns a duration.
+    let keywide_cooldown_seconds = if kind.penalizes_key() && !error.is_client_disconnect() {
+        if kind == crate::error_classifier::ErrorKind::AuthenticationFailed {
+            state.keyhub.report_gateway_error(&selection.provider, &selection.api_key, error);
+            None
+        } else {
+            report_real_model_key_cooldown_with(
+                &state.keyhub, &selection.provider, &selection.api_key,
+                &selection.model, error, honor_retry_after,
+            )
+        }
+    } else { None };
     if let Some(meta) = state.model_meta.as_ref() {
         for task in &selection.task_kinds {
             let _ = meta.record_task_usage(
@@ -78,13 +79,11 @@ pub(super) async fn report_adaptive_failure(
         &selection.model,
         Some(started.elapsed().as_millis() as u64),
     );
-    record_profile_observations(
-        state,
-        &selection.provider,
-        &selection.model,
-        profile,
-        "failure",
-    );
+    // An upstream outage, auth or quota failure says nothing about task
+    // capability. Keep usage/attempt accounting, but do not poison capability evidence.
+    if kind == crate::error_classifier::ErrorKind::ContextWindowExceeded {
+        record_profile_observations(state, &selection.provider, &selection.model, profile, "failure");
+    }
     record_request_attempt(
         &state.model_meta,
         request_id,
@@ -106,11 +105,11 @@ pub(super) async fn report_adaptive_failure(
         }),
         attempt_index + 1 < attempt_count,
     );
-    match state.route_learning.observe_chat_failure(
+    match state.route_learning.observe_deployment_failure(
         &selection.provider,
         &selection.model,
+        &selection.api_key,
         error,
-        &state.disabled_models,
         Some(&state.sse_tx),
     ) {
         crate::route_learning::RouteLearningAction::Recorded {

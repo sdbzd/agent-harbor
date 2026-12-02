@@ -102,6 +102,31 @@ impl RouteLearning {
         _disabled_models: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
         sse_tx: Option<&tokio::sync::broadcast::Sender<String>>,
     ) -> RouteLearningAction {
+        self.observe_failure(provider, model, None, error, sse_tx)
+    }
+
+    /// Runtime callers supply the credential. Entitlement and key failures
+    /// are not proof that all accounts on the provider have the same problem.
+    pub fn observe_deployment_failure(
+        &self,
+        provider: &str,
+        model: &str,
+        api_key: &str,
+        error: &GatewayError,
+        sse_tx: Option<&tokio::sync::broadcast::Sender<String>>,
+    ) -> RouteLearningAction {
+        let key_id = crate::keyhub::key_fingerprint(api_key);
+        self.observe_failure(provider, model, Some(&key_id), error, sse_tx)
+    }
+
+    fn observe_failure(
+        &self,
+        provider: &str,
+        model: &str,
+        key_id: Option<&str>,
+        error: &GatewayError,
+        sse_tx: Option<&tokio::sync::broadcast::Sender<String>>,
+    ) -> RouteLearningAction {
         // Shared-pool throttling is a provider-capacity blip, not evidence that
         // this route is broken: never count it toward auto-disable.
         if crate::error::is_upstream_shared_rate_limit_message(&error.to_string()) {
@@ -131,10 +156,13 @@ impl RouteLearning {
             return RouteLearningAction::Ignored;
         }
 
-        let _key_id = crate::keyhub::key_fingerprint(""); // Placeholder - actual key_id passed via router
-        // The router passes key_id via the error or we need to get it differently
-        // For now, we use a composite key without key_id for provider/model level learning
-        let evidence_key = format!("{}:{}:global", provider, model);
+        // Keep the legacy global representation for callers without a key.
+        // Runtime evidence is keyed by a structured tuple to avoid ambiguity
+        // in provider/model names containing colons. Never persist raw keys.
+        let evidence_key = match key_id {
+            Some(id) => format!("deployment:{}", serde_json::json!([provider, model, id, category])),
+            None => format!("{}:{}:global", provider, model),
+        };
 
                 let now = chrono::Utc::now().timestamp();
 
@@ -156,7 +184,7 @@ impl RouteLearning {
                 }
                 e.count = e.count.saturating_add(1);
                 e.last_occurred_at = now;
-                if persistent && e.count >= self.threshold && !e.disabled {
+                if persistent && key_id.is_none() && e.count >= self.threshold && !e.disabled {
                     e.disabled = true;
                     // 统一启用闸下不再自动禁用：错误证据已记录并通过 UI 提示，
                     // 是否停用由操作者手动裁决（用户铁律：控制点唯一）。
@@ -193,7 +221,7 @@ impl RouteLearning {
                 error_category: category.to_string(),
                 provider: provider.to_string(),
                 model: model.to_string(),
-                key_id: "global".to_string(), // Provider/model level, not key-specific
+                key_id: key_id.unwrap_or("global").to_string(),
                 last_occurred_at: now,
                 disabled: false,
             });
@@ -235,12 +263,8 @@ impl RouteLearning {
         if let Some(set) = disabled.get_mut(provider) {
             set.remove(model);
         }
-        // Also clear evidence
-        let evidence_key = format!("{}:{}:global", provider, model);
-        if let Some(mut entry) = self.evidence.get_mut(&evidence_key) {
-            entry.disabled = false;
-            entry.count = 0;
-        }
+        // Clear both legacy and credential-specific evidence.
+        self.evidence.retain(|_, entry| entry.provider != provider || entry.model != model);
     }
 
     /// Get all disabled models.
@@ -428,6 +452,25 @@ mod tests {
         assert!(matches!(learning.observe_chat_failure("p", "m", &persistent, &disabled, None),
             RouteLearningAction::Recorded { count: 1, .. }));
         assert!(!learning.is_disabled("p", "m"));
+    }
+
+    #[test]
+    fn deployment_evidence_isolated_and_never_disables_other_keys() {
+        let (learning, _) = setup();
+        let error = GatewayError::http_error(403, "model is not available", None);
+        for _ in 0..5 {
+            assert!(matches!(learning.observe_deployment_failure("p", "m", "secret-a", &error, None),
+                RouteLearningAction::Recorded { .. }));
+        }
+        assert!(matches!(learning.observe_deployment_failure("p", "m", "secret-b", &error, None),
+            RouteLearningAction::Recorded { count: 1, .. }));
+        let snapshot = learning.snapshot();
+        assert_eq!(snapshot.len(), 2);
+        assert!(!learning.is_disabled("p", "m"));
+        assert!(snapshot.values().all(|e| e.key_id != "global" && !e.disabled));
+        assert!(!serde_json::to_string(&snapshot).unwrap().contains("secret-"));
+        learning.enable_model("p", "m");
+        assert!(learning.snapshot().is_empty());
     }
 
 }

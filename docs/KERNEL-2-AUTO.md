@@ -25,3 +25,9 @@ First integration increment; no new dependencies or databases. Preserve /v1 exac
 - Cache metadata within a single selection pass, reuse a configuration snapshot, isolate current failure signals by deployment, and exclude expired/future/recovered events.
 - Add missing pre-commit stream-body failure ledger entries. Preserve stream commitment and quota settlement.
 - Mixed-category evidence no longer reaches a persistent route recommendation threshold. Actual per-key route evidence and fully unified outcome accounting remain pending.
+
+## Increment 3 — scoped failure evidence
+- Runtime route-learning calls now pass a credential fingerprint into a category-specific deployment record. No raw credential is persisted; legacy global snapshot keys remain readable. Deployment evidence does not produce a global model-disable recommendation; the operator's gate remains authoritative.
+- Auto authentication failure excludes that credential across models for the current request and updates KeyHub via the existing persistent failure path. Transport failure defers siblings instead of suppressing the entire model; shared-pool failure remains scoped to the known provider/model, not a guessed cross-model pool.
+- Only key-attributable failures use the existing key cooldown helper; generic outages and quota/auth failures no longer create negative task capability observations. Context-window evidence is retained pending finer capability attribution.
+- Quota accounting is deliberately unchanged: account_id is not sufficient proof that different credentials share a quota. Confirmed shared-pool topology and atomic cross-key reservation require separate evidence and migration design; unknown quota scope remains unknown.

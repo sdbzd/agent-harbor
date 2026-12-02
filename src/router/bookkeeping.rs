@@ -8,7 +8,7 @@ pub(crate) fn record_stream_failure(
     keyhub: &Arc<KeyHub>,
     model_meta: &Option<ModelMetaStore>,
     route_learning: &Arc<RouteLearning>,
-    disabled_models: &Arc<parking_lot::RwLock<std::collections::HashMap<String, std::collections::HashSet<String>>>>,
+    _disabled_models: &Arc<parking_lot::RwLock<std::collections::HashMap<String, std::collections::HashSet<String>>>>,
     provider_cb_key: &str,
     key_cb_key: &str,
     provider_name: &str,
@@ -52,11 +52,11 @@ pub(crate) fn record_stream_failure(
         }
 
         // Feed route learning (threshold-based auto-disable).
-        let _ = route_learning.observe_chat_failure(
+        let _ = route_learning.observe_deployment_failure(
             provider_name,
             model,
+            api_key,
             error,
-            disabled_models,
             None,
         );
     }

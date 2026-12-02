@@ -530,6 +530,7 @@ impl crate::Router {
                             &format!("{}-{}", request_id, attempt_index),
                             provider_name,
                             &route.model,
+                            &api_key,
                             &error,
                         );
 

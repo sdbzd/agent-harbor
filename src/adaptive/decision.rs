@@ -8,19 +8,21 @@ use std::collections::{HashSet, VecDeque};
 pub(super) struct CandidatePlan {
     remaining: VecDeque<AdaptiveSelection>,
     blocked: HashSet<(String, String)>,
+    blocked_credentials: HashSet<(String, String)>,
     visited: usize,
 }
 
 impl CandidatePlan {
     pub(super) fn new(candidates: Vec<AdaptiveSelection>) -> Self {
-        Self { remaining: candidates.into(), blocked: HashSet::new(), visited: 0 }
+        Self { remaining: candidates.into(), blocked: HashSet::new(), blocked_credentials: HashSet::new(), visited: 0 }
     }
 
     pub(super) fn next(&mut self) -> Option<(usize, AdaptiveSelection)> {
         while let Some(candidate) = self.remaining.pop_front() {
             let index = self.visited;
             self.visited += 1;
-            if !self.blocked.contains(&(candidate.provider.clone(), candidate.model.clone())) {
+            if !self.blocked.contains(&(candidate.provider.clone(), candidate.model.clone()))
+                && !self.blocked_credentials.contains(&credential_id(&candidate)) {
                 return Some((index, candidate));
             }
         }
@@ -34,11 +36,18 @@ impl CandidatePlan {
     pub(super) fn on_failure(&mut self, candidate: &AdaptiveSelection, error: &GatewayError) {
         let kind = classify_error(error.http_status(), &reqwest::header::HeaderMap::new(), &error.to_string());
         match kind {
-            ErrorKind::Timeout | ErrorKind::ConnectionError | ErrorKind::ServerError
-            | ErrorKind::UpstreamSharedRateLimit => self.block_deployment(candidate),
+            ErrorKind::ServerError | ErrorKind::UpstreamSharedRateLimit => self.block_deployment(candidate),
+            // Timeout/connection failures are key-attributed in the current
+            // classifier. Defer siblings without excluding healthy credentials.
+            ErrorKind::Timeout | ErrorKind::ConnectionError => self.on_quality_rejection(candidate),
             // A different credential may solve an independent credential failure.
             // Promote at most one already admitted sibling, never add an attempt.
             ErrorKind::AuthenticationFailed | ErrorKind::RateLimitTransient | ErrorKind::QuotaExhausted => {
+                // Authentication is a credential-wide fact. A generic quota
+                // error can be model-scoped, so do not infer shared capacity.
+                if kind == ErrorKind::AuthenticationFailed {
+                    self.blocked_credentials.insert(credential_id(candidate));
+                }
                 if let Some(index) = self.remaining.iter().position(|c|
                     same_deployment(c, candidate) && c.api_key != candidate.api_key) {
                     if let Some(next) = self.remaining.remove(index) {
@@ -59,6 +68,10 @@ impl CandidatePlan {
         self.remaining = other;
         self.remaining.extend(siblings);
     }
+}
+
+fn credential_id(candidate: &AdaptiveSelection) -> (String, String) {
+    (candidate.provider.clone(), crate::keyhub::key_fingerprint(&candidate.api_key))
 }
 
 fn same_deployment(a: &AdaptiveSelection, b: &AdaptiveSelection) -> bool {
@@ -87,10 +100,33 @@ mod tests {
     }
 
     #[test]
-    fn transport_failure_skips_only_the_affected_deployment() {
+    fn transport_failure_defers_but_retains_healthy_siblings() {
         let mut p = fixture();
         let (_, first) = p.next().unwrap();
         p.on_failure(&first, &GatewayError::Timeout("upstream timeout".into()));
+        assert_eq!(p.next().unwrap().1.provider, "q");
+        assert_eq!(p.next().unwrap().1.model, "n");
+        assert_eq!(p.next().unwrap().1.api_key, "c");
+        assert!(p.next().is_none());
+    }
+
+    #[test]
+    fn auth_failure_excludes_same_credential_across_models() {
+        let mut p = fixture();
+        let (_, first) = p.next().unwrap();
+        p.on_failure(&first, &GatewayError::AuthFailed);
+        assert_eq!(p.next().unwrap().1.api_key, "c");
+        assert_eq!(p.next().unwrap().1.provider, "q");
+        assert!(p.next().is_none());
+    }
+
+    #[test]
+    fn shared_pool_failure_does_not_exclude_unrelated_models() {
+        let mut p = fixture();
+        let (_, first) = p.next().unwrap();
+        let error = GatewayError::http_error(429,
+            r#"{"error":{"metadata":{"limit_source":"upstream_provider_shared_pool"}}}"#, None);
+        p.on_failure(&first, &error);
         assert_eq!(p.next().unwrap().1.provider, "q");
         assert_eq!(p.next().unwrap().1.model, "n");
         assert!(p.next().is_none());
