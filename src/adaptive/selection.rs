@@ -42,7 +42,7 @@ pub(super) fn select_model_candidates(
         // A cold start is not a miss: before the first discovery pass no pool
         // holds any model, so every model would look like a 404. Answer with a
         // retryable 503 so the client keeps the model instead of dropping it.
-        if !state.keyhub.any_inventory_loaded() && state.keyhub.any_catalog_pending() {
+        if !state.keyhub.any_inventory_loaded() {
             return Err(GatewayError::CatalogNotReady {
                 retry_after_seconds: COLD_START_RETRY_AFTER_SECONDS,
             });
