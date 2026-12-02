@@ -252,7 +252,7 @@ pub async fn chat(
             record_request_attempt(
                 &state.model_meta,
                 request_id,
-                -((attempt_index + 1) as i64),
+                0, // No upstream dispatch; retain the existing unsigned Console contract.
                 &selection.provider,
                 &selection.model,
                 &selection.api_key,
