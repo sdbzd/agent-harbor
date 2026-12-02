@@ -14,6 +14,7 @@ pub struct ModelMetaStore {
     // Dedicated WAL readers: large reports cannot hold the request-path lock.
     pub(super) routing_db: Arc<Mutex<Connection>>,
     pub(super) report_db: Arc<Mutex<Connection>>,
+    telemetry: Option<super::telemetry::Telemetry>,
 }
 
 impl ModelMetaStore {
@@ -38,6 +39,7 @@ impl ModelMetaStore {
             db: writer.clone(),
             routing_db: writer.clone(),
             report_db: writer,
+            telemetry: None,
         };
         store.migrate()?;
         // A plain :memory: database is connection-local. Preserve its shared
@@ -49,6 +51,32 @@ impl ModelMetaStore {
             store.report_db = Arc::new(Mutex::new(report));
         }
         Ok(store)
+    }
+
+    /// Enable only for the running gateway; direct store users and migration
+    /// tools retain synchronous writes and immediate error semantics.
+    pub fn enable_background_telemetry(&mut self) -> GatewayResult<()> {
+        if self.telemetry.is_none() {
+            self.telemetry = Some(super::telemetry::Telemetry::start(self.clone())?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn submit_telemetry<F>(&self, job: F) -> GatewayResult<()>
+    where F: Fn(&Self) -> GatewayResult<()> + Send + 'static {
+        match &self.telemetry {
+            Some(queue) => queue.submit(Box::new(job)),
+            None => job(self),
+        }
+    }
+
+    pub fn telemetry_status_json(&self) -> serde_json::Value {
+        self.telemetry.as_ref().map(|q| q.snapshot())
+            .unwrap_or_else(|| serde_json::json!({"background_enabled": false}))
+    }
+
+    pub fn flush_telemetry(&self, timeout: std::time::Duration) -> bool {
+        self.telemetry.as_ref().is_none_or(|q| q.flush(timeout))
     }
 
     fn open_reader(path: &Path) -> GatewayResult<Connection> {
@@ -75,6 +103,10 @@ impl ModelMetaStore {
     /// Store aggregate compression counts; no input/output text is retained.
     pub fn record_rtk_totals(&self, attempted: usize, replaced: usize, before: usize, after: usize, elapsed_ms: u64) -> GatewayResult<()> {
         if attempted == 0 { return Ok(()); }
+        self.submit_telemetry(move |store| store.write_rtk_totals(attempted, replaced, before, after, elapsed_ms))
+    }
+
+    fn write_rtk_totals(&self, attempted: usize, replaced: usize, before: usize, after: usize, elapsed_ms: u64) -> GatewayResult<()> {
         let db = self.request_write_lock()?;
         db.execute(
             "INSERT INTO rtk_totals (id,requests,attempted,replaced,before_chars,after_chars,elapsed_ms)
