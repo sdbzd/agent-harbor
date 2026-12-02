@@ -22,6 +22,8 @@ pub struct AdaptiveCandidate {
     pub recent_429s: i64,
     pub recent_timeouts: i64,
     pub quota_headroom: u32,
+    /// True when at least one local limit is known; false means headroom is a ranking prior, not a measurement.
+    pub quota_has_known_limit: bool,
     pub quota_capacity: u32,
     pub provider_priority: i32,
     pub prompt_price: Option<f64>,
@@ -141,17 +143,15 @@ fn score_breakdown(profile: &TaskProfile, candidate: &AdaptiveCandidate) -> Scor
         capability_match += 10;
     }
 
-    let total = candidate.recent_successes + candidate.recent_errors;
-    let reliability = if total > 0 {
-        ((candidate.recent_successes * 15) / total) as i32
-    } else {
-        // A3（2026-11-12 用户同意）：没数据 ≠ 好模型。
-        // 旧值 8 是「没试过就送 8 分」，比 0 分模型还高，于是
-        // 「谁最少被用过谁第一」——越冷门越靠前，越热门越靠后。
-        // 改成 5（0–15 的中位），与「429/超时只认 300 秒窗口」一致：
-        // 没数据只表示中性，不表示优秀。
-        5
-    };
+    // Share the Beta-Bernoulli estimator with the ordinary scoring engine.
+    // A single success is not proof of perfect reliability; no observations
+    // retain the previous conservative 5/15 cold-start prior (1 success, 2 failures).
+    let reliability = (crate::scoring::expected_reliability(
+        candidate.recent_successes as f64,
+        candidate.recent_errors as f64,
+        1.0,
+        2.0,
+    ) * 15.0).round() as i32;
     let quota_headroom = (candidate.quota_headroom.min(100) / 10) as i32;
     // 配额容量只做「小加分」，不能压过模型能力。
     // 旧值 10/7/4/1 让「1000 次/天」的 key 比「100 次/天」多拿 6 分，
@@ -240,5 +240,17 @@ fn capability_score(required: bool, support: Option<bool>) -> i32 {
         // 真正的硬不兼容由 hard_capabilities_allow() 提前过滤（Some(false) 直接排除）。
         Some(false) => -100,
         None => 10,
+    }
+}
+
+#[cfg(test)]
+mod kernel_score_tests {
+    #[test]
+    fn cold_start_and_small_samples_are_smoothed() {
+        let cold = crate::scoring::expected_reliability(0.0, 0.0, 1.0, 2.0);
+        let single = crate::scoring::expected_reliability(1.0, 0.0, 1.0, 2.0);
+        let proven = crate::scoring::expected_reliability(100.0, 0.0, 1.0, 2.0);
+        assert!(cold < single && single < proven && proven < 1.0);
+        assert_eq!((cold * 15.0).round() as i32, 5);
     }
 }

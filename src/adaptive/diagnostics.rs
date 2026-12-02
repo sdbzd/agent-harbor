@@ -22,7 +22,7 @@ pub fn routing_diagnostics(
     let constraints = constraints_for_scope(state, scope)?;
     let concrete_model = concrete_requested_model(state, &request.model);
     let candidates = collect_candidates(state, concrete_model.as_deref(), &constraints);
-    let mut scored = score_candidates(&profile, candidates, &constraints);
+    let mut scored = rank_candidates(state, &profile, candidates, &constraints, concrete_model.as_deref());
     // 诊断视图必须和真实路径（select_model_candidates）走同一套去重 + 轮次交错，
     // 否则它展示的是原始顺序（6 个 key 连排），跟真实请求的尝试顺序对不上，
     // 排查时会被误导成「去重没生效」。
@@ -61,6 +61,7 @@ pub fn routing_diagnostics(
                 recent_429s: scored.candidate.recent_429s,
                 recent_timeouts: scored.candidate.recent_timeouts,
                 quota_headroom: scored.candidate.quota_headroom,
+                quota_has_known_limit: scored.candidate.quota_has_known_limit,
                 breakdown: DiagnosticScoreBreakdown {
                     capability_match: scored.breakdown.capability_match,
                     reliability: scored.breakdown.reliability,

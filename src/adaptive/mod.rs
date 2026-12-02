@@ -78,6 +78,8 @@ pub struct DiagnosticCandidate {
     pub recent_429s: i64,
     pub recent_timeouts: i64,
     pub quota_headroom: u32,
+    /// True when at least one local limit is known; false means headroom is a ranking prior, not a measurement.
+    pub quota_has_known_limit: bool,
     pub breakdown: DiagnosticScoreBreakdown,
 }
 
@@ -202,11 +204,12 @@ pub async fn chat(
     if let Some(reason) = crate::router::core::validate_chat_request_shape(&request) {
         return Err(GatewayError::InvalidRequest(reason));
     }
-    let request = state.router.compress_context_if_enabled(&request).await;
+    let request = tokio::time::timeout_at(deadline, state.router.compress_context_if_enabled(&request))
+        .await.map_err(|_| budget.error())?;
     let route_task = route_task(state, &scope, &request.model);
     let agent = scope_agent(&scope).or(request.agent_name.as_deref());
     let profile = build_task_profile(agent, &request, route_task.as_deref());
-    let selections = select_model_candidates(state, &scope, &request)?;
+    let selections = select_model_candidates_with_profile(state, &scope, &request, &profile)?;
     let mut last_error: Option<GatewayError> = None;
     let generated_id = format!("req-{}", uuid::Uuid::new_v4());
     let request_id = request.request_id.as_deref().unwrap_or(&generated_id);

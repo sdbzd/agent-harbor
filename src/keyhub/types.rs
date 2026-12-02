@@ -69,6 +69,8 @@ pub struct RouteKeyCandidate {
     pub total_fail_count: u64,
     pub last_error_status: Option<u16>,
     pub quota_headroom: u32,
+    /// True when at least one local limit is known; false means headroom is a ranking prior, not a measurement.
+    pub quota_has_known_limit: bool,
     pub quota_capacity: u32,
     /// Least-used-first ordering key. The adaptive router has no other
     /// tiebreaker between two keys of the same provider, so without it every
