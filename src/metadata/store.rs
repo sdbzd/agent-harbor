@@ -480,3 +480,33 @@ mod wal_isolation_tests {
         assert!(!store.model_has_positive_price("test", "paid").unwrap());
     }
 }
+
+#[cfg(test)]
+mod background_telemetry_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn queue_keeps_request_thread_independent_and_preserves_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ModelMetaStore::open(dir.path().join("state.db")).unwrap();
+        store.enable_background_telemetry().unwrap();
+        {
+            let _writer = store.db.lock();
+            // These must return immediately with the writer locked.
+            store.record_usage("p", "m", true, Some(10), Some(2), true, 1).unwrap();
+            store.update_usage_tokens("p", "m", Some(20), Some(3), true);
+            store.record_request_attempt("r", 1, "p", "m", "fingerprint", true,
+                "", Some(200), None, None, false).unwrap();
+        }
+        assert!(store.flush_telemetry(Duration::from_secs(5)));
+        let usage = store.get_usage_lifetime().unwrap();
+        assert_eq!(usage.total_prompt_tokens, 30);
+        assert_eq!(usage.total_completion_tokens, 5);
+        assert_eq!(store.get_recent_attempts(10).unwrap().len(), 1);
+        let stats = store.telemetry_status_json();
+        assert_eq!(stats["written"], 3);
+        assert_eq!(stats["pending"], 0);
+        assert_eq!(stats["failed"], 0);
+    }
+}
