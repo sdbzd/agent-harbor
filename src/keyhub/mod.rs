@@ -43,6 +43,17 @@ mod tests {
     }
 
     #[test]
+    fn catalogue_pending_distinguishes_unprobed_and_completed_empty_inventory() {
+        let hub = KeyHub::new(test_routing());
+        assert!(!hub.any_catalog_pending());
+        hub.register_provider("test", vec!["key1".into()]);
+        assert!(hub.any_catalog_pending());
+        hub.update_models("test", "key1", vec![]);
+        assert!(!hub.any_catalog_pending());
+        assert!(!hub.any_inventory_loaded());
+    }
+
+    #[test]
     fn test_key_pool_basic() {
         let pool = KeyPool::new(
             "test",
