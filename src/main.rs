@@ -53,7 +53,9 @@ async fn main() -> anyhow::Result<()> {
         [] => {}
         _ => anyhow::bail!("Unknown arguments; use --help"),
     }
+    let boot_started = std::time::Instant::now();
     let config = Config::load("config.yaml")?;
+    let config_ms = boot_started.elapsed().as_millis() as u64;
     // 控制台日志页的环形缓冲：必须在 init_tracing 之前建好，才能挂上 Layer。
     let log_ring = std::sync::Arc::new(free_agent_gateway::log_ring::LogRing::new());
     let _log_guard = init_tracing(
@@ -64,6 +66,17 @@ async fn main() -> anyhow::Result<()> {
     start_log_cleanup_task(config.logging.clone());
 
     tracing::info!("🦀 Agent Harbor v{}", VERSION);
+    let mut boot_checkpoint = boot_started;
+    let mut boot_stage = |name: &'static str| {
+        let now = std::time::Instant::now();
+        tracing::info!(stage = "startup_stage", phase = name,
+            elapsed_ms = now.duration_since(boot_checkpoint).as_millis() as u64,
+            total_ms = now.duration_since(boot_started).as_millis() as u64,
+            "Gateway startup progress");
+        boot_checkpoint = now;
+    };
+    tracing::info!(stage = "startup_stage", phase = "config_load", elapsed_ms = config_ms, "Gateway configuration loaded");
+    boot_stage("logging_ready");
     tracing::info!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 
     // ─── Initialize state ──────────────────────────────────────────
@@ -75,7 +88,9 @@ async fn main() -> anyhow::Result<()> {
         let providers: Arc<DashMap<String, _>> = Arc::new(DashMap::new());
         let meta_db_path = format!("{}.db", config.state.state_file.trim_end_matches(".json"));
         let _instance_lock = free_agent_gateway::state::StateProcessLock::acquire(&meta_db_path)?;
+        boot_stage("instance_lock");
         let quota_journal = free_agent_gateway::keyhub::QuotaJournal::open(&meta_db_path)?;
+        boot_stage("quota_journal");
         let keyhub = Arc::new(KeyHub::with_quota_journal(config.routing.clone(), quota_journal));
 
         // 渠道规则库（provider-rules.db，与 config.yaml 同目录）：同步间隔/端点/
@@ -86,6 +101,7 @@ async fn main() -> anyhow::Result<()> {
                 "provider-rules.db",
             ))?,
         );
+        boot_stage("provider_rules");
         let health_registry = Arc::new(HealthRegistry::new());
         // ⑥ 熔断配置接入 config（此前硬编码 default，config.yaml 的 circuit_breaker 节
         // 未生效）+ per-provider/per-kind 覆盖装载；缺省空表=行为与旧版一致
@@ -103,6 +119,7 @@ async fn main() -> anyhow::Result<()> {
 
         // ─── Load persisted state ──────────────────────────────────────
     let mut persisted = PersistedState::load(&config.state.state_file)?;
+    boot_stage("persisted_state");
 
     // ─── Unified enable gate: migrate the retired release list, then load ──
     // model-allowlist.yaml 已退役：首启（或迁移未完成时）把它的条目并入启用集，
@@ -115,6 +132,7 @@ async fn main() -> anyhow::Result<()> {
         enabled_set.extend(migrated_entries.iter().cloned());
         persisted.enabled_models = enabled_set.iter().cloned().collect();
     }
+    boot_stage("model_allowlist_migration");
     tracing::info!("Enabled models gate: {} model(s)", enabled_set.len());
     let enabled_models = Arc::new(RwLock::new(enabled_set));
     // ⑰ 渠道级放行名单：唯一事实源（fail-closed，无全局 fail-open）
@@ -249,6 +267,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    boot_stage("provider_registration_and_restore");
     // ─── Load disabled models from persisted state ────────────────────
     let disabled_models: HashMap<String, HashSet<String>> = persisted
         .disabled_models
@@ -275,6 +294,8 @@ async fn main() -> anyhow::Result<()> {
             None
         }
     };
+
+    boot_stage("metadata_open_and_migration");
 
         // ─── Create SSE broadcast channel ───────────────────────────────
         let (sse_tx, _) = tokio::sync::broadcast::channel::<String>(256);
@@ -535,9 +556,24 @@ tokio::spawn(async move {
                     continue;
                 };
                 let days = cfg.stats_days.max(1);
-                let perf_days = meta.get_model_performance_summary(days).unwrap_or_default();
-                let perf_today = meta.get_model_performance_summary(1).unwrap_or_default();
-                let errors_24h = meta.get_error_summary(1).unwrap_or_default();
+                let meta = meta.clone();
+                let stats = tokio::task::spawn_blocking(move || {
+                    let perf_days = meta.get_model_performance_summary(days)?;
+                    let perf_today = meta.get_model_performance_summary(1)?;
+                    let errors_24h = meta.get_error_summary(1)?;
+                    Ok::<_, free_agent_gateway::error::GatewayError>((perf_days, perf_today, errors_24h))
+                }).await;
+                let (perf_days, perf_today, errors_24h) = match stats {
+                    Ok(Ok(values)) => values,
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, "Scoring statistics read failed; retaining previous snapshot");
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Scoring statistics worker failed; retaining previous snapshot");
+                        continue;
+                    }
+                };
                 // 池级 rpd 余量：按 key 合计 (今日已用, 限额)；无限额 key 不进分母
                 let now_day = chrono::Utc::now().timestamp() as u64 / 86400;
                 let mut pool_used: std::collections::HashMap<String, (f64, f64)> =
@@ -641,7 +677,9 @@ tokio::spawn(async move {
     }
 
     let addr = format!("{}:{}", config.server.host, config.server.port);
+    boot_stage("background_tasks_and_routes");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
+    boot_stage("http_listening");
 
     tracing::info!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
     tracing::info!("🌐 Agent Harbor listening on http://{}", addr);
