@@ -248,7 +248,8 @@ async fn main() -> anyhow::Result<()> {
                     "Provider registered"
                 );
                 providers.insert(name.clone(), provider);
-                keyhub.register_provider(name, provider_config.keys.clone());
+                keyhub.register_provider_with_state(name, provider_config.keys.clone(),
+                    persisted.providers.get(name).map(|p| p.keys.as_slice()));
                 // R49 消费端：注入规则库 + 平台域名锚（429 冷却时长按渠道
                 // 规则取值——Retry-After > 规则 cooldown_seconds > 本地链）。
                 keyhub.set_provider_rules(
@@ -256,10 +257,7 @@ async fn main() -> anyhow::Result<()> {
                     provider_rules.clone(),
                     provider_config.base_url.clone(),
                 );
-                if let Some(provider_state) = persisted.providers.get(name) {
-                    keyhub.restore_provider_states(name, &provider_state.keys);
-                }
-                health_registry.register(name, provider_config);
+                 health_registry.register(name, provider_config);
             }
             Err(e) => {
                 tracing::error!(provider = %name, error = %e, "Failed to create provider");
