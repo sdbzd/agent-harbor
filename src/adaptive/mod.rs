@@ -202,7 +202,8 @@ pub async fn chat(
     if let Some(reason) = crate::router::core::validate_chat_request_shape(&request) {
         return Err(GatewayError::InvalidRequest(reason));
     }
-    let request = state.router.compress_context_if_enabled(&request).await;
+    let request = tokio::time::timeout_at(deadline, state.router.compress_context_if_enabled(&request))
+        .await.map_err(|_| adaptive_budget_error())?;
     let route_task = route_task(state, &scope, &request.model);
     let agent = scope_agent(&scope).or(request.agent_name.as_deref());
     let profile = build_task_profile(agent, &request, route_task.as_deref());
@@ -413,7 +414,7 @@ pub async fn chat(
                     started,
                 )
                 .await;
-                if skip_sibling_deployment(&error) { failed_deployments.insert(deployment.clone()); }
+                if skip_sibling_deployment(&selection.provider, &error) { failed_deployments.insert(deployment.clone()); }
                 last_error = Some(error);
             }
         }
@@ -432,7 +433,8 @@ pub fn select_model(
         .ok_or_else(|| GatewayError::ModelNotFound(request.model.clone()))
 }
 
-fn skip_sibling_deployment(error: &GatewayError) -> bool {
+fn skip_sibling_deployment(provider: &str, error: &GatewayError) -> bool {
+    if crate::router::core::blocks_sibling_candidates_for_request(provider, error) { return true; }
     use crate::error_classifier::{classify_error, ErrorKind};
     matches!(classify_error(error.http_status(), &reqwest::header::HeaderMap::new(), &error.to_string()),
         ErrorKind::Timeout | ErrorKind::ConnectionError | ErrorKind::ServerError | ErrorKind::UpstreamSharedRateLimit)
