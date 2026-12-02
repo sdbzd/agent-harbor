@@ -65,6 +65,8 @@ providers:
             code, light = request('/admin/status?include_key_waste=false', 'smoke-management')
             assert code == 200 and light['key_waste_stats_included'] is False, light
             assert light['key_waste_stats_7d'] is None
+            assert light['telemetry']['background_enabled'] is True, light
+            assert light['telemetry']['failed'] == light['telemetry']['dropped'] == 0
             assert isinstance(light['providers'], list) and isinstance(light['uptime_seconds'], int)
             code, full = request('/admin/status', 'smoke-management')
             assert code == 200 and full['key_waste_stats_included'] is True, full
