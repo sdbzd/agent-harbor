@@ -21,7 +21,7 @@ pub fn routing_diagnostics(
     let profile = build_task_profile(agent, request, route_task.as_deref());
     let constraints = constraints_for_scope(state, scope)?;
     let concrete_model = concrete_requested_model(state, &request.model);
-    let candidates = collect_candidates(state, concrete_model.as_deref(), &constraints);
+    let candidates = collect_candidates(state, concrete_model.as_deref(), &constraints, true);
     let mut scored = rank_candidates(state, &profile, candidates, &constraints, concrete_model.as_deref());
     // 诊断视图必须和真实路径（select_model_candidates）走同一套去重 + 轮次交错，
     // 否则它展示的是原始顺序（6 个 key 连排），跟真实请求的尝试顺序对不上，

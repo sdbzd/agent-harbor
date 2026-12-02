@@ -140,7 +140,16 @@ impl StreamCancellationGuard {
 
     pub(crate) fn disarm(&mut self) { self.armed = false; }
 
-    fn observed_usage(&self) -> (Option<u32>, Option<u32>) {
+    /// Settle partial consumption exactly once before returning an explicit
+    /// stream error. A subsequent Drop cannot charge the same bytes again.
+    pub(crate) fn settle_partial(&mut self) {
+        if !self.armed { return; }
+        self.armed = false;
+        let (prompt, completion) = self.observed_usage();
+        self.keyhub.add_stream_token_usage(&self.provider, &self.api_key, prompt, completion);
+    }
+
+    pub(crate) fn observed_usage(&self) -> (Option<u32>, Option<u32>) {
         (self.usage.0.or(Some(self.prompt_estimate)),
             self.usage.1.or(Some(self.chars.div_ceil(4))))
     }

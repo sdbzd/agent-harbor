@@ -671,6 +671,14 @@ impl KeyHub {
         &self,
         allow_paid: bool,
     ) -> Vec<(String, Vec<RouteKeyCandidate>)> {
+        self.routing_candidate_infos_with_order(allow_paid, false)
+    }
+
+    pub(crate) fn routing_candidate_infos_preview(&self, allow_paid: bool) -> Vec<(String, Vec<RouteKeyCandidate>)> {
+        self.routing_candidate_infos_with_order(allow_paid, true)
+    }
+
+    fn routing_candidate_infos_with_order(&self, allow_paid: bool, preview: bool) -> Vec<(String, Vec<RouteKeyCandidate>)> {
         let mut infos = self.routing_candidate_infos(allow_paid);
         for (provider_name, keys) in infos.iter_mut() {
             match self.routing.read().strategy {
@@ -697,13 +705,13 @@ impl KeyHub {
                 RoutingStrategy::RoundRobin | RoutingStrategy::Conditional => {
                     // 按池取偏移：共享计数器会让一次调用推进「池数」步，
                     // 池数能被池大小整除时所有池都钉在同一把 key 上。
-                    if let Some(pool) = self.pools.get(provider_name.as_str()) {
+                    if !preview && let Some(pool) = self.pools.get(provider_name.as_str()) {
                         let shift = pool.next_rotation_shift(keys.len());
                         keys.rotate_left(shift);
                     }
                 }
                 RoutingStrategy::Random => {
-                    if keys.len() > 1 {
+                    if !preview && keys.len() > 1 {
                         let shift = rand::random::<usize>() % keys.len();
                         keys.rotate_left(shift);
                     }

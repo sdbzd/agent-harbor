@@ -7,6 +7,9 @@ pub mod views;
 pub mod selection;
 pub mod stream;
 mod decision;
+#[cfg(test)]
+mod replay;
+mod outcome;
 pub(crate) mod learning;
 
 use selection::*;
@@ -226,7 +229,6 @@ pub async fn chat(
     let mut last_error: Option<GatewayError> = None;
     let generated_id = format!("req-{}", uuid::Uuid::new_v4());
     let request_id = request.request_id.as_deref().unwrap_or(&generated_id);
-    let attempt_count = selections.len();
     // 质量闸门配置：热加载，一次请求只读一次。
     let quality_config = state.config.load().routing.quality_guard;
     let mut plan = decision::CandidatePlan::new(selections);
@@ -274,7 +276,7 @@ pub async fn chat(
             record_request_attempt(
                 &state.model_meta,
                 request_id,
-                (attempt_index + 1) as i64,
+                -((attempt_index + 1) as i64),
                 &selection.provider,
                 &selection.model,
                 &selection.api_key,
@@ -283,7 +285,7 @@ pub async fn chat(
                 None,
                 Some("reserve_key failed: all keys cooling"),
                 None,
-                attempt_index + 1 < attempt_count,
+                false,
             );
             tracing::warn!(
                 request_id = %request_id,
@@ -329,7 +331,7 @@ pub async fn chat(
             Err(_) => {
                 // This is a request-wide deadline, not proof the provider or key is unhealthy.
                 record_request_attempt(
-                    &state.model_meta, request_id, (attempt_index + 1) as i64,
+                    &state.model_meta, request_id, dispatch_id,
                     &selection.provider, &selection.model, &selection.api_key,
                     false, "gateway_deadline", None, Some("adaptive total budget expired"),
                     None, false,
@@ -355,8 +357,7 @@ pub async fn chat(
                         &profile,
                         &selection,
                         issue,
-                        attempt_index,
-                        attempt_count,
+                        dispatch_id,
                         request_id,
                         started,
                         (prompt_tokens, completion_tokens),
@@ -373,57 +374,9 @@ pub async fn chat(
                 let (prompt_tokens, completion_tokens, reported) = crate::models::extract_usage_or_estimate(
                     &response.body, crate::models::estimate_message_tokens(&request.messages),
                 );
-                state.keyhub.report_reserved_success(
-                    &selection.provider,
-                    &selection.api_key,
-                    prompt_tokens,
-                    completion_tokens,
-                );
-                if let Some(meta) = state.model_meta.as_ref() {
-                    meta.learn_from_request_with_token_source(
-                        &selection.provider, &selection.model, true,
-                        prompt_tokens.map(i64::from), completion_tokens.map(i64::from),
-                        reported,
-                        started.elapsed().as_millis() as i64,
-                    );
-                    for task in &selection.task_kinds {
-                        let _ = meta.record_task_usage(
-                            &selection.provider,
-                            &selection.model,
-                            scope_agent(&scope),
-                            &format!("{task:?}").to_lowercase(),
-                            true,
-                            started.elapsed().as_millis() as i64,
-                            prompt_tokens.map(i64::from),
-                            completion_tokens.map(i64::from),
-                        );
-                    }
-                }
-                record_profile_observations(
-                    state,
-                    &selection.provider,
-                    &selection.model,
-                    &profile,
-                    "success",
-                );
-                record_request_attempt(
-                    &state.model_meta,
-                    request_id,
-                    (attempt_index + 1) as i64,
-                    &selection.provider,
-                    &selection.model,
-                    &selection.api_key,
-                    true,
-                    "success",
-                    Some(response.status),
-                    None,
-                    None,
-                    false,
-                );
-                state.scoring.adaptive_learning.observe_success(
-                    &selection.provider, &selection.model, &profile,
-                    started.elapsed(), None, completion_tokens,
-                );
+                outcome::record_success(state, &scope, &profile, &selection, request_id,
+                    dispatch_id, response.status, started.elapsed(), None,
+                    (prompt_tokens, completion_tokens), reported);
                 provider_probe.success();
                 key_probe.success();
                 return Ok(response);
@@ -436,8 +389,7 @@ pub async fn chat(
                     &profile,
                     &selection,
                     &error,
-                    attempt_index,
-                    attempt_count,
+                    dispatch_id,
                     request_id,
                     started,
                 )

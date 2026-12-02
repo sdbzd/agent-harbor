@@ -60,6 +60,9 @@ impl CandidatePlan {
         Some((index, candidate))
     }
 
+    #[cfg(test)]
+    pub(super) fn remaining_count(&self) -> usize { self.remaining.len() }
+
     pub(super) fn block_deployment(&mut self, candidate: &AdaptiveSelection) {
         self.blocked.insert((candidate.provider.clone(), candidate.model.clone()));
     }

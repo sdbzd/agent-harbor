@@ -18,8 +18,7 @@ pub(super) async fn report_adaptive_failure(
     profile: &profile::TaskProfile,
     selection: &AdaptiveSelection,
     error: &GatewayError,
-    attempt_index: usize,
-    attempt_count: usize,
+    dispatch_id: i64,
     request_id: &str,
     started: std::time::Instant,
 ) {
@@ -90,7 +89,7 @@ pub(super) async fn report_adaptive_failure(
     record_request_attempt(
         &state.model_meta,
         request_id,
-        (attempt_index + 1) as i64,
+        dispatch_id,
         &selection.provider,
         &selection.model,
         &selection.api_key,
@@ -106,7 +105,7 @@ pub(super) async fn report_adaptive_failure(
                 honor_retry_after,
             ) as i64)
         }),
-        attempt_index + 1 < attempt_count,
+        dispatch_id > 1,
     );
     match state.route_learning.observe_deployment_failure(
         &selection.provider,
@@ -145,7 +144,7 @@ pub(super) async fn report_adaptive_failure(
     tracing::warn!(
         provider = %selection.provider,
         model = %selection.model,
-        attempt = attempt_index + 1,
+        attempt = dispatch_id,
         error = %error,
         stage = "adaptive_route_failed",
         "Adaptive route candidate failed, trying next fallback"
@@ -194,8 +193,7 @@ pub(super) fn report_quality_rejection(
     profile: &profile::TaskProfile,
     selection: &AdaptiveSelection,
     issue: quality::QualityIssue,
-    attempt_index: usize,
-    attempt_count: usize,
+    dispatch_id: i64,
     request_id: &str,
     started: std::time::Instant,
     usage: (Option<u32>, Option<u32>),
@@ -243,7 +241,7 @@ pub(super) fn report_quality_rejection(
     record_request_attempt(
         &state.model_meta,
         request_id,
-        (attempt_index + 1) as i64,
+        dispatch_id,
         &selection.provider,
         &selection.model,
         &selection.api_key,
@@ -252,7 +250,7 @@ pub(super) fn report_quality_rejection(
         Some(200),
         Some(issue.describe()),
         None,
-        attempt_index + 1 < attempt_count,
+        dispatch_id > 1,
     );
     // F1（11-14 复盘）：质量拒绝进 keyhub breaker——连续 quality_threshold 次废
     // 即短冷却该 key（消灭「废 217 次 fail_count=0」的状态失真与黏滞）。
@@ -266,7 +264,7 @@ pub(super) fn report_quality_rejection(
     tracing::warn!(
         provider = %selection.provider,
         model = %selection.model,
-        attempt = attempt_index + 1,
+        attempt = dispatch_id,
         issue = issue.category(),
         stage = "adaptive_quality_rejected",
         "Adaptive candidate returned HTTP 200 but unusable content; switching candidate"
@@ -312,7 +310,6 @@ pub async fn chat_stream(
         .request_id
         .clone()
         .unwrap_or_else(|| format!("req-{}", uuid::Uuid::new_v4()));
-    let attempt_count = selections.len();
     // 质量闸门配置：热加载，一次请求只读一次。
     let quality_config = state.config.load().routing.quality_guard;
     let stream_end_policies = state.config.load().routing.stream_end_policies.clone();
@@ -361,7 +358,7 @@ pub async fn chat_stream(
             record_request_attempt(
                 &state.model_meta,
                 &request_id,
-                (attempt_index + 1) as i64,
+                -((attempt_index + 1) as i64),
                 &selection.provider,
                 &selection.model,
                 &selection.api_key,
@@ -370,7 +367,7 @@ pub async fn chat_stream(
                 None,
                 Some("reserve_key failed: all keys cooling"),
                 None,
-                attempt_index + 1 < attempt_count,
+                false,
             );
             tracing::warn!(
                 request_id = %request_id,
@@ -420,7 +417,7 @@ pub async fn chat_stream(
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "Stream opening exhausted the request budget");
                 record_request_attempt(
-                    &state.model_meta, &request_id, (attempt_index + 1) as i64,
+                    &state.model_meta, &request_id, dispatch_id,
                     &selection.provider, &selection.model, &selection.api_key,
                     false, "gateway_deadline", None, Some("adaptive total budget expired"),
                     None, false,
@@ -451,8 +448,7 @@ pub async fn chat_stream(
                     &profile,
                     &selection,
                     &error,
-                    attempt_index,
-                    attempt_count,
+                    dispatch_id,
                     &request_id,
                     started,
                 )
@@ -577,7 +573,7 @@ pub async fn chat_stream(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "Stream opening exhausted the request budget");
             record_request_attempt(
-                &state.model_meta, &request_id, (attempt_index + 1) as i64,
+                &state.model_meta, &request_id, dispatch_id,
                 &selection.provider, &selection.model, &selection.api_key,
                 false, "gateway_deadline", None, Some("adaptive pre-commit budget expired"),
                 None, false,
@@ -593,8 +589,7 @@ pub async fn chat_stream(
                 &profile,
                 &selection,
                 issue,
-                attempt_index,
-                attempt_count,
+                dispatch_id,
                 &request_id,
                 started,
                 (
@@ -616,12 +611,12 @@ pub async fn chat_stream(
             state.scoring.adaptive_learning.observe_error(&selection.provider, &selection.model, &profile, &error);
             report_stream_failure(state, &selection, &request_id, &error);
             record_request_attempt(
-                &state.model_meta, &request_id, (attempt_index + 1) as i64,
+                &state.model_meta, &request_id, dispatch_id,
                 &selection.provider, &selection.model, &selection.api_key,
                 false, error.category(), Some(error.http_status()),
                 Some(&error.to_string()),
                 crate::router::core::attempt_ledger_cooldown_seconds(&error),
-                attempt_index + 1 < attempt_count,
+                dispatch_id > 1,
             );
             plan.on_failure(&selection, &error);
             last_error = Some(error);
@@ -638,8 +633,7 @@ pub async fn chat_stream(
                     &profile,
                     &selection,
                     issue,
-                    attempt_index,
-                    attempt_count,
+                    dispatch_id,
                     &request_id,
                     started,
                     (
@@ -663,12 +657,12 @@ pub async fn chat_stream(
                 state.scoring.adaptive_learning.observe_error(&selection.provider, &selection.model, &profile, &error);
             report_stream_failure(state, &selection, &request_id, &error);
             record_request_attempt(
-                &state.model_meta, &request_id, (attempt_index + 1) as i64,
+                &state.model_meta, &request_id, dispatch_id,
                 &selection.provider, &selection.model, &selection.api_key,
                 false, error.category(), Some(error.http_status()),
                 Some(&error.to_string()),
                 crate::router::core::attempt_ledger_cooldown_seconds(&error),
-                attempt_index + 1 < attempt_count,
+                dispatch_id > 1,
             );
                 plan.on_failure(&selection, &error);
                 last_error = Some(error);
@@ -713,7 +707,7 @@ pub async fn chat_stream(
         // 注意：`stall_timeout` 已在上面质量闸门缓冲阶段声明，这里不再重复。
 
         let mut cancellation = crate::router::core::StreamCancellationGuard::new(
-            keyhub.clone(), model_meta.clone(), &stream_request_id, (attempt_index + 1) as i64,
+            keyhub.clone(), model_meta.clone(), &stream_request_id, dispatch_id,
             &provider_name, &route_model, &api_key, prompt_token_estimate, started);
         // All buffered frames were already consumed upstream, even when the
         // client drops the returned stream without polling it.
@@ -753,40 +747,9 @@ pub async fn chat_stream(
                     let final_prompt = last_usage.0.or(Some(prompt_token_estimate));
                     let final_completion = last_usage.1.or(Some(stream_chars.div_ceil(4)));
                     let completion_elapsed = started.elapsed();
-                    let completion_ms = completion_elapsed.as_millis().min(u64::MAX as u128) as u64;
-                    outcome_state.scoring.adaptive_learning.observe_success(
-                        &provider_name, &route_model, &outcome_profile, completion_elapsed,
-                        Some(first_usable), final_completion,
-                    );
-                    crate::router::core::record_model_usage(
-                        &model_meta, &provider_name, &route_model, true,
-                        final_prompt, final_completion, reported, Some(completion_ms),
-                    );
-                    if let Some(meta) = model_meta.as_ref() {
-                        for task in &outcome_selection.task_kinds {
-                            let _ = meta.record_task_usage(
-                                &provider_name,
-                                &route_model,
-                                scope_agent(&outcome_scope),
-                                &format!("{task:?}").to_lowercase(),
-                                true,
-                                completion_ms.min(i64::MAX as u64) as i64,
-                                final_prompt.map(i64::from),
-                                final_completion.map(i64::from),
-                            );
-                        }
-                    }
-                    record_profile_observations(
-                        &outcome_state, &provider_name, &route_model, &outcome_profile, "success",
-                    );
-                    record_request_attempt(
-                        &model_meta, &stream_request_id, (attempt_index + 1) as i64,
-                        &provider_name, &route_model, &api_key, true, "success",
-                        Some(200), None, None, false,
-                    );
-                    keyhub.report_reserved_success(
-                        &provider_name, &api_key, final_prompt, final_completion,
-                    );
+                    super::outcome::record_success(&outcome_state, &outcome_scope, &outcome_profile,
+                        &outcome_selection, &stream_request_id, dispatch_id, 200,
+                        completion_elapsed, Some(first_usable), (final_prompt, final_completion), reported);
                     probe_permits.0.success();
                     probe_permits.1.success();
                     let elapsed = started.elapsed();
@@ -819,19 +782,13 @@ pub async fn chat_stream(
                         yield Ok(bytes)
                     }
                     Err(error) => {
-                        cancellation.disarm();
-                        // The upstream may have consumed tokens even on an incomplete response.
-                        keyhub.add_stream_token_usage(
-                            &provider_name, &api_key,
-                            last_usage.0.or(Some(prompt_token_estimate)),
-                            last_usage.1.or(Some(stream_chars.div_ceil(4))),
-                        );
+                        cancellation.settle_partial();
                         record_request_attempt(
-                            &model_meta, &stream_request_id, (attempt_index + 1) as i64,
+                            &model_meta, &stream_request_id, dispatch_id,
                             &provider_name, &route_model, &api_key, false, error.category(),
                             Some(error.http_status()),
                             Some(&crate::error::sanitize_diagnostic(&error.to_string())),
-                            None, false,
+                            None, dispatch_id > 1,
                         );
                         if error.is_client_disconnect() {
                             // The downstream client went away; the upstream is

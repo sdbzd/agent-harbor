@@ -30,7 +30,7 @@ pub(super) fn select_model_candidates_with_profile(
 
     let constraints = constraints_for_scope(state, scope)?;
     let exact_model = concrete_requested_model(state, &request.model);
-    let candidates = collect_candidates(state, exact_model.as_deref(), &constraints);
+    let candidates = collect_candidates(state, exact_model.as_deref(), &constraints, false);
     let scored = rank_candidates(state, profile, candidates, &constraints, exact_model.as_deref());
     let mut selections = scored
         .into_iter()
@@ -330,6 +330,7 @@ pub(super) fn collect_candidates(
     state: &AppState,
     exact_model: Option<&str>,
     constraints: &RouteConstraints,
+    diagnostic: bool,
 ) -> Vec<AdaptiveCandidate> {
     // Candidates come from the release list: it is the single control now, so a model
     // that is not released for a provider must not be offered as a candidate.
@@ -364,11 +365,11 @@ pub(super) fn collect_candidates(
     // The seven-day aggregate is historical usage, not task completion.
     let mut model_history: std::collections::HashMap<(String, String), (i64, i64)> =
         std::collections::HashMap::new();
-    const USAGE_WINDOW_DAYS: i64 = 7;
+    let usage_window_days = state.config.load().adaptive_routing.learning_window_days.clamp(1, 30);
     let usage_rows = state
         .model_meta
         .as_ref()
-        .and_then(|store| store.get_usage_summary(USAGE_WINDOW_DAYS).ok())
+        .and_then(|store| store.get_usage_summary(usage_window_days).ok())
         .unwrap_or_default();
     for row in usage_rows {
         let entry = model_history
@@ -386,10 +387,10 @@ pub(super) fn collect_candidates(
     let mut candidates = Vec::new();
     let mut metadata_cache = std::collections::HashMap::new();
 
-    for (provider, keys) in state
-        .keyhub
-        .routing_candidate_infos_ordered(constraints.allow_paid)
-    {
+    let key_infos = if diagnostic {
+        state.keyhub.routing_candidate_infos_preview(constraints.allow_paid)
+    } else { state.keyhub.routing_candidate_infos_ordered(constraints.allow_paid) };
+    for (provider, keys) in key_infos {
         if !provider_allowed(&provider, constraints) {
             continue;
         }

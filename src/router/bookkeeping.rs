@@ -96,7 +96,7 @@ pub(super) fn record_attempt_failure(
         Some(error.http_status()),
         Some(&crate::error::sanitize_diagnostic(&error.to_string())),
         crate::router::core::attempt_ledger_cooldown_seconds(error),
-        candidate.attempt_index > 0,
+        candidate.attempt_index > 1,
     );
 }
 
@@ -114,7 +114,7 @@ pub(super) fn record_candidate_dropped(
     model: &str,
     api_key: &str,
     reason: &str,
-    had_next_candidate: bool,
+    _had_next_candidate: bool,
 ) {
     crate::router::core::record_request_attempt(
         model_meta,
@@ -128,7 +128,7 @@ pub(super) fn record_candidate_dropped(
         None,
         Some(reason),
         None,
-        had_next_candidate,
+        false,
     );
     tracing::warn!(
         request_id = %request_id,
