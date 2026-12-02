@@ -154,6 +154,19 @@ providers:
                 assert MockUpstream.dispatched_models[seen:] == ["mock-model", "mock-model"]
                 print("Paid and unconfirmed routes blocked before dispatch; free fallback verified")
 
+                def wait_telemetry():
+                    deadline = time.monotonic() + 5
+                    while True:
+                        status, body = request("/admin/status?include_key_waste=false")
+                        assert status == 200, body
+                        stats = json.loads(body)["telemetry"]
+                        assert stats["background_enabled"], stats
+                        assert stats["dropped"] == stats["failed"] == 0, stats
+                        if stats["pending"] == 0:
+                            return
+                        assert time.monotonic() < deadline, stats
+                        time.sleep(.05)
+
                 def model_usage(db):
                     return db.execute("""
                         SELECT COALESCE(SUM(success_count), 0), COALESCE(SUM(error_count), 0),
@@ -163,6 +176,7 @@ providers:
 
                 for route in ("/v1/chat/completions", "/auto/v1/chat/completions"):
                     for prompt in ("clean", "truncated"):
+                        wait_telemetry()
                         with contextlib.closing(sqlite3.connect(root / "state.db")) as db:
                             before = model_usage(db)
                         data = json.dumps({"model":"mock-model", "stream":True,
@@ -183,14 +197,21 @@ providers:
                             assert b'"error"' not in body, body
                         else:
                             assert b"data: [DONE]" not in body and b'"stream_error"' in body, body
-                        with contextlib.closing(sqlite3.connect(root / "state.db")) as db:
-                            rows = db.execute("select success from request_attempts where request_id = ?", (request_id,)).fetchall()
-                            assert rows == [(int(prompt == "clean"),)], (request_id, rows, body)
-                            if route.startswith("/auto/"):
+                        # The HTTP stream may finish before its diagnostic records
+                        # are committed. Wait for bounded eventual consistency, then
+                        # retain the exact original accounting assertions.
+                        deadline = time.monotonic() + 5
+                        expected = (1, 0, 7, 3) if prompt == "clean" else (0, 1, 0, 0)
+                        while True:
+                            wait_telemetry()
+                            with contextlib.closing(sqlite3.connect(root / "state.db")) as db:
+                                rows = db.execute("select success from request_attempts where request_id = ?", (request_id,)).fetchall()
                                 after = model_usage(db)
                                 delta = tuple(end - start for start, end in zip(before, after))
-                                expected = (1, 0, 7, 3) if prompt == "clean" else (0, 1, 0, 0)
-                                assert delta == expected, (request_id, delta, expected)
+                            if rows == [(int(prompt == "clean"),)] and (not route.startswith("/auto/") or delta == expected):
+                                break
+                            assert time.monotonic() < deadline, (request_id, rows, delta, expected)
+                            time.sleep(.05)
                         print(route, prompt, "HTTP, SSE, and SQLite attempt verified")
                 for route in ("/v1/chat/completions", "/auto/v1/chat/completions"):
                     for prompt, phase in [("timeout-headers", "response_headers"),
