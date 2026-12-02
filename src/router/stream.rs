@@ -69,10 +69,8 @@ pub(super) async fn open_failover_stream(
 ) -> OpenedStream {
     let mut last_error: Option<GatewayError> = None;
 
-    let mut failed_deployments = std::collections::HashSet::new();
     for candidate in candidates {
         if !budget.available() { return OpenedStream::Failed(last_error.unwrap_or_else(|| budget.error())); }
-        if failed_deployments.contains(&candidate.provider_cb_key) { continue; }
         let provider = match providers.get(&candidate.provider_name) {
             Some(p) => p,
             None => continue,
@@ -90,6 +88,7 @@ pub(super) async fn open_failover_stream(
                 )
             });
 
+        if budget.deployment_blocked(&candidate.provider_name, &model_for_provider) { continue; }
         let pricing = {
             let config = config.load();
             crate::router::core::enforce_model_cost(&config.routing, model_meta.as_ref(),
@@ -110,10 +109,11 @@ pub(super) async fn open_failover_stream(
         };
 
         let mut attempt_request = request.clone();
-        attempt_request.model = model_for_provider;
+        attempt_request.model = model_for_provider.clone();
 
         let mut dispatched_candidate = candidate.clone();
         dispatched_candidate.attempt_index = budget.dispatch();
+        dispatched_candidate.model = model_for_provider;
         let candidate = &dispatched_candidate;
         let attempt_started = std::time::Instant::now();
         let candidate_deadline = budget.deadline().min(tokio::time::Instant::now() + FIRST_CHUNK_TIMEOUT);
@@ -188,7 +188,7 @@ pub(super) async fn open_failover_stream(
                 }
 
                 if blocks_sibling_candidates_for_request(&candidate.provider_name, &error) {
-                    failed_deployments.insert(candidate.provider_cb_key.clone());
+                    budget.block_deployment(&candidate.provider_name, &candidate.model);
                     last_error = Some(error);
                     continue;
                 }
@@ -201,7 +201,7 @@ pub(super) async fn open_failover_stream(
                     | crate::error_classifier::ErrorKind::ConnectionError
                     | crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
                     | crate::error_classifier::ErrorKind::ServerError);
-                if stop_siblings { failed_deployments.insert(candidate.provider_cb_key.clone()); }
+                if stop_siblings { budget.block_deployment(&candidate.provider_name, &candidate.model); }
                 tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
                     key_id = %crate::keyhub::key_fingerprint(&candidate.api_key), attempt_index = candidate.attempt_index,
                     stage = "attempt_end", phase = "response_headers", outcome = "error", error_kind = ?kind, stop_siblings,
@@ -246,7 +246,7 @@ pub(super) async fn open_failover_stream(
                     &candidate.provider_name, &candidate.api_key, &candidate.model, request_id, &error,
                 );
                 if blocks_sibling_candidates_for_request(&candidate.provider_name, &error) {
-                    failed_deployments.insert(candidate.provider_cb_key.clone());
+                    budget.block_deployment(&candidate.provider_name, &candidate.model);
                     last_error = Some(error);
                     continue;
                 }
@@ -258,7 +258,7 @@ pub(super) async fn open_failover_stream(
                     | crate::error_classifier::ErrorKind::ConnectionError
                     | crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
                     | crate::error_classifier::ErrorKind::ServerError);
-                if stop_siblings { failed_deployments.insert(candidate.provider_cb_key.clone()); }
+                if stop_siblings { budget.block_deployment(&candidate.provider_name, &candidate.model); }
                 tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
                     key_id = %crate::keyhub::key_fingerprint(&candidate.api_key), attempt_index = candidate.attempt_index,
                     stage = "attempt_end", phase = "first_event", outcome = "error", error_kind = ?kind, stop_siblings,
@@ -282,7 +282,7 @@ pub(super) async fn open_failover_stream(
                     | crate::error_classifier::ErrorKind::ConnectionError
                     | crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
                     | crate::error_classifier::ErrorKind::ServerError);
-                if stop_siblings { failed_deployments.insert(candidate.provider_cb_key.clone()); }
+                if stop_siblings { budget.block_deployment(&candidate.provider_name, &candidate.model); }
                 tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
                     key_id = %crate::keyhub::key_fingerprint(&candidate.api_key), attempt_index = candidate.attempt_index,
                     stage = "attempt_end", phase = "first_event", outcome = "error", error_kind = ?kind, stop_siblings,
@@ -320,7 +320,7 @@ pub(super) async fn open_failover_stream(
                     | crate::error_classifier::ErrorKind::ConnectionError
                     | crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
                     | crate::error_classifier::ErrorKind::ServerError);
-                if stop_siblings { failed_deployments.insert(candidate.provider_cb_key.clone()); }
+                if stop_siblings { budget.block_deployment(&candidate.provider_name, &candidate.model); }
                 tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
                     key_id = %crate::keyhub::key_fingerprint(&candidate.api_key), attempt_index = candidate.attempt_index,
                     stage = "attempt_end", phase = "first_event", outcome = "error", error_kind = ?kind, stop_siblings,

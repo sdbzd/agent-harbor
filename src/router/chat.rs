@@ -97,7 +97,8 @@ impl crate::Router {
             let cfg = self.config.load();
             crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
         };
-        let request = self.compress_context_if_enabled(&request).await;
+        let request = tokio::time::timeout_at(budget.deadline(), self.compress_context_if_enabled(&request))
+            .await.map_err(|_| budget.error())?;
         let chain = self.model_fallback_chain(&request.model);
         let mut last_error = None;
         for (idx, model) in chain.iter().enumerate() {
@@ -195,7 +196,8 @@ impl crate::Router {
             let cfg = self.config.load();
             crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
         };
-        let request = self.compress_context_if_enabled(&request).await;
+        let request = tokio::time::timeout_at(budget.deadline(), self.compress_context_if_enabled(&request))
+            .await.map_err(|_| budget.error())?;
         self.chat_inner(&request, false, &mut budget).await
     }
 
@@ -256,6 +258,7 @@ impl crate::Router {
                 }
             };
 
+            if budget.deployment_blocked(provider_name, &published_model) { continue; }
             let pricing = {
                 let config = self.config.load();
                 crate::router::core::enforce_model_cost(&config.routing, self.model_meta.as_ref(),
@@ -310,7 +313,6 @@ impl crate::Router {
             for (key_idx, api_key) in keys.into_iter().enumerate() {
                 if !budget.available() { return Err(last_error.unwrap_or_else(|| budget.error())); }
                 let attempt_index = attempt_index as i64;
-                let _is_fallback = attempt_index > 0 || key_idx > 0;
 
                 // Check circuit breaker for this specific key
                 let key_cb_key = format!(
@@ -366,7 +368,7 @@ impl crate::Router {
                     Ok(result) => result,
                     Err(_) => {
                         crate::router::core::record_request_attempt(&self.model_meta, &request_id, dispatch_id,
-                            provider_name, &route.model, &api_key, false, "gateway_deadline", None, None, None, false);
+                            provider_name, &route.model, &api_key, false, "gateway_deadline", None, None, None, dispatch_id > 1);
                         return Err(budget.error());
                     }
                 };
@@ -427,7 +429,7 @@ impl crate::Router {
                             None,
                             None,
                             None,
-                            attempt_index > 0 || key_idx > 0,
+                            dispatch_id > 1,
                         );
 
                         tracing::info!(request_id = %request_id, provider = %provider_name, model = %route.model,
@@ -456,7 +458,7 @@ impl crate::Router {
                             Some(error.http_status()),
                             Some(&crate::error::sanitize_diagnostic(&error.to_string())),
                             crate::router::core::attempt_ledger_cooldown_seconds(&error),
-                            attempt_index > 0 || key_idx > 0,
+                            dispatch_id > 1,
                         );
                         // Record the failure on whichever breaker owns it.
                         let error_kind = classify_error(
@@ -509,6 +511,7 @@ impl crate::Router {
 
                         // Check if we should block sibling candidates
                         if blocks_sibling_candidates_for_request(provider_name, &error) {
+                            budget.block_deployment(provider_name, &published_model);
                             // Keep the error: a model-level rejection *is* the answer.
                             // Dropping it here fell through to the empty-candidate
                             // diagnosis, so the client was told "no available keys" —
@@ -541,7 +544,10 @@ impl crate::Router {
                             error_kind = ?error_kind, elapsed_ms = started.elapsed().as_millis() as u64, stop_siblings,
                             "Upstream nonstream attempt ended");
                         last_error = Some(error);
-                        if stop_siblings { break; }
+                        if stop_siblings {
+                            budget.block_deployment(provider_name, &published_model);
+                            break;
+                        }
                     }
                 }
             }
@@ -639,6 +645,9 @@ impl crate::Router {
             }
         }
 
+        if listing.is_empty() && !self.keyhub.any_inventory_loaded() && self.keyhub.any_catalog_pending() {
+            return GatewayError::CatalogNotReady { retry_after_seconds: 5 };
+        }
         if listing.is_empty() && self.keyhub.any_inventory_loaded() {
             tracing::warn!(
                 request_model = %route.model,
@@ -691,7 +700,8 @@ impl crate::Router {
             let cfg = self.config.load();
             crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
         };
-        let request = self.compress_context_if_enabled(request).await;
+        let request = tokio::time::timeout_at(budget.deadline(), self.compress_context_if_enabled(request))
+            .await.map_err(|_| budget.error())?;
         self.chat_stream_inner(&request, false, &mut budget).await
     }
 
@@ -890,7 +900,7 @@ impl crate::Router {
                 // A1（2026-11-16）：prompt 估算先行——上游流没回 usage 时用它补账。
                 let prompt_token_estimate =
                     crate::models::estimate_message_tokens(&request.messages);
-                let route_model = route.model.clone();
+                let route_model = candidate.model.clone();
                 let attempt_index = candidate.attempt_index;
                 let mut cancellation = crate::router::core::StreamCancellationGuard::new(
                     keyhub.clone(), model_meta.clone(), &request_id, attempt_index, &provider_name,
@@ -1011,7 +1021,7 @@ impl crate::Router {
                                     Some(error.http_status()),
                                     Some(&crate::error::sanitize_diagnostic(&error.to_string())),
                                     crate::router::core::attempt_ledger_cooldown_seconds(&error),
-                                    attempt_index > 0,
+                                    attempt_index > 1,
                                 );
                                 yield Err(error);
                                 return;
@@ -1053,7 +1063,7 @@ impl crate::Router {
                         None,
                         None,
                         None,
-                        attempt_index > 0,
+                        attempt_index > 1,
                     );
                     let elapsed = attempt_started.elapsed();
                     // End-to-end completion throughput includes connection, prefill and
@@ -1209,7 +1219,9 @@ impl crate::Router {
                             error = %crate::error::sanitize_diagnostic(&error.to_string()),
                             "Provider generic OpenAI request failed, trying fallback"
                         );
+                        let stop_siblings = blocks_sibling_candidates_for_request(&provider_name, &error);
                         last_error = Some(error);
+                        if stop_siblings { break; }
                     }
                 }
             }

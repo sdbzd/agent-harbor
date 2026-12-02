@@ -96,7 +96,7 @@ pub(super) fn record_attempt_failure(
         Some(error.http_status()),
         Some(&crate::error::sanitize_diagnostic(&error.to_string())),
         crate::router::core::attempt_ledger_cooldown_seconds(error),
-        candidate.attempt_index > 0,
+        candidate.attempt_index > 1,
     );
 }
 

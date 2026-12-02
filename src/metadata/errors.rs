@@ -37,13 +37,17 @@ impl ModelMetaStore {
         model_id: &str,
         category: &str,
     ) -> GatewayResult<()> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let (provider, model_id, category) = (provider.to_owned(), model_id.to_owned(), category.to_owned());
+        let at = chrono::Local::now();
+        self.submit_telemetry(move |store| store.write_model_error(&provider, &model_id, &category, &at))
+    }
 
-        let db = self.db.lock();
+    fn write_model_error(
+        &self, provider: &str, model_id: &str, category: &str, at: &chrono::DateTime<chrono::Local>,
+    ) -> GatewayResult<()> {
+        let now = at.timestamp();
+        let date = at.format("%Y-%m-%d").to_string();
+        let db = self.request_write_lock()?;
         let mut stmt = db.prepare_cached(
             "INSERT INTO model_errors (provider, model_id, date, category, count, last_error_at)
              VALUES (?1, ?2, ?3, ?4, 1, ?5)
@@ -68,7 +72,7 @@ impl ModelMetaStore {
             .format("%Y-%m-%d")
             .to_string();
 
-        let db = self.db.lock();
+        let db = self.report_db.lock();
         let mut stmt = db.prepare_cached(
             "SELECT category, SUM(count) as total, MAX(last_error_at) as last_at
              FROM model_errors
@@ -100,7 +104,7 @@ impl ModelMetaStore {
             .format("%Y-%m-%d")
             .to_string();
 
-        let db = self.db.lock();
+        let db = self.report_db.lock();
         let mut stmt = db.prepare_cached(
             "SELECT provider, model_id, category, SUM(count) as total
              FROM model_errors

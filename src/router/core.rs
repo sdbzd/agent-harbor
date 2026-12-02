@@ -44,6 +44,8 @@ pub(crate) struct AttemptBudget {
     deadline: tokio::time::Instant,
     max_attempts: u32,
     dispatched: u32,
+    // Actual upstream model, not the alias in the fallback configuration.
+    blocked_deployments: std::collections::HashSet<(String, String)>,
 }
 
 impl AttemptBudget {
@@ -55,6 +57,7 @@ impl AttemptBudget {
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(total_secs),
             max_attempts: retry.map_or(8, |r| r.attempts.max(1)),
             dispatched: 0,
+            blocked_deployments: Default::default(),
         }
     }
     pub(crate) fn restrict_deadline(&mut self, deadline: tokio::time::Instant) {
@@ -63,6 +66,17 @@ impl AttemptBudget {
     pub(crate) fn deadline(&self) -> tokio::time::Instant { self.deadline }
     pub(crate) fn available(&self) -> bool {
         self.dispatched < self.max_attempts && tokio::time::Instant::now() < self.deadline
+    }
+    pub(crate) fn deployment_blocked(&self, provider: &str, model: &str) -> bool {
+        let blocked = self.blocked_deployments.contains(&(provider.to_owned(), model.to_owned()));
+        if blocked {
+            tracing::debug!(provider, model, stage = "blocked_deployment_skip",
+                "Skipping already failed upstream deployment within this request");
+        }
+        blocked
+    }
+    pub(crate) fn block_deployment(&mut self, provider: &str, model: &str) {
+        self.blocked_deployments.insert((provider.to_owned(), model.to_owned()));
     }
     pub(crate) fn dispatch(&mut self) -> i64 {
         self.dispatched = self.dispatched.saturating_add(1);
@@ -78,6 +92,36 @@ impl AttemptBudget {
 #[cfg(test)]
 mod attempt_budget_tests {
     use super::*;
+    #[test]
+    fn blocked_deployment_is_shared_across_aliases_not_providers() {
+        let hub = KeyHub::new(crate::config::RoutingConfig::default());
+        hub.register_provider("nvidia", vec!["test-key".into()]);
+        hub.update_models("nvidia", "test-key", vec!["vendor/model".into()]);
+        let original = hub.resolve_model_for_provider("nvidia", "vendor/model").unwrap();
+        let alias = hub.resolve_model_for_provider("nvidia", "vendor/model:free").unwrap();
+        assert_eq!(original, alias);
+        let mut budget = AttemptBudget::new(120, None);
+        budget.block_deployment("nvidia", &original);
+        assert!(budget.deployment_blocked("nvidia", &alias));
+        assert!(!budget.deployment_blocked("other", &original));
+        // An actually distinct published model must never be collapsed by its spelling.
+        assert!(!budget.deployment_blocked("nvidia", "vendor/model:free"));
+    }
+
+    #[test]
+    fn endpoint_404_stops_siblings_but_ambiguous_404_does_not() {
+        assert!(blocks_sibling_candidates_for_request("nvidia",
+            &GatewayError::http_error(404, "404 page not found", None)));
+        assert!(blocks_sibling_candidates_for_request("nvidia",
+            &GatewayError::http_error(404, "model not found", None)));
+        assert!(!blocks_sibling_candidates_for_request("nvidia",
+            &GatewayError::http_error(404, "resource unavailable for this account", None)));
+        assert!(!blocks_sibling_candidates_for_request("nvidia",
+            &GatewayError::http_error(404, "not found", None)));
+        assert!(!blocks_sibling_candidates_for_request("nvidia",
+            &GatewayError::http_error(401, "invalid credential", None)));
+    }
+
     #[test]
     fn budget_counts_dispatches_across_fallback_layers() {
         let mut budget = AttemptBudget::new(120, None);
@@ -593,6 +637,14 @@ pub fn is_request_size_error(error: &GatewayError) -> bool {
 }
 
 pub fn blocks_sibling_candidates_for_request(provider: &str, error: &GatewayError) -> bool {
+    // Generic route-level 404 is distinct from an entitlement error.
+    // Do not interpret every 404 as a missing endpoint or disable the key.
+    if let GatewayError::HttpError { status: 404, message, .. } = error {
+        let body = message.trim().to_ascii_lowercase();
+        if matches!(body.as_str(), "404 page not found" | "404: 404 page not found") {
+            return true;
+        }
+    }
     let msg = error.to_string().to_lowercase();
     if msg.contains("model not found")
         || msg.contains("model_not_found")

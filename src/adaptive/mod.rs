@@ -202,7 +202,8 @@ pub async fn chat(
     if let Some(reason) = crate::router::core::validate_chat_request_shape(&request) {
         return Err(GatewayError::InvalidRequest(reason));
     }
-    let request = state.router.compress_context_if_enabled(&request).await;
+    let request = tokio::time::timeout_at(deadline, state.router.compress_context_if_enabled(&request))
+        .await.map_err(|_| adaptive_budget_error())?;
     let route_task = route_task(state, &scope, &request.model);
     let agent = scope_agent(&scope).or(request.agent_name.as_deref());
     let profile = build_task_profile(agent, &request, route_task.as_deref());
@@ -210,7 +211,6 @@ pub async fn chat(
     let mut last_error: Option<GatewayError> = None;
     let generated_id = format!("req-{}", uuid::Uuid::new_v4());
     let request_id = request.request_id.as_deref().unwrap_or(&generated_id);
-    let attempt_count = selections.len();
     // 质量闸门配置：热加载，一次请求只读一次。
     let quality_config = state.config.load().routing.quality_guard;
     let mut failed_deployments = std::collections::HashSet::new();
@@ -252,7 +252,7 @@ pub async fn chat(
             record_request_attempt(
                 &state.model_meta,
                 request_id,
-                (attempt_index + 1) as i64,
+                0, // No upstream dispatch; retain the existing unsigned Console contract.
                 &selection.provider,
                 &selection.model,
                 &selection.api_key,
@@ -261,7 +261,7 @@ pub async fn chat(
                 None,
                 Some("reserve_key failed: all keys cooling"),
                 None,
-                attempt_index + 1 < attempt_count,
+                false,
             );
             tracing::warn!(
                 request_id = %request_id,
@@ -305,10 +305,10 @@ pub async fn chat(
             Err(_) => {
                 // This is a request-wide deadline, not proof the provider or key is unhealthy.
                 record_request_attempt(
-                    &state.model_meta, request_id, (attempt_index + 1) as i64,
+                    &state.model_meta, request_id, dispatch_id,
                     &selection.provider, &selection.model, &selection.api_key,
                     false, "gateway_deadline", None, Some("adaptive total budget expired"),
-                    None, false,
+                    None, dispatch_id > 1,
                 );
                 return Err(adaptive_budget_error());
             }
@@ -331,8 +331,7 @@ pub async fn chat(
                         &profile,
                         &selection,
                         issue,
-                        attempt_index,
-                        attempt_count,
+                        dispatch_id,
                         request_id,
                         started,
                         (prompt_tokens, completion_tokens),
@@ -384,7 +383,7 @@ pub async fn chat(
                 record_request_attempt(
                     &state.model_meta,
                     request_id,
-                    (attempt_index + 1) as i64,
+                    dispatch_id,
                     &selection.provider,
                     &selection.model,
                     &selection.api_key,
@@ -393,7 +392,7 @@ pub async fn chat(
                     Some(response.status),
                     None,
                     None,
-                    false,
+                    dispatch_id > 1,
                 );
                 provider_probe.success();
                 key_probe.success();
@@ -407,13 +406,12 @@ pub async fn chat(
                     &profile,
                     &selection,
                     &error,
-                    attempt_index,
-                    attempt_count,
+                    dispatch_id,
                     request_id,
                     started,
                 )
                 .await;
-                if skip_sibling_deployment(&error) { failed_deployments.insert(deployment.clone()); }
+                if skip_sibling_deployment(&selection.provider, &error) { failed_deployments.insert(deployment.clone()); }
                 last_error = Some(error);
             }
         }
@@ -432,7 +430,8 @@ pub fn select_model(
         .ok_or_else(|| GatewayError::ModelNotFound(request.model.clone()))
 }
 
-fn skip_sibling_deployment(error: &GatewayError) -> bool {
+fn skip_sibling_deployment(provider: &str, error: &GatewayError) -> bool {
+    if crate::router::core::blocks_sibling_candidates_for_request(provider, error) { return true; }
     use crate::error_classifier::{classify_error, ErrorKind};
     matches!(classify_error(error.http_status(), &reqwest::header::HeaderMap::new(), &error.to_string()),
         ErrorKind::Timeout | ErrorKind::ConnectionError | ErrorKind::ServerError | ErrorKind::UpstreamSharedRateLimit)

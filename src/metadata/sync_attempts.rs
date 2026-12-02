@@ -49,7 +49,7 @@ impl ModelMetaStore {
 
     /// Get sync status for all sources.
     pub fn get_sync_status(&self) -> GatewayResult<Vec<SyncStatusRow>> {
-        let db = self.db.lock();
+        let db = self.report_db.lock();
         let mut stmt = db.prepare_cached(
             "SELECT source_name, last_sync_at, items_found, items_updated, error_message
              FROM sync_state ORDER BY source_name",
@@ -88,7 +88,23 @@ impl ModelMetaStore {
         cooldown_seconds: Option<i64>,
         fallback: bool,
     ) -> GatewayResult<()> {
+        let (request_id, provider, model_id, key_id, error_category) = (
+            request_id.to_owned(), provider.to_owned(), model_id.to_owned(),
+            key_id.to_owned(), error_category.to_owned());
+        let error_message = error_message.map(|s| s.chars().take(2048).collect::<String>());
         let now = unix_timestamp();
+        self.submit_telemetry(move |store| store.write_request_attempt(
+            &request_id, attempt_index, &provider, &model_id, &key_id,
+            success, &error_category, http_status, error_message.as_deref(),
+            cooldown_seconds, fallback, now))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_request_attempt(
+        &self, request_id: &str, attempt_index: i64, provider: &str, model_id: &str,
+        key_id: &str, success: bool, error_category: &str, http_status: Option<u16>,
+        error_message: Option<&str>, cooldown_seconds: Option<i64>, fallback: bool, now: i64,
+    ) -> GatewayResult<()> {
         let success_int = if success { 1 } else { 0 };
         let fallback_int = if fallback { 1 } else { 0 };
         let error_category = if success { None } else { Some(error_category) };
@@ -233,7 +249,7 @@ impl ModelMetaStore {
         // ⚠️ 时间窗：只取最近 30 分钟内的 attempt。解决脏 created_at 把新近失败挤出 LIMIT N 的问题。
         // 同时 fallback to rowid DESC 保证即使时间戳全错也能拿到最新记录。
         let min_ts = now_secs - 30 * 60;
-        let db = self.db.lock();
+        let db = self.report_db.lock();
         let mut stmt = db.prepare_cached(
             "SELECT id, request_id, attempt_index, provider, model_id, key_id,
                     success, error_category, http_status, error_message,
@@ -271,7 +287,7 @@ impl ModelMetaStore {
 
     /// Return all known provider/model/key deployment states, newest first.
     pub fn get_deployment_states(&self) -> GatewayResult<Vec<DeploymentStateRow>> {
-        let db = self.db.lock();
+        let db = self.report_db.lock();
         let mut stmt = db.prepare_cached(
             "SELECT provider, model_id, key_id, success_count, error_count,
                     consecutive_failures, last_success_at, last_error_at,
@@ -306,7 +322,7 @@ impl ModelMetaStore {
 
     /// Get summary statistics for the dashboard.
     pub fn get_stats(&self) -> GatewayResult<MetaStats> {
-        let db = self.db.lock();
+        let db = self.report_db.lock();
         let total_models: i64 = db
             .query_row("SELECT COUNT(*) FROM model_meta", [], |row| row.get(0))
             .unwrap_or(0);

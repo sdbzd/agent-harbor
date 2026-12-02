@@ -47,7 +47,7 @@ impl ModelMetaStore {
 
     /// Count learned rate-limit observations.
     pub fn learned_rate_limit_count(&self) -> GatewayResult<i64> {
-        let db = self.db.lock();
+        let db = self.report_db.lock();
         Ok(db
             .query_row("SELECT COUNT(*) FROM rate_limit_learned", [], |row| {
                 row.get(0)

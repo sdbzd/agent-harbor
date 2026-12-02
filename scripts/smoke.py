@@ -60,6 +60,17 @@ providers:
                 assert page.status == 200 and b'Agent Harbor' in page.read()
             assert request('/health', 'smoke-inference')[0] == 401
             assert request('/health', 'smoke-management')[0] == 200
+            # A heartbeat is public; the lightweight status still requires management auth.
+            assert request('/admin/status?include_key_waste=false')[0] == 401
+            code, light = request('/admin/status?include_key_waste=false', 'smoke-management')
+            assert code == 200 and light['key_waste_stats_included'] is False, light
+            assert light['key_waste_stats_7d'] is None
+            assert light['telemetry']['background_enabled'] is True, light
+            assert light['telemetry']['failed'] == light['telemetry']['dropped'] == 0
+            assert isinstance(light['providers'], list) and isinstance(light['uptime_seconds'], int)
+            code, full = request('/admin/status', 'smoke-management')
+            assert code == 200 and full['key_waste_stats_included'] is True, full
+            assert isinstance(full['key_waste_stats_7d'], dict)
             assert request('/v1/models')[0] == 401
             # A malformed config must be rejected without dropping live auth.
             config.write_text('not: [valid', encoding='utf-8')

@@ -206,6 +206,35 @@ mod tests {
     }
 
     #[test]
+    fn startup_registration_merges_saved_state_and_durable_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = QuotaJournal::open(dir.path().join("state.db")).unwrap();
+        let now = chrono::Utc::now().timestamp() as u64;
+        let mut checkpoint = KeyState::new("test-key".into());
+        checkpoint.reset_rate_windows(now);
+        checkpoint.rpd_count = 5;
+        checkpoint.tpd_prompt_count = 10;
+        journal.save("p", &checkpoint, 30, true).unwrap();
+
+        let mut saved = checkpoint.clone();
+        saved.rpd_count = 2;
+        saved.tpd_prompt_count = 4;
+        saved.success_count = 9;
+        let config = serde_yaml::from_str("value: test-key\ntpd_limit: 50\n").unwrap();
+        let hub = super::super::KeyHub::with_quota_journal(crate::config::RoutingConfig::default(), journal);
+        hub.register_provider_with_state("p", vec![config], Some(&[saved]));
+        let snapshot = hub.snapshot();
+        let recovered = &snapshot[0].1[0];
+        assert_eq!(recovered.success_count, 9);
+        if recovered.rpd_window_start == checkpoint.rpd_window_start {
+            assert_eq!(recovered.rpd_count, 6);
+            assert_eq!(recovered.tpd_prompt_count, 10);
+            assert_eq!(recovered.recovered_tpd_hold, 30);
+            assert!(hub.reserve_key_with_tokens("p", "test-key", 11).is_none());
+        }
+    }
+
+    #[test]
     fn incomplete_admission_recovers_once_and_expires_by_window() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");

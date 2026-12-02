@@ -349,6 +349,19 @@ impl CircuitBreaker {
         self.probe_epoch.fetch_add(1, Ordering::Relaxed);
         let failures = self.failure_count.fetch_add(1, Ordering::Relaxed) + 1;
         let now = chrono::Utc::now().timestamp() as u64;
+        // Reuse the previous open window; no new state or persistence.
+        // Only repeated transient half-open failures without an upstream delay
+        // get local backoff. Explicit Retry-After remains authoritative.
+        let cooldown = if *state == CircuitState::HalfOpen
+            && explicit_shared_delay.is_none()
+            && cooldown > 0
+            && matches!(kind, ErrorKind::Timeout | ErrorKind::ConnectionError
+                | ErrorKind::ServerError | ErrorKind::UpstreamSharedRateLimit)
+        {
+            let previous = self.open_until.load(Ordering::Relaxed)
+                .saturating_sub(self.last_failure_time.load(Ordering::Relaxed));
+            cooldown.max(previous.min(300)).saturating_mul(2).min(300)
+        } else { cooldown };
         self.last_failure_time.store(now, Ordering::Relaxed);
         let next = now.saturating_add(cooldown);
         match *state {
@@ -727,6 +740,24 @@ mod tests {
         assert_eq!(cb.state(), CircuitState::Closed);
         assert_eq!(cb.failure_count(), 0);
         assert!(cb.check().0);
+    }
+
+    #[test]
+    fn repeated_half_open_failures_back_off_without_overriding_retry_after() {
+        let cb = CircuitBreaker::new("test", CircuitBreakerConfig::default());
+        cb.record_failure_with_retry_after(ErrorKind::UpstreamSharedRateLimit, Some(5));
+        assert_eq!(cb.open_until.load(Ordering::Relaxed) - cb.last_failure_time.load(Ordering::Relaxed), 5);
+        for expected in [40, 80, 160, 300, 300] {
+            *cb.state.write() = CircuitState::HalfOpen;
+            cb.record_failure(ErrorKind::UpstreamSharedRateLimit);
+            assert_eq!(cb.open_until.load(Ordering::Relaxed) - cb.last_failure_time.load(Ordering::Relaxed), expected);
+        }
+        *cb.state.write() = CircuitState::HalfOpen;
+        cb.record_failure_with_retry_after(ErrorKind::UpstreamSharedRateLimit, Some(7));
+        assert_eq!(cb.open_until.load(Ordering::Relaxed) - cb.last_failure_time.load(Ordering::Relaxed), 7);
+        cb.reset();
+        cb.record_failure_with_retry_after(ErrorKind::UpstreamSharedRateLimit, Some(5));
+        assert_eq!(cb.open_until.load(Ordering::Relaxed) - cb.last_failure_time.load(Ordering::Relaxed), 5);
     }
 
     #[test]

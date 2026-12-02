@@ -18,8 +18,7 @@ pub(super) async fn report_adaptive_failure(
     profile: &profile::TaskProfile,
     selection: &AdaptiveSelection,
     error: &GatewayError,
-    attempt_index: usize,
-    attempt_count: usize,
+    dispatch_id: i64,
     request_id: &str,
     started: std::time::Instant,
 ) {
@@ -88,14 +87,14 @@ pub(super) async fn report_adaptive_failure(
     record_request_attempt(
         &state.model_meta,
         request_id,
-        (attempt_index + 1) as i64,
+        dispatch_id,
         &selection.provider,
         &selection.model,
         &selection.api_key,
         false,
         error.category(),
         Some(status_code),
-        Some(&error.to_string()),
+        Some(&crate::error::sanitize_diagnostic(&error.to_string())),
         keywide_cooldown_seconds.map(|v| v as i64).or_else(|| {
             Some(model_deployment_cooldown_seconds_with(
                 &selection.provider,
@@ -104,7 +103,7 @@ pub(super) async fn report_adaptive_failure(
                 honor_retry_after,
             ) as i64)
         }),
-        attempt_index + 1 < attempt_count,
+        dispatch_id > 1,
     );
     match state.route_learning.observe_chat_failure(
         &selection.provider,
@@ -143,7 +142,7 @@ pub(super) async fn report_adaptive_failure(
     tracing::warn!(
         provider = %selection.provider,
         model = %selection.model,
-        attempt = attempt_index + 1,
+        attempt = dispatch_id,
         error = %error,
         stage = "adaptive_route_failed",
         "Adaptive route candidate failed, trying next fallback"
@@ -192,8 +191,7 @@ pub(super) fn report_quality_rejection(
     profile: &profile::TaskProfile,
     selection: &AdaptiveSelection,
     issue: quality::QualityIssue,
-    attempt_index: usize,
-    attempt_count: usize,
+    dispatch_id: i64,
     request_id: &str,
     started: std::time::Instant,
     usage: (Option<u32>, Option<u32>),
@@ -240,7 +238,7 @@ pub(super) fn report_quality_rejection(
     record_request_attempt(
         &state.model_meta,
         request_id,
-        (attempt_index + 1) as i64,
+        dispatch_id,
         &selection.provider,
         &selection.model,
         &selection.api_key,
@@ -249,7 +247,7 @@ pub(super) fn report_quality_rejection(
         Some(200),
         Some(issue.describe()),
         None,
-        attempt_index + 1 < attempt_count,
+        dispatch_id > 1,
     );
     // F1（11-14 复盘）：质量拒绝进 keyhub breaker——连续 quality_threshold 次废
     // 即短冷却该 key（消灭「废 217 次 fail_count=0」的状态失真与黏滞）。
@@ -263,7 +261,7 @@ pub(super) fn report_quality_rejection(
     tracing::warn!(
         provider = %selection.provider,
         model = %selection.model,
-        attempt = attempt_index + 1,
+        attempt = dispatch_id,
         issue = issue.category(),
         stage = "adaptive_quality_rejected",
         "Adaptive candidate returned HTTP 200 but unusable content; switching candidate"
@@ -309,7 +307,6 @@ pub async fn chat_stream(
         .request_id
         .clone()
         .unwrap_or_else(|| format!("req-{}", uuid::Uuid::new_v4()));
-    let attempt_count = selections.len();
     // 质量闸门配置：热加载，一次请求只读一次。
     let quality_config = state.config.load().routing.quality_guard;
     let stream_end_policies = state.config.load().routing.stream_end_policies.clone();
@@ -352,7 +349,7 @@ pub async fn chat_stream(
             record_request_attempt(
                 &state.model_meta,
                 &request_id,
-                (attempt_index + 1) as i64,
+                0, // No upstream dispatch; retain the existing unsigned Console contract.
                 &selection.provider,
                 &selection.model,
                 &selection.api_key,
@@ -361,7 +358,7 @@ pub async fn chat_stream(
                 None,
                 Some("reserve_key failed: all keys cooling"),
                 None,
-                attempt_index + 1 < attempt_count,
+                false,
             );
             tracing::warn!(
                 request_id = %request_id,
@@ -409,10 +406,10 @@ pub async fn chat_stream(
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "Stream opening exhausted the request budget");
                 record_request_attempt(
-                    &state.model_meta, &request_id, (attempt_index + 1) as i64,
+                    &state.model_meta, &request_id, dispatch_id,
                     &selection.provider, &selection.model, &selection.api_key,
                     false, "gateway_deadline", None, Some("adaptive total budget expired"),
-                    None, false,
+                    None, dispatch_id > 1,
                 );
                 return Err(adaptive_budget_error());
             }
@@ -440,13 +437,12 @@ pub async fn chat_stream(
                     &profile,
                     &selection,
                     &error,
-                    attempt_index,
-                    attempt_count,
+                    dispatch_id,
                     &request_id,
                     started,
                 )
                 .await;
-                if skip_sibling_deployment(&error) { failed_deployments.insert(deployment.clone()); }
+                if skip_sibling_deployment(&selection.provider, &error) { failed_deployments.insert(deployment.clone()); }
                 last_error = Some(error);
                 continue;
             }
@@ -566,10 +562,10 @@ pub async fn chat_stream(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "Stream opening exhausted the request budget");
             record_request_attempt(
-                &state.model_meta, &request_id, (attempt_index + 1) as i64,
+                &state.model_meta, &request_id, dispatch_id,
                 &selection.provider, &selection.model, &selection.api_key,
                 false, "gateway_deadline", None, Some("adaptive pre-commit budget expired"),
-                None, false,
+                None, dispatch_id > 1,
             );
             return Err(adaptive_budget_error());
         }
@@ -582,8 +578,7 @@ pub async fn chat_stream(
                 &profile,
                 &selection,
                 issue,
-                attempt_index,
-                attempt_count,
+                dispatch_id,
                 &request_id,
                 started,
                 (
@@ -601,8 +596,8 @@ pub async fn chat_stream(
         }
 
         if let Some(error) = replaceable {
-            report_stream_failure(state, &selection, &request_id, &error);
-            if skip_sibling_deployment(&error) { failed_deployments.insert(deployment.clone()); }
+            report_adaptive_failure(state, &scope, &profile, &selection, &error, dispatch_id, &request_id, started).await;
+            if skip_sibling_deployment(&selection.provider, &error) { failed_deployments.insert(deployment.clone()); }
             last_error = Some(error);
             continue;
         }
@@ -617,8 +612,7 @@ pub async fn chat_stream(
                     &profile,
                     &selection,
                     issue,
-                    attempt_index,
-                    attempt_count,
+                    dispatch_id,
                     &request_id,
                     started,
                     (
@@ -638,8 +632,8 @@ pub async fn chat_stream(
                 let error = GatewayError::UpstreamError(
                     "upstream closed stream without data".into(),
                 );
-                report_stream_failure(state, &selection, &request_id, &error);
-                if skip_sibling_deployment(&error) { failed_deployments.insert(deployment.clone()); }
+                report_adaptive_failure(state, &scope, &profile, &selection, &error, dispatch_id, &request_id, started).await;
+                if skip_sibling_deployment(&selection.provider, &error) { failed_deployments.insert(deployment.clone()); }
                 last_error = Some(error);
                 continue;
             }
@@ -681,7 +675,7 @@ pub async fn chat_stream(
         // 注意：`stall_timeout` 已在上面质量闸门缓冲阶段声明，这里不再重复。
 
         let mut cancellation = crate::router::core::StreamCancellationGuard::new(
-            keyhub.clone(), model_meta.clone(), &stream_request_id, (attempt_index + 1) as i64,
+            keyhub.clone(), model_meta.clone(), &stream_request_id, dispatch_id,
             &provider_name, &route_model, &api_key, prompt_token_estimate, started);
         // All buffered frames were already consumed upstream, even when the
         // client drops the returned stream without polling it.
@@ -742,9 +736,9 @@ pub async fn chat_stream(
                         &outcome_state, &provider_name, &route_model, &outcome_profile, "success",
                     );
                     record_request_attempt(
-                        &model_meta, &stream_request_id, (attempt_index + 1) as i64,
+                        &model_meta, &stream_request_id, dispatch_id,
                         &provider_name, &route_model, &api_key, true, "success",
-                        Some(200), None, None, false,
+                        Some(200), None, None, dispatch_id > 1,
                     );
                     keyhub.report_reserved_success(
                         &provider_name, &api_key, final_prompt, final_completion,
@@ -789,11 +783,11 @@ pub async fn chat_stream(
                             last_usage.1.or(Some(stream_chars.div_ceil(4))),
                         );
                         record_request_attempt(
-                            &model_meta, &stream_request_id, (attempt_index + 1) as i64,
+                            &model_meta, &stream_request_id, dispatch_id,
                             &provider_name, &route_model, &api_key, false, error.category(),
                             Some(error.http_status()),
                             Some(&crate::error::sanitize_diagnostic(&error.to_string())),
-                            None, false,
+                            None, dispatch_id > 1,
                         );
                         if error.is_client_disconnect() {
                             // The downstream client went away; the upstream is
@@ -833,25 +827,3 @@ pub async fn chat_stream(
     Err(last_error.unwrap_or_else(|| GatewayError::ModelNotFound(request.model.clone())))
 }
 
-/// Record a failure that happened before the first chunk was committed.
-pub(super) fn report_stream_failure(
-    state: &AppState,
-    selection: &AdaptiveSelection,
-    request_id: &str,
-    error: &GatewayError,
-) {
-    crate::router::chat::record_stream_failure(
-        &state.circuit_breaker_registry,
-        &state.keyhub,
-        &state.model_meta,
-        &state.route_learning,
-        &state.disabled_models,
-        &format!("{}::{}", selection.provider, selection.model),
-        &format!("{}::{}::{}", selection.provider, selection.model, crate::keyhub::key_fingerprint(&selection.api_key)),
-        &selection.provider,
-        &selection.api_key,
-        &selection.model,
-        request_id,
-        error,
-    );
-}

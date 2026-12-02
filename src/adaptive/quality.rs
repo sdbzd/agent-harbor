@@ -152,6 +152,10 @@ fn has_tool_calls(value: &Value) -> bool {
         .and_then(|calls| calls.as_array())
         .map(|calls| !calls.is_empty())
         .unwrap_or(false)
+        || value.get("function_call").is_some_and(|call| {
+            ["name", "arguments"].iter().any(|field|
+                call.get(*field).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()))
+        })
 }
 
 /// 检测文本是否陷入重复循环。
@@ -426,6 +430,7 @@ fn line_deltas(line: &str) -> (String, String, bool) {
         .unwrap_or_default();
     let reasoning = delta
         .get("reasoning_content")
+        .or_else(|| delta.get("reasoning"))
         .map(crate::models::content_to_text)
         .unwrap_or_default();
     (content, reasoning, has_tool_calls(delta))
@@ -452,6 +457,16 @@ mod tests {
                 "finish_reason": finish_reason
             }]
         })
+    }
+
+    #[test]
+    fn legacy_function_call_is_not_empty_content() {
+        let body = serde_json::json!({"choices":[{"message":{"content":null,
+            "function_call":{"name":"lookup","arguments":"{}"}},"finish_reason":"function_call"}]});
+        assert_eq!(detect_response_quality(&body, &config()), None);
+        let (_, _, has_call) = line_deltas(r#"data: {"choices":[{"delta":{"function_call":{"name":"lookup"}}}]}"#);
+        assert!(has_call);
+        assert!(!has_tool_calls(&serde_json::json!({"function_call":{}})));
     }
 
     #[test]

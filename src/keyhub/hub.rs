@@ -45,8 +45,17 @@ impl KeyHub {
 
     /// Register a provider's keys.
     pub fn register_provider(&self, provider_name: &str, keys: Vec<KeyConfig>) {
+        self.register_provider_with_state(provider_name, keys, None);
+    }
+
+    /// At startup restore JSON health and counters first, then merge the durable
+    /// quota journal once, before making the pool visible to routing.
+    pub fn register_provider_with_state(&self, provider_name: &str, keys: Vec<KeyConfig>, saved: Option<&[KeyState]>) {
         let key_count = keys.len();
         let mut pool = KeyPool::new(provider_name, keys, self.routing.read().clone());
+        if let Some(states) = saved {
+            pool.restore_states(states);
+        }
         pool.attach_quota_journal(self.journal.clone());
         self.pools.insert(provider_name.to_string(), pool);
         tracing::info!(provider = %provider_name, keys_count = key_count, "Registered provider keys");
@@ -1276,6 +1285,19 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
 
 /// Whether any key anywhere has discovered inventory loaded.
     /// Guards diagnostics from claiming model_not_found before discovery ran.
+    /// Only unprobed usable free keys indicate a cold catalogue, not an
+    /// intentionally empty inventory or a completed failed lookup.
+    pub fn any_catalog_pending(&self) -> bool {
+        self.pools.iter().any(|entry| {
+            let keys = entry.value().keys.read();
+            keys.iter().any(|key| key.tier == KeyTier::Free
+                && key.status != KeyStatus::Disabled
+                && key.models.is_empty()
+                && key.models_updated_at.is_none()
+                && key.models_last_error.trim().is_empty())
+        })
+    }
+
     pub fn any_inventory_loaded(&self) -> bool {
         self.pools.iter().any(|entry| {
             let keys = entry.value().keys.read();

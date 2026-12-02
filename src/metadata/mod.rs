@@ -7,6 +7,7 @@
 pub mod learner;
 pub mod sync;
 pub mod store;
+mod telemetry;
 pub mod model_meta;
 pub mod usage;
 pub mod rate_limit;
