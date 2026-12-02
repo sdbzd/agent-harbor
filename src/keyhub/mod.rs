@@ -46,7 +46,10 @@ mod tests {
     fn catalogue_pending_distinguishes_unprobed_and_completed_empty_inventory() {
         let hub = KeyHub::new(test_routing());
         assert!(!hub.any_catalog_pending());
-        hub.register_provider("test", vec!["key1".into()]);
+        hub.register_provider("unknown", vec!["legacy-key".into()]);
+        assert!(!hub.any_catalog_pending(), "unknown tier must not count as a free key");
+        let free = serde_yaml::from_str("value: key1\ntier: free\n").unwrap();
+        hub.register_provider("test", vec![free]);
         assert!(hub.any_catalog_pending());
         hub.update_models("test", "key1", vec![]);
         assert!(!hub.any_catalog_pending());
