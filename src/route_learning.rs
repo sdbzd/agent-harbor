@@ -147,7 +147,14 @@ impl RouteLearning {
                 self.evidence
                     .entry(evidence_key.clone())
                     .and_modify(|e| {
-                e.count += 1;
+                // A transient/auth failure is not corroboration of a
+                // later model entitlement error. Require same-category evidence.
+                if e.error_category != category {
+                    e.count = 0;
+                    e.disabled = false;
+                    e.error_category = category.to_string();
+                }
+                e.count = e.count.saturating_add(1);
                 e.last_occurred_at = now;
                 if persistent && e.count >= self.threshold && !e.disabled {
                     e.disabled = true;
@@ -410,4 +417,17 @@ mod tests {
             .map(|models| models.contains("model-a"))
             .unwrap_or(false));
     }
+    #[test]
+    fn transient_evidence_does_not_count_toward_persistent_threshold() {
+        let (learning, disabled) = setup();
+        let transient = GatewayError::http_error(429, "rate limited", None);
+        let persistent = GatewayError::http_error(403, "model is not available", None);
+        for _ in 0..5 {
+            learning.observe_chat_failure("p", "m", &transient, &disabled, None);
+        }
+        assert!(matches!(learning.observe_chat_failure("p", "m", &persistent, &disabled, None),
+            RouteLearningAction::Recorded { count: 1, .. }));
+        assert!(!learning.is_disabled("p", "m"));
+    }
+
 }

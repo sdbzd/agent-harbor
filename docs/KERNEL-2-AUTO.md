@@ -17,3 +17,11 @@ First integration increment; no new dependencies or databases. Preserve /v1 exac
 3. Extract common request context and outcome/settlement path; migrate Auto first while preserving stream/non-stream and explicit model scope.
 4. Review snapshot freshness, decision budget, candidate re-evaluation, resource opportunity cost and latency prediction. Avoid uncontrolled queue/retry loops.
 5. Three separate review passes: algorithm semantics; concurrency/protocol/crash safety; simplification, measured regression, rollback. Run full CI and controlled live tests before merging. No production release in this increment.
+
+## Increment 2 — bounded Auto replanning
+- Reuse one task profile per live request; bound non-streaming compression by the same deadline as streaming.
+- CandidatePlan is a request-local bounded queue shared by both execution paths. Key-scoped failure promotes an already admitted sibling; transport/shared-pool failure suppresses the same provider/model; quality rejection defers siblings. No new candidates, no new attempts beyond existing budget, no extra upstream probes.
+- Temporary absence of Auto candidates is not a 404. Known concrete free models also get a conservative 503; detailed empty-pool attribution remains pending.
+- Cache metadata within a single selection pass, reuse a configuration snapshot, isolate current failure signals by deployment, and exclude expired/future/recovered events.
+- Add missing pre-commit stream-body failure ledger entries. Preserve stream commitment and quota settlement.
+- Mixed-category evidence no longer reaches a persistent route recommendation threshold. Actual per-key route evidence and fully unified outcome accounting remain pending.

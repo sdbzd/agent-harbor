@@ -6,6 +6,7 @@ pub mod diagnostics;
 pub mod views;
 pub mod selection;
 pub mod stream;
+mod decision;
 
 use selection::*;
 use stream::*;
@@ -204,21 +205,20 @@ pub async fn chat(
     if let Some(reason) = crate::router::core::validate_chat_request_shape(&request) {
         return Err(GatewayError::InvalidRequest(reason));
     }
-    let request = state.router.compress_context_if_enabled(&request).await;
+    let request = tokio::time::timeout_at(deadline, state.router.compress_context_if_enabled(&request))
+        .await.map_err(|_| budget.error())?;
     let route_task = route_task(state, &scope, &request.model);
     let agent = scope_agent(&scope).or(request.agent_name.as_deref());
     let profile = build_task_profile(agent, &request, route_task.as_deref());
-    let selections = select_model_candidates(state, &scope, &request)?;
+    let selections = select_model_candidates_with_profile(state, &scope, &request, &profile)?;
     let mut last_error: Option<GatewayError> = None;
     let generated_id = format!("req-{}", uuid::Uuid::new_v4());
     let request_id = request.request_id.as_deref().unwrap_or(&generated_id);
     let attempt_count = selections.len();
     // 质量闸门配置：热加载，一次请求只读一次。
     let quality_config = state.config.load().routing.quality_guard;
-    let mut failed_deployments = std::collections::HashSet::new();
-    for (attempt_index, selection) in selections.into_iter().enumerate() {
-        let deployment = (selection.provider.clone(), selection.model.clone());
-        if failed_deployments.contains(&deployment) { continue; }
+    let mut plan = decision::CandidatePlan::new(selections);
+    while let Some((attempt_index, selection)) = plan.next() {
         if !budget.available() {
             return Err(last_error.unwrap_or_else(|| budget.error()));
         }
@@ -233,7 +233,7 @@ pub async fn chat(
         };
         if let Err(error) = pricing {
             last_error = Some(error);
-            failed_deployments.insert(deployment);
+            plan.block_deployment(&selection);
             continue;
         }
         let provider_cb_key = format!("{}::{}", selection.provider, selection.model);
@@ -340,6 +340,7 @@ pub async fn chat(
                         (prompt_tokens, completion_tokens),
                         reported,
                     );
+                    plan.on_quality_rejection(&selection);
                     last_error = Some(GatewayError::QualityRejected(format!(
                         "{}: {}",
                         selection.model,
@@ -415,7 +416,7 @@ pub async fn chat(
                     started,
                 )
                 .await;
-                if skip_sibling_deployment(&error) { failed_deployments.insert(deployment.clone()); }
+                plan.on_failure(&selection, &error);
                 last_error = Some(error);
             }
         }
@@ -434,8 +435,3 @@ pub fn select_model(
         .ok_or_else(|| GatewayError::ModelNotFound(request.model.clone()))
 }
 
-fn skip_sibling_deployment(error: &GatewayError) -> bool {
-    use crate::error_classifier::{classify_error, ErrorKind};
-    matches!(classify_error(error.http_status(), &reqwest::header::HeaderMap::new(), &error.to_string()),
-        ErrorKind::Timeout | ErrorKind::ConnectionError | ErrorKind::ServerError | ErrorKind::UpstreamSharedRateLimit)
-}

@@ -1,0 +1,109 @@
+//! Request-local Auto decision plan. No I/O, no global mutations.
+//! Only reorders/suppresses candidates already admitted by the existing policy.
+use super::AdaptiveSelection;
+use crate::error::GatewayError;
+use crate::error_classifier::{classify_error, ErrorKind};
+use std::collections::{HashSet, VecDeque};
+
+pub(super) struct CandidatePlan {
+    remaining: VecDeque<AdaptiveSelection>,
+    blocked: HashSet<(String, String)>,
+    visited: usize,
+}
+
+impl CandidatePlan {
+    pub(super) fn new(candidates: Vec<AdaptiveSelection>) -> Self {
+        Self { remaining: candidates.into(), blocked: HashSet::new(), visited: 0 }
+    }
+
+    pub(super) fn next(&mut self) -> Option<(usize, AdaptiveSelection)> {
+        while let Some(candidate) = self.remaining.pop_front() {
+            let index = self.visited;
+            self.visited += 1;
+            if !self.blocked.contains(&(candidate.provider.clone(), candidate.model.clone())) {
+                return Some((index, candidate));
+            }
+        }
+        None
+    }
+
+    pub(super) fn block_deployment(&mut self, candidate: &AdaptiveSelection) {
+        self.blocked.insert((candidate.provider.clone(), candidate.model.clone()));
+    }
+
+    pub(super) fn on_failure(&mut self, candidate: &AdaptiveSelection, error: &GatewayError) {
+        let kind = classify_error(error.http_status(), &reqwest::header::HeaderMap::new(), &error.to_string());
+        match kind {
+            ErrorKind::Timeout | ErrorKind::ConnectionError | ErrorKind::ServerError
+            | ErrorKind::UpstreamSharedRateLimit => self.block_deployment(candidate),
+            // A different credential may solve an independent credential failure.
+            // Promote at most one already admitted sibling, never add an attempt.
+            ErrorKind::AuthenticationFailed | ErrorKind::RateLimitTransient | ErrorKind::QuotaExhausted => {
+                if let Some(index) = self.remaining.iter().position(|c|
+                    same_deployment(c, candidate) && c.api_key != candidate.api_key) {
+                    if let Some(next) = self.remaining.remove(index) {
+                        self.remaining.push_front(next);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn on_quality_rejection(&mut self, candidate: &AdaptiveSelection) {
+        // Do not permanently disable a model based on one output. Prefer a
+        // different deployment first, retaining siblings as bounded fallbacks.
+        // Stable partition: other deployments first, same deployment last.
+        let (other, siblings): (VecDeque<_>, VecDeque<_>) =
+            self.remaining.drain(..).partition(|c| !same_deployment(c, candidate));
+        self.remaining = other;
+        self.remaining.extend(siblings);
+    }
+}
+
+fn same_deployment(a: &AdaptiveSelection, b: &AdaptiveSelection) -> bool {
+    a.provider == b.provider && a.model == b.model
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn c(provider: &str, model: &str, key: &str) -> AdaptiveSelection {
+        AdaptiveSelection { allow_paid: false, provider: provider.into(), model: model.into(),
+            api_key: key.into(), score: 0, task_kinds: Vec::new() }
+    }
+    fn fixture() -> CandidatePlan {
+        CandidatePlan::new(vec![c("p","m","a"),c("q","m","b"),c("p","m","c"),c("p","n","a")])
+    }
+
+    #[test]
+    fn key_failure_prefers_an_admitted_sibling() {
+        let mut p = fixture();
+        let (_, first) = p.next().unwrap();
+        p.on_failure(&first, &GatewayError::AuthFailed);
+        assert_eq!(p.next().unwrap().1.api_key, "c");
+        assert_eq!(p.next().unwrap().1.provider, "q");
+    }
+
+    #[test]
+    fn transport_failure_skips_only_the_affected_deployment() {
+        let mut p = fixture();
+        let (_, first) = p.next().unwrap();
+        p.on_failure(&first, &GatewayError::Timeout("upstream timeout".into()));
+        assert_eq!(p.next().unwrap().1.provider, "q");
+        assert_eq!(p.next().unwrap().1.model, "n");
+        assert!(p.next().is_none());
+    }
+
+    #[test]
+    fn output_failure_retains_siblings_but_prefers_other_deployments() {
+        let mut p = fixture();
+        let (_, first) = p.next().unwrap();
+        p.on_quality_rejection(&first);
+        assert_eq!(p.next().unwrap().1.provider, "q");
+        assert_eq!(p.next().unwrap().1.model, "n");
+        assert_eq!(p.next().unwrap().1.api_key, "c");
+        assert!(p.next().is_none());
+    }
+}

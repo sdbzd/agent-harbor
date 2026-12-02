@@ -7,6 +7,18 @@ pub(super) fn select_model_candidates(
     scope: &AdaptiveScope,
     request: &ChatCompletionRequest,
 ) -> GatewayResult<Vec<AdaptiveSelection>> {
+    let route_task = route_task(state, scope, &request.model);
+    let agent = scope_agent(scope).or(request.agent_name.as_deref());
+    let profile = build_task_profile(agent, request, route_task.as_deref());
+    select_model_candidates_with_profile(state, scope, request, &profile)
+}
+
+pub(super) fn select_model_candidates_with_profile(
+    state: &AppState,
+    scope: &AdaptiveScope,
+    request: &ChatCompletionRequest,
+    profile: &profile::TaskProfile,
+) -> GatewayResult<Vec<AdaptiveSelection>> {
     ensure_enabled(state)?;
     if let AdaptiveScope::Provider(provider) = scope
         && is_reserved_provider_prefix(provider)
@@ -16,13 +28,10 @@ pub(super) fn select_model_candidates(
         )));
     }
 
-    let route_task = route_task(state, scope, &request.model);
-    let agent = scope_agent(scope).or(request.agent_name.as_deref());
-    let profile = build_task_profile(agent, request, route_task.as_deref());
     let constraints = constraints_for_scope(state, scope)?;
     let exact_model = concrete_requested_model(state, &request.model);
     let candidates = collect_candidates(state, exact_model.as_deref(), &constraints);
-    let scored = rank_candidates(state, &profile, candidates, &constraints, exact_model.as_deref());
+    let scored = rank_candidates(state, profile, candidates, &constraints, exact_model.as_deref());
     let mut selections = scored
         .into_iter()
         .filter_map(|candidate| {
@@ -47,7 +56,19 @@ pub(super) fn select_model_candidates(
                 retry_after_seconds: COLD_START_RETRY_AFTER_SECONDS,
             });
         }
-        return Err(GatewayError::ModelNotFound(request.model.clone()));
+        // A virtual Auto alias is never a missing concrete model.
+        // A known concrete model may be temporarily unavailable. Keep 404
+        // for genuinely absent models; do not invent a Retry-After time.
+        let known = exact_model.as_ref().is_some_and(|requested| {
+            state.keyhub.known_free_models().iter().any(|(provider, model)| {
+                provider_allowed(provider, &constraints) && model == requested
+            })
+        });
+        return Err(if exact_model.is_none() || known {
+            GatewayError::AllProvidersFailed
+        } else {
+            GatewayError::ModelNotFound(request.model.clone())
+        });
     }
 
     // candidate_limit 到此才真正封顶兜底深度（此前只在诊断视图 take 过，真实路径没读）。
@@ -339,60 +360,10 @@ pub(super) fn collect_candidates(
         })
         .collect::<std::collections::HashMap<_, _>>();
     let now = chrono::Utc::now().timestamp();
-    // Key-level history is not evidence about the model: two keys of the same
-    // model must score identically, or the key that happened to serve first keeps
-    // outranking its idle siblings and the pool never rotates. Aggregate the
-    // deployment history per (provider, model) so the score ranks the model and
-    // the key order decides which key carries the request.
-    let mut model_history: std::collections::HashMap<(String, String), (i64, i64, i64, i64)> =
+    // Model history and credential-specific transient evidence are distinct.
+    // The seven-day aggregate is historical usage, not task completion.
+    let mut model_history: std::collections::HashMap<(String, String), (i64, i64)> =
         std::collections::HashMap::new();
-    for deployment in deployment_states.values() {
-        let entry = model_history
-            .entry((deployment.provider.clone(), deployment.model_id.clone()))
-            .or_insert((0, 0, 0, 0));
-        // ⚠️ 成功/失败不再在这里累加。deployment_state 的 success_count /
-        // error_count 是「尝试级」计数（每次重试都算一次），见下面请求级口径的说明。
-        // ⚠️ 「最近」必须按时间窗判定，不能只看 last_error_category 是什么。
-        // deployment_state 里的 last_http_status / last_error_category 是「最后一次
-        // 错误」留下的快照，不会随时间清空。实测 glm-5.3-flash 有 3 把 key 的最后
-        // 一次错误是 1.5 小时前的 timeout（cooldown 早已过期），按「最后一次错误」
-        // 统计会白扣 15 分，把 glm 从第 1 名压到第 7 名。只认 5 分钟内的错误。
-        const SIGNAL_WINDOW_SECS: i64 = 300;
-        if deployment.last_http_status == Some(429)
-            && deployment
-                .last_error_at
-                .is_some_and(|at| now - at <= SIGNAL_WINDOW_SECS)
-        {
-            entry.2 += deployment.consecutive_failures.max(1);
-        }
-        // ⚠️ recent_timeouts 以前硬编码 0（scoring.rs 的惩罚项因此永远为 0，
-        // 超时惩罚是死代码）。超时是「当前仍在阻断」的信号，和 429 同口径：
-        // 只统计最近一次错误是 timeout 且仍在窗口内的部署，不累计终身次数
-        // （否则用得越久的模型惩罚越重，会重演「谁最少被用过谁第一」）。
-        if deployment.last_error_category.as_deref() == Some("timeout")
-            && deployment.consecutive_failures > 0
-            && deployment
-                .last_error_at
-                .is_some_and(|at| now - at <= SIGNAL_WINDOW_SECS)
-        {
-            entry.3 += 1;
-        }
-    }
-    // ⚠️ 成功率必须用「请求级」口径，不能用 deployment_state 的「尝试级」计数。
-    //
-    // 一次请求重试 N 次 = N 次失败 + 1 次成功，所以重试越多、失败数越多，
-    // 请求量越大的模型越吃亏。实测 glm-5.3-flash：309 次请求 / 743 次尝试，
-    // model_usage 口径 94.2% 成功，deployment_state 口径只有 40.1%，
-    // 失败数被放大 24.7 倍（18 vs 445）。
-    //
-    // 而且 deployment_state 是终身累计、从不重置：11-09 那天的旧错误
-    // （prompt_cache_key 400 等）至今还在分母里，会把「当前分数」
-    // 算成「历史平均分」。这与本函数上面 recent_429s / recent_timeouts
-    // 只认 300 秒窗口的口径自相矛盾。
-    //
-    // 改用 model_usage（按请求、按天、7 天窗口）——与「最近 429/超时」
-    // 同口径，只认近期数据，不把历史包袱算进当前分数。
-    // 429 / 超时仍走 deployment_state：那是「当前是否仍在阻断」的实时信号。
     const USAGE_WINDOW_DAYS: i64 = 7;
     let usage_rows = state
         .model_meta
@@ -402,7 +373,7 @@ pub(super) fn collect_candidates(
     for row in usage_rows {
         let entry = model_history
             .entry((row.provider.clone(), row.model_id.clone()))
-            .or_insert((0, 0, 0, 0));
+            .or_insert((0, 0));
         entry.0 = row.total_success.max(0);
         entry.1 = row.total_errors.max(0);
     }
@@ -413,6 +384,7 @@ pub(super) fn collect_candidates(
     let config = state.config.load();
     let exclude_models = &config.adaptive_routing.exclude_models;
     let mut candidates = Vec::new();
+    let mut metadata_cache = std::collections::HashMap::new();
 
     for (provider, keys) in state
         .keyhub
@@ -496,10 +468,9 @@ pub(super) fn collect_candidates(
                     );
                     continue;
                 }
-                let meta = state
-                    .model_meta
-                    .as_ref()
-                    .and_then(|store| store.try_get_model(&provider, model).ok().flatten());
+                let meta = metadata_cache.entry((provider.clone(), model.clone()))
+                    .or_insert_with(|| state.model_meta.as_ref()
+                        .and_then(|store| store.try_get_model(&provider, model).ok().flatten()));
                 if is_paid_catalog_model(meta.as_ref())
                     && !(constraints.allow_paid && key.tier == KeyTier::Paid)
                 {
@@ -516,10 +487,14 @@ pub(super) fn collect_candidates(
                     );
                     continue;
                 }
-                let (model_successes, model_errors, model_429s, model_timeouts) = model_history
+                let (model_successes, model_errors) = model_history
                     .get(&(provider.clone(), model.clone()))
                     .copied()
-                    .unwrap_or((0, 0, 0, 0));
+                    .unwrap_or((0, 0));
+                let (model_429s, model_timeouts) = deployment_state
+                    .map_or((0, 0), |d| recent_failure_signals(now, d.last_error_at,
+                        d.last_success_at, d.consecutive_failures, d.last_http_status,
+                        d.last_error_category.as_deref()));
                 candidates.push(AdaptiveCandidate {
                     provider: provider.clone(),
                     model: model.clone(),
@@ -539,8 +514,7 @@ pub(super) fn collect_candidates(
                     recent_timeouts: model_timeouts,
                     quota_headroom: key.quota_headroom,
                     quota_capacity: key.quota_capacity,
-                    provider_priority: state
-                        .config.load()
+                    provider_priority: config
                         .providers
                         .get(&provider)
                         .map(|provider| provider.priority.min(i32::MAX as u32) as i32)
@@ -654,4 +628,38 @@ pub(super) fn provider_allowed(provider: &str, constraints: &RouteConstraints) -
         return false;
     }
     true
+}
+
+/// Do not punish healthy siblings, future timestamps, or recovered deployments.
+fn recent_failure_signals(
+    now: i64, last_error: Option<i64>, last_success: Option<i64>,
+    consecutive_failures: i64, status: Option<i64>, category: Option<&str>,
+) -> (i64, i64) {
+    let Some(at) = last_error else { return (0, 0); };
+    if consecutive_failures <= 0 || at > now || now.saturating_sub(at) > 300
+        || last_success.is_some_and(|success| success >= at) {
+        return (0, 0);
+    }
+    (if status == Some(429) { consecutive_failures.min(5) } else { 0 },
+     i64::from(category == Some("timeout")))
+}
+
+#[cfg(test)]
+mod kernel_signal_tests {
+    use super::*;
+    #[test]
+    fn recent_signals_expire_and_recovery_clears_them() {
+        assert_eq!(recent_failure_signals(1000, Some(999), None, 2, Some(429), None), (2,0));
+        assert_eq!(recent_failure_signals(1000, Some(999), Some(1000), 2, Some(429), None), (0,0));
+        assert_eq!(recent_failure_signals(1000, Some(699), None, 2, Some(429), None), (0,0));
+        assert_eq!(recent_failure_signals(1000, Some(1001), None, 2, Some(429), None), (0,0));
+        assert_eq!(recent_failure_signals(1000, Some(999), None, 0, Some(429), None), (0,0));
+    }
+
+    #[test]
+    fn grouping_keeps_cross_provider_models_and_interleaves_keys() {
+        let entries = vec![("p1","m","a"),("p1","m","b"),("p2","m","c"),("p3","n","d")];
+        let ranked = dedupe_by_model(entries, 2, |x| (x.0.into(), x.1.into()));
+        assert_eq!(ranked, vec![("p1","m","a"),("p2","m","c"),("p1","m","b")]);
+    }
 }

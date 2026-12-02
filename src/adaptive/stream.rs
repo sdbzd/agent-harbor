@@ -303,7 +303,7 @@ pub async fn chat_stream(
     let route_task = route_task(state, &scope, &request.model);
     let agent = scope_agent(&scope).or(request.agent_name.as_deref());
     let profile = build_task_profile(agent, &request, route_task.as_deref());
-    let selections = select_model_candidates(state, &scope, &request)?;
+    let selections = select_model_candidates_with_profile(state, &scope, &request, &profile)?;
     let mut last_error: Option<GatewayError> = None;
     let request_id = request
         .request_id
@@ -314,10 +314,8 @@ pub async fn chat_stream(
     let quality_config = state.config.load().routing.quality_guard;
     let stream_end_policies = state.config.load().routing.stream_end_policies.clone();
 
-    let mut failed_deployments = std::collections::HashSet::new();
-    for (attempt_index, selection) in selections.into_iter().enumerate() {
-        let deployment = (selection.provider.clone(), selection.model.clone());
-        if failed_deployments.contains(&deployment) { continue; }
+    let mut plan = decision::CandidatePlan::new(selections);
+    while let Some((attempt_index, selection)) = plan.next() {
         if !budget.available() {
             return Err(last_error.unwrap_or_else(|| budget.error()));
         }
@@ -332,7 +330,7 @@ pub async fn chat_stream(
         };
         if let Err(error) = pricing {
             last_error = Some(error);
-            failed_deployments.insert(deployment);
+            plan.block_deployment(&selection);
             continue;
         }
         let provider_cb_key = format!("{}::{}", selection.provider, selection.model);
@@ -446,7 +444,7 @@ pub async fn chat_stream(
                     started,
                 )
                 .await;
-                if skip_sibling_deployment(&error) { failed_deployments.insert(deployment.clone()); }
+                plan.on_failure(&selection, &error);
                 last_error = Some(error);
                 continue;
             }
@@ -592,6 +590,7 @@ pub async fn chat_stream(
                 ),
                 precommit_usage.0.is_some() && precommit_usage.1.is_some(),
             );
+            plan.on_quality_rejection(&selection);
             last_error = Some(GatewayError::QualityRejected(format!(
                 "{}: {}",
                 selection.model,
@@ -602,7 +601,15 @@ pub async fn chat_stream(
 
         if let Some(error) = replaceable {
             report_stream_failure(state, &selection, &request_id, &error);
-            if skip_sibling_deployment(&error) { failed_deployments.insert(deployment.clone()); }
+            record_request_attempt(
+                &state.model_meta, &request_id, (attempt_index + 1) as i64,
+                &selection.provider, &selection.model, &selection.api_key,
+                false, error.category(), Some(error.http_status()),
+                Some(&error.to_string()),
+                crate::router::core::attempt_ledger_cooldown_seconds(&error),
+                attempt_index + 1 < attempt_count,
+            );
+            plan.on_failure(&selection, &error);
             last_error = Some(error);
             continue;
         }
@@ -627,7 +634,8 @@ pub async fn chat_stream(
                     ),
                     precommit_usage.0.is_some() && precommit_usage.1.is_some(),
                 );
-                last_error = Some(GatewayError::QualityRejected(format!(
+                plan.on_quality_rejection(&selection);
+            last_error = Some(GatewayError::QualityRejected(format!(
                     "{}: {}",
                     selection.model,
                     issue.describe()
@@ -639,7 +647,15 @@ pub async fn chat_stream(
                     "upstream closed stream without data".into(),
                 );
                 report_stream_failure(state, &selection, &request_id, &error);
-                if skip_sibling_deployment(&error) { failed_deployments.insert(deployment.clone()); }
+            record_request_attempt(
+                &state.model_meta, &request_id, (attempt_index + 1) as i64,
+                &selection.provider, &selection.model, &selection.api_key,
+                false, error.category(), Some(error.http_status()),
+                Some(&error.to_string()),
+                crate::router::core::attempt_ledger_cooldown_seconds(&error),
+                attempt_index + 1 < attempt_count,
+            );
+                plan.on_failure(&selection, &error);
                 last_error = Some(error);
                 continue;
             }
