@@ -21,12 +21,22 @@ impl ModelMetaStore {
         tokens_reported: bool,
         latency_ms: i64,
     ) -> GatewayResult<()> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let hour = chrono::Local::now().format("%Y-%m-%d %H:00:00").to_string();
+        let (provider, model_id) = (provider.to_owned(), model_id.to_owned());
+        let at = chrono::Local::now();
+        self.submit_telemetry(move |store| store.write_usage(
+            &provider, &model_id, success, prompt_tokens, completion_tokens,
+            tokens_reported, latency_ms, &at))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_usage(
+        &self, provider: &str, model_id: &str, success: bool,
+        prompt_tokens: Option<i64>, completion_tokens: Option<i64>,
+        tokens_reported: bool, latency_ms: i64, at: &chrono::DateTime<chrono::Local>,
+    ) -> GatewayResult<()> {
+        let now = at.timestamp();
+        let date = at.format("%Y-%m-%d").to_string();
+        let hour = at.format("%Y-%m-%d %H:00:00").to_string();
         let prompt_tokens = prompt_tokens.unwrap_or(0).max(0);
         let completion_tokens = completion_tokens.unwrap_or(0).max(0);
         let token_reported = if tokens_reported { 1 } else { 0 };
@@ -177,12 +187,24 @@ impl ModelMetaStore {
         completion_tokens: Option<i64>,
         tokens_reported: bool,
     ) {
-        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let hour = chrono::Local::now().format("%Y-%m-%d %H:00:00").to_string();
+        let (provider_owned, model_owned) = (provider.to_owned(), model_id.to_owned());
+        let at = chrono::Local::now();
+        if let Err(e) = self.submit_telemetry(move |store| store.write_usage_tokens(
+            &provider_owned, &model_owned, prompt_tokens, completion_tokens, tokens_reported, &at)) {
+            tracing::warn!(provider, model_id, error = %e, stage = "sqlite_write_failed", "Late usage update not accepted");
+        }
+    }
+
+    fn write_usage_tokens(
+        &self, provider: &str, model_id: &str, prompt_tokens: Option<i64>,
+        completion_tokens: Option<i64>, tokens_reported: bool, at: &chrono::DateTime<chrono::Local>,
+    ) -> GatewayResult<()> {
+        let date = at.format("%Y-%m-%d").to_string();
+        let hour = at.format("%Y-%m-%d %H:00:00").to_string();
         let prompt = prompt_tokens.unwrap_or(0).max(0);
         let completion = completion_tokens.unwrap_or(0).max(0);
         if prompt == 0 && completion == 0 {
-            return;
+            return Ok(());
         }
         let token_reported = if tokens_reported { 1 } else { 0 };
         let reported_prompt = if tokens_reported { prompt } else { 0 };
@@ -190,7 +212,6 @@ impl ModelMetaStore {
         let estimated_prompt = if tokens_reported { 0 } else { prompt };
         let estimated_completion = if tokens_reported { 0 } else { completion };
 
-        let result = (|| -> GatewayResult<()> {
         let mut conn = self.request_write_lock()?;
         let db = conn.transaction()?;
         {
@@ -269,10 +290,6 @@ impl ModelMetaStore {
         }
         db.commit()?;
         Ok(())
-        })();
-        if let Err(e) = result {
-            tracing::warn!(provider, model_id, error = %e, stage = "sqlite_write_failed", "Atomic late usage update failed");
-        }
     }
 
     /// Get usage stats for the dashboard.
@@ -565,13 +582,23 @@ impl ModelMetaStore {
         prompt_tokens: Option<i64>,
         completion_tokens: Option<i64>,
     ) -> GatewayResult<()> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let (provider, model_id, task_kind) = (provider.to_owned(), model_id.to_owned(), task_kind.to_owned());
+        let agent = agent.map(str::to_owned);
+        let at = chrono::Local::now();
+        self.submit_telemetry(move |store| store.write_task_usage(
+            &provider, &model_id, agent.as_deref(), &task_kind, success,
+            latency_ms, prompt_tokens, completion_tokens, &at))
+    }
 
-        let db = self.db.lock();
+    #[allow(clippy::too_many_arguments)]
+    fn write_task_usage(
+        &self, provider: &str, model_id: &str, agent: Option<&str>, task_kind: &str,
+        success: bool, latency_ms: i64, prompt_tokens: Option<i64>, completion_tokens: Option<i64>,
+        at: &chrono::DateTime<chrono::Local>,
+    ) -> GatewayResult<()> {
+        let now = at.timestamp();
+        let date = at.format("%Y-%m-%d").to_string();
+        let db = self.request_write_lock()?;
         let mut stmt = db.prepare_cached(
             "INSERT INTO model_task_stats (provider, model_id, agent, task_kind, date,
                 request_count, success_count, error_count, total_latency_ms,
@@ -768,11 +795,17 @@ impl ModelMetaStore {
         capability: &str,
         outcome: &str,
     ) -> GatewayResult<()> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let db = self.db.lock();
+        let (provider, model_id, capability, outcome) = (
+            provider.to_owned(), model_id.to_owned(), capability.to_owned(), outcome.to_owned());
+        let now = unix_timestamp();
+        self.submit_telemetry(move |store| store.write_capability_observation(
+            &provider, &model_id, &capability, &outcome, now))
+    }
+
+    fn write_capability_observation(
+        &self, provider: &str, model_id: &str, capability: &str, outcome: &str, now: i64,
+    ) -> GatewayResult<()> {
+        let db = self.request_write_lock()?;
         let mut stmt = db.prepare_cached(
             "INSERT INTO model_capability_observations
                 (provider, model_id, capability, outcome, count, last_observed_at)
