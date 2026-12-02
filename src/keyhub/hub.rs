@@ -45,8 +45,17 @@ impl KeyHub {
 
     /// Register a provider's keys.
     pub fn register_provider(&self, provider_name: &str, keys: Vec<KeyConfig>) {
+        self.register_provider_with_state(provider_name, keys, None);
+    }
+
+    /// At startup restore JSON health and counters first, then merge the durable
+    /// quota journal once, before making the pool visible to routing.
+    pub fn register_provider_with_state(&self, provider_name: &str, keys: Vec<KeyConfig>, saved: Option<&[KeyState]>) {
         let key_count = keys.len();
         let mut pool = KeyPool::new(provider_name, keys, self.routing.read().clone());
+        if let Some(states) = saved {
+            pool.restore_states(states);
+        }
         pool.attach_quota_journal(self.journal.clone());
         self.pools.insert(provider_name.to_string(), pool);
         tracing::info!(provider = %provider_name, keys_count = key_count, "Registered provider keys");
