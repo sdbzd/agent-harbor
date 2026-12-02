@@ -22,7 +22,7 @@ pub struct AdaptiveCandidate {
     pub recent_429s: i64,
     pub recent_timeouts: i64,
     pub quota_headroom: Option<u32>,
-    pub quota_capacity: u32,
+    pub quota: crate::keyhub::QuotaSnapshot,
     pub provider_priority: i32,
     pub prompt_price: Option<f64>,
     pub(crate) runtime: super::learning::RuntimeEstimate,
@@ -78,6 +78,8 @@ pub fn score_candidates(
                 || (constraints.allow_paid && candidate.tier == CandidateTier::Paid)
         })
         .filter(|candidate| hard_capabilities_allow(profile, candidate))
+        // Reject only a proven local reservation bottleneck, not unknown limits.
+        .filter(|candidate| candidate.quota.request_slots(profile.reservation_tokens) != Some(0))
         .map(|candidate| {
             let breakdown = score_breakdown(profile, &candidate);
             let score = breakdown.total();
@@ -155,19 +157,9 @@ fn score_breakdown(profile: &TaskProfile, candidate: &AdaptiveCandidate) -> Scor
     let task_fit = candidate.runtime.task_fit_points();
     let performance = candidate.runtime.performance_points();
     let quota_headroom = quota_headroom_points(candidate.quota_headroom);
-    // 配额容量只做「小加分」，不能压过模型能力。
-    // 旧值 10/7/4/1 让「1000 次/天」的 key 比「100 次/天」多拿 6 分，
-    // 而 openrouter 的 6 把 key 每把 1000 次/天，把 quota 顶到 18 分，
-    // 直接盖过 glm-5.3-flash 的 10 分——渠道 key 多不等于模型好。
-    // 6/4/2/1 保留容量偏好，但不再主导排序。
-    let quota_capacity = match candidate.quota_capacity {
-        1000.. => 6,
-        500..=999 => 4,
-        100..=499 => 2,
-        1..=99 => 1,
-        0 => 0,
-    };
-    let quota = quota_headroom + quota_capacity;
+    // Convert each known limit to equivalent requests of this size, then
+    // use the binding constraint. Unknown is neutral; do not sum RPM/TPM.
+    let quota = quota_headroom + candidate.quota.value_points(profile.reservation_tokens);
     let provider_priority = 5 - candidate.provider_priority.clamp(0, 5);
     let cost = candidate
         .prompt_price

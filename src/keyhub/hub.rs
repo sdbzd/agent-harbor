@@ -651,6 +651,8 @@ impl KeyHub {
                         last_error_status: key.last_error_status,
                         quota_headroom: key_quota_headroom(key, now),
                         quota_capacity: key_request_capacity(key),
+                        quota: quota_snapshot(key, &provider_name, now,
+                            pool.pending_tokens_for_key_id(&key_fingerprint(&key.key))),
                         usage_sort_key: key_usage_sort_key_for_selection(key, now),
                     })
                     .collect();
@@ -758,6 +760,19 @@ impl KeyHub {
             .iter()
             .map(|until| (until - now).clamp(1, 3600))
             .min()
+    }
+
+    /// Earliest local re-admission time for this exact credential, not an
+    /// upstream guarantee. A provider cooldown and key cooldown must BOTH end.
+    pub(crate) fn key_recovery_secs(&self, provider: &str, api_key: &str) -> Option<u64> {
+        let pool = self.pools.get(provider)?;
+        let now = chrono::Utc::now().timestamp() as u64;
+        let keys = pool.keys.read();
+        let key = keys.iter().find(|k| k.key == api_key)?;
+        if key.status == KeyStatus::Disabled { return None; }
+        let until = key.cooldown_until.unwrap_or(0)
+            .max(pool.provider_cooldown_until.load(Ordering::Relaxed));
+        (until > now).then(|| until - now)
     }
 
     pub fn provider_key_status_summary(&self, provider_name: &str) -> String {

@@ -318,9 +318,13 @@ pub async fn chat_stream(
     let stream_end_policies = state.config.load().routing.stream_end_policies.clone();
 
     let mut plan = decision::CandidatePlan::new(selections);
-    while let Some((attempt_index, selection)) = plan.next() {
+    while let Some((attempt_index, selection)) = plan.next_ready(&budget).await {
         if !budget.available() {
             return Err(last_error.unwrap_or_else(|| budget.error()));
+        }
+        if !selection_still_allowed(state, &scope, &request.model, &selection) {
+            last_error = Some(GatewayError::ModelNotAllowed(selection.model.clone()));
+            continue;
         }
         let Some(provider) = state.providers.get(&selection.provider) else {
             last_error = Some(GatewayError::ProviderNotFound(selection.provider));
@@ -341,14 +345,18 @@ pub async fn chat_stream(
         let provider_cb = state.circuit_breaker_registry.get_or_create(&provider_cb_key);
         let key_cb = state.circuit_breaker_registry.get_or_create(&key_cb_key);
         let Some(provider_probe) = provider_cb.acquire() else {
-            last_error = Some(GatewayError::CircuitOpen { circuit: provider_cb_key, retry_after_seconds: provider_cb.cooldown_remaining_secs() });
+            let recovery = provider_cb.cooldown_remaining_secs().max(key_cb.cooldown_remaining_secs());
+            plan.defer(&selection, recovery);
+            last_error = Some(GatewayError::CircuitOpen { circuit: provider_cb_key, retry_after_seconds: recovery });
             continue;
         };
         let Some(key_probe) = key_cb.acquire() else {
-            last_error = Some(GatewayError::CircuitOpen { circuit: key_cb_key, retry_after_seconds: key_cb.cooldown_remaining_secs() });
+            let recovery = key_cb.cooldown_remaining_secs();
+            plan.defer(&selection, recovery);
+            last_error = Some(GatewayError::CircuitOpen { circuit: key_cb_key, retry_after_seconds: recovery });
             continue;
         };
-        let Some(mut in_flight_guard) = state.keyhub.reserve_key_with_tokens(&selection.provider, &selection.api_key, crate::models::estimate_chat_reservation(&request)) else {
+        let Some(mut in_flight_guard) = state.keyhub.reserve_key_with_tokens(&selection.provider, &selection.api_key, profile.reservation_tokens) else {
             // F2（11-14 复盘）：流式路径同样落账本（与非流式分支语义一致）。
             record_request_attempt(
                 &state.model_meta,
@@ -371,9 +379,11 @@ pub async fn chat_stream(
                 stage = "candidate_dropped",
                 "Adaptive stream candidate dropped: no free key (reserve failed)"
             );
+            let recovery = state.keyhub.key_recovery_secs(&selection.provider, &selection.api_key);
+            if let Some(seconds) = recovery { plan.defer(&selection, seconds); }
             last_error = Some(GatewayError::NoAvailableKeys {
                 provider: selection.provider.clone(),
-                retry_after_seconds: state.keyhub.earliest_recovery_secs(&selection.provider),
+                retry_after_seconds: recovery,
             });
             continue;
         };

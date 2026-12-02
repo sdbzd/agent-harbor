@@ -513,7 +513,7 @@ pub(super) fn collect_candidates(
                     recent_429s: model_429s,
                     recent_timeouts: model_timeouts,
                     quota_headroom: key.quota_headroom,
-                    quota_capacity: key.quota_capacity,
+                    quota: key.quota,
                     provider_priority: config
                         .providers
                         .get(&provider)
@@ -622,6 +622,28 @@ pub(super) fn is_non_chat_catalog_model(meta: Option<&crate::metadata::ModelMeta
             !(modality.contains("text") || modality.contains("chat"))
         })
         .unwrap_or(false)
+}
+
+/// Recheck operator policy at dispatch, especially after a bounded wait.
+pub(super) fn selection_still_allowed(state: &AppState, scope: &AdaptiveScope,
+    requested_model: &str, selection: &AdaptiveSelection) -> bool {
+    let Ok(constraints) = constraints_for_scope(state, scope) else { return false; };
+    let config = state.config.load();
+    if !config.adaptive_routing.enabled || !provider_allowed(&selection.provider, &constraints)
+        || (selection.allow_paid && !constraints.allow_paid)
+        || !gate_permits(&state.provider_gates.read(), &selection.provider, &selection.model) {
+        return false;
+    }
+    let allowlist = crate::model_allowlist::allowlist();
+    if allowlist.is_enabled() && !allowlist.permits_on(&selection.model, &selection.provider) {
+        return false;
+    }
+    if let Some(exact) = concrete_requested_model(state, requested_model) {
+        return exact == selection.model;
+    }
+    !state.disabled_models.read().get(&selection.provider).is_some_and(|models| models.contains(&selection.model))
+        && !config.adaptive_routing.exclude_models.iter().any(|entry|
+            entry == &selection.model || entry == &format!("{}/{}", selection.provider, selection.model))
 }
 
 pub(super) fn provider_allowed(provider: &str, constraints: &RouteConstraints) -> bool {

@@ -10,11 +10,13 @@ pub(super) struct CandidatePlan {
     blocked: HashSet<(String, String)>,
     blocked_credentials: HashSet<(String, String)>,
     visited: usize,
+    deferred: Option<(tokio::time::Instant, AdaptiveSelection)>,
+    waited: bool,
 }
 
 impl CandidatePlan {
     pub(super) fn new(candidates: Vec<AdaptiveSelection>) -> Self {
-        Self { remaining: candidates.into(), blocked: HashSet::new(), blocked_credentials: HashSet::new(), visited: 0 }
+        Self { remaining: candidates.into(), blocked: HashSet::new(), blocked_credentials: HashSet::new(), visited: 0, deferred: None, waited: false }
     }
 
     pub(super) fn next(&mut self) -> Option<(usize, AdaptiveSelection)> {
@@ -27,6 +29,35 @@ impl CandidatePlan {
             }
         }
         None
+    }
+
+    // At most one re-admission of an undispatched candidate per request.
+    // Ready alternatives always win; do not extend the common deadline.
+    pub(super) fn defer(&mut self, candidate: &AdaptiveSelection, recovery_secs: u64) {
+        if self.waited || !(1..=2).contains(&recovery_secs) { return; }
+        let at = tokio::time::Instant::now() + std::time::Duration::from_secs(recovery_secs);
+        if self.deferred.as_ref().is_none_or(|(old, _)| at < *old) {
+            self.deferred = Some((at, candidate.clone()));
+        }
+    }
+    pub(super) async fn next_ready(&mut self, budget: &crate::router::core::AttemptBudget)
+        -> Option<(usize, AdaptiveSelection)> {
+        if let Some(next) = self.next() { return Some(next); }
+        let (at, candidate) = self.deferred.take()?;
+        if self.waited || !budget.available()
+            || self.blocked.contains(&(candidate.provider.clone(), candidate.model.clone()))
+            || self.blocked_credentials.contains(&credential_id(&candidate))
+            || at + std::time::Duration::from_secs(3) >= budget.deadline() {
+            return None;
+        }
+        self.waited = true;
+        tracing::debug!(stage = "adaptive_bounded_wait", provider = %candidate.provider,
+            model = %candidate.model, "Recheck previously admitted candidate after local cooldown");
+        tokio::time::sleep_until(at).await;
+        if !budget.available() { return None; }
+        let index = self.visited;
+        self.visited += 1;
+        Some((index, candidate))
     }
 
     pub(super) fn block_deployment(&mut self, candidate: &AdaptiveSelection) {
@@ -142,4 +173,29 @@ mod tests {
         assert_eq!(p.next().unwrap().1.api_key, "c");
         assert!(p.next().is_none());
     }
+    #[tokio::test]
+    async fn ready_alternative_precedes_deferred_candidate_and_deadline_wins() {
+        let mut p = fixture();
+        let (_, first) = p.next().unwrap();
+        p.defer(&first, 1);
+        let mut budget = crate::router::core::AttemptBudget::new(10,None);
+        assert_eq!(p.next_ready(&budget).await.unwrap().1.provider,"q");
+        while p.next().is_some() {}
+        budget.restrict_deadline(tokio::time::Instant::now());
+        assert!(p.next_ready(&budget).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn deferred_candidate_is_rechecked_only_once() {
+        let first = c("p","m","a");
+        let mut p = CandidatePlan::new(vec![]);
+        p.defer(&first, 1);
+        // Avoid a wall-clock sleep in the unit test.
+        p.deferred.as_mut().unwrap().0 = tokio::time::Instant::now();
+        let budget = crate::router::core::AttemptBudget::new(10,None);
+        assert_eq!(p.next_ready(&budget).await.unwrap().1.api_key,"a");
+        p.defer(&first,1);
+        assert!(p.next_ready(&budget).await.is_none());
+    }
+
 }

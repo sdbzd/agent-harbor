@@ -82,6 +82,9 @@ pub struct DiagnosticCandidate {
     /// Legacy numeric display field; consult quota_headroom_known before interpreting.
     pub quota_headroom: u32,
     pub quota_headroom_known: bool,
+    pub known_request_slots: Option<u64>,
+    pub daily_reset_in_secs: Option<u64>,
+    pub estimated_reservation_tokens: u64,
     pub recent_effective_samples: f64,
     pub task_effective_samples: f64,
     pub similar_request_samples: f64,
@@ -227,9 +230,13 @@ pub async fn chat(
     // 质量闸门配置：热加载，一次请求只读一次。
     let quality_config = state.config.load().routing.quality_guard;
     let mut plan = decision::CandidatePlan::new(selections);
-    while let Some((attempt_index, selection)) = plan.next() {
+    while let Some((attempt_index, selection)) = plan.next_ready(&budget).await {
         if !budget.available() {
             return Err(last_error.unwrap_or_else(|| budget.error()));
+        }
+        if !selection_still_allowed(state, &scope, &request.model, &selection) {
+            last_error = Some(GatewayError::ModelNotAllowed(selection.model.clone()));
+            continue;
         }
         let Some(provider) = state.providers.get(&selection.provider) else {
             last_error = Some(GatewayError::ProviderNotFound(selection.provider));
@@ -250,14 +257,18 @@ pub async fn chat(
         let provider_cb = state.circuit_breaker_registry.get_or_create(&provider_cb_key);
         let key_cb = state.circuit_breaker_registry.get_or_create(&key_cb_key);
         let Some(provider_probe) = provider_cb.acquire() else {
-            last_error = Some(GatewayError::CircuitOpen { circuit: provider_cb_key, retry_after_seconds: provider_cb.cooldown_remaining_secs() });
+            let recovery = provider_cb.cooldown_remaining_secs().max(key_cb.cooldown_remaining_secs());
+            plan.defer(&selection, recovery);
+            last_error = Some(GatewayError::CircuitOpen { circuit: provider_cb_key, retry_after_seconds: recovery });
             continue;
         };
         let Some(key_probe) = key_cb.acquire() else {
-            last_error = Some(GatewayError::CircuitOpen { circuit: key_cb_key, retry_after_seconds: key_cb.cooldown_remaining_secs() });
+            let recovery = key_cb.cooldown_remaining_secs();
+            plan.defer(&selection, recovery);
+            last_error = Some(GatewayError::CircuitOpen { circuit: key_cb_key, retry_after_seconds: recovery });
             continue;
         };
-        let Some(mut in_flight_guard) = state.keyhub.reserve_key_with_tokens(&selection.provider, &selection.api_key, crate::models::estimate_chat_reservation(&request)) else {
+        let Some(mut in_flight_guard) = state.keyhub.reserve_key_with_tokens(&selection.provider, &selection.api_key, profile.reservation_tokens) else {
             // F2（11-14 复盘）：候选因 key 冷却被丢弃也要落 attempt 账本——
             // 否则断链请求在账本里只剩「1 attempt」，考古无法归因（v4 D2'②）。
             record_request_attempt(
@@ -281,9 +292,11 @@ pub async fn chat(
                 stage = "candidate_dropped",
                 "Adaptive candidate dropped: no free key (reserve failed)"
             );
+            let recovery = state.keyhub.key_recovery_secs(&selection.provider, &selection.api_key);
+            if let Some(seconds) = recovery { plan.defer(&selection, seconds); }
             last_error = Some(GatewayError::NoAvailableKeys {
                 provider: selection.provider.clone(),
-                retry_after_seconds: state.keyhub.earliest_recovery_secs(&selection.provider),
+                retry_after_seconds: recovery,
             });
             continue;
         };
