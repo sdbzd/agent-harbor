@@ -68,7 +68,12 @@ impl AttemptBudget {
         self.dispatched < self.max_attempts && tokio::time::Instant::now() < self.deadline
     }
     pub(crate) fn deployment_blocked(&self, provider: &str, model: &str) -> bool {
-        self.blocked_deployments.contains(&(provider.to_owned(), model.to_owned()))
+        let blocked = self.blocked_deployments.contains(&(provider.to_owned(), model.to_owned()));
+        if blocked {
+            tracing::debug!(provider, model, stage = "blocked_deployment_skip",
+                "Skipping already failed upstream deployment within this request");
+        }
+        blocked
     }
     pub(crate) fn block_deployment(&mut self, provider: &str, model: &str) {
         self.blocked_deployments.insert((provider.to_owned(), model.to_owned()));
@@ -104,6 +109,8 @@ mod attempt_budget_tests {
             &GatewayError::http_error(404, "model not found", None)));
         assert!(!blocks_sibling_candidates_for_request("nvidia",
             &GatewayError::http_error(404, "resource unavailable for this account", None)));
+        assert!(!blocks_sibling_candidates_for_request("nvidia",
+            &GatewayError::http_error(404, "not found", None)));
         assert!(!blocks_sibling_candidates_for_request("nvidia",
             &GatewayError::http_error(401, "invalid credential", None)));
     }
@@ -627,7 +634,7 @@ pub fn blocks_sibling_candidates_for_request(provider: &str, error: &GatewayErro
     // Do not interpret every 404 as a missing endpoint or disable the key.
     if let GatewayError::HttpError { status: 404, message, .. } = error {
         let body = message.trim().to_ascii_lowercase();
-        if matches!(body.as_str(), "404 page not found" | "404: 404 page not found" | "not found" | "404 not found") {
+        if matches!(body.as_str(), "404 page not found" | "404: 404 page not found") {
             return true;
         }
     }
