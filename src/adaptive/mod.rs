@@ -77,7 +77,7 @@ pub struct DiagnosticCandidate {
     pub recent_errors: i64,
     pub recent_429s: i64,
     pub recent_timeouts: i64,
-    pub quota_headroom: u32,
+    pub quota_headroom: Option<u32>,
     pub breakdown: DiagnosticScoreBreakdown,
 }
 
@@ -202,7 +202,7 @@ pub async fn chat(
     if let Some(reason) = crate::router::core::validate_chat_request_shape(&request) {
         return Err(GatewayError::InvalidRequest(reason));
     }
-    let request = state.router.compress_context_if_enabled(&request).await;
+    let request = state.router.compress_with_budget(&request, &budget).await?;
     let route_task = route_task(state, &scope, &request.model);
     let agent = scope_agent(&scope).or(request.agent_name.as_deref());
     let profile = build_task_profile(agent, &request, route_task.as_deref());

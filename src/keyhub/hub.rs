@@ -642,16 +642,17 @@ impl KeyHub {
                     .iter()
                     .filter(|key| is_request_selectable(key, now))
                     .filter(|key| allow_paid || key.tier == KeyTier::Free)
-                    .map(|key| RouteKeyCandidate {
+                    .map(|key| (key, pool.pending_for_scoring(key)))
+                    .map(|(key, pending)| RouteKeyCandidate {
                         key: key.key.clone(),
                         tier: key.tier,
                         models: key.models.clone(),
                         success_count: key.success_count,
                         total_fail_count: key.total_fail_count,
                         last_error_status: key.last_error_status,
-                        quota_headroom: key_quota_headroom(key, now),
+                        quota_headroom: key_quota_headroom(key, now, pending),
                         quota_capacity: key_request_capacity(key),
-                        usage_sort_key: key_usage_sort_key(key, now),
+                        usage_sort_key: key_usage_sort_key(key, now, pending),
                     })
                     .collect();
                 (provider_name, candidates)
@@ -1331,7 +1332,7 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
                     })
                     .map(|key| FreeKeyCandidate {
                         key: key.key.clone(),
-                        usage_sort_key: key_usage_sort_key_for_selection(key, now),
+                        usage_sort_key: key_usage_sort_key_for_selection(key, now, pool.pending_for_scoring(key)),
                         fail_count: key.fail_count,
                         total_fail_count: key.total_fail_count,
                     })
@@ -1368,7 +1369,7 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
                     .filter(|key| key.tier == KeyTier::Free && is_request_selectable(key, now))
                     .map(|key| FreeKeyCandidate {
                         key: key.key.clone(),
-                        usage_sort_key: key_usage_sort_key_for_selection(key, now),
+                        usage_sort_key: key_usage_sort_key_for_selection(key, now, pool.pending_for_scoring(key)),
                         fail_count: key.fail_count,
                         total_fail_count: key.total_fail_count,
                     })

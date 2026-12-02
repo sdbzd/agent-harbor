@@ -4,7 +4,7 @@
 
 use crate::models::{KeyState, KeyStatus};
 
-pub(super) fn key_usage_score(key: &KeyState, now_secs: u64) -> u32 {
+pub(super) fn key_usage_score(key: &KeyState, now_secs: u64, pending: u32) -> u32 {
     let now_min = now_secs / 60;
     let now_day = (now_secs as i64).saturating_add(key.daily_reset_offset_secs).max(0) as u64 / 86400;
     let rpm_pct = key
@@ -39,23 +39,23 @@ pub(super) fn key_usage_score(key: &KeyState, now_secs: u64) -> u32 {
     );
     let tpm_pct = key
         .tpm_limit
-        .map(|limit| percent_used(tpm_used, limit))
+        .map(|limit| percent_used(tpm_used.saturating_add(pending), limit))
         .unwrap_or(0);
     let tpd_pct = key
         .tpd_limit
-        .map(|limit| percent_used(tpd_used, limit))
+        .map(|limit| percent_used(tpd_used.saturating_add(pending), limit))
         .unwrap_or(0);
 
     rpm_pct.max(rpd_pct).max(tpm_pct).max(tpd_pct)
 }
 
-pub(super) fn key_usage_sort_key(key: &KeyState, now_secs: u64) -> (u32, u32, u32, u32, u32, u32) {
+pub(super) fn key_usage_sort_key(key: &KeyState, now_secs: u64, pending: u32) -> (u32, u32, u32, u32, u32, u32) {
     let now_min = now_secs / 60;
     let now_day = (now_secs as i64).saturating_add(key.daily_reset_offset_secs).max(0) as u64 / 86400;
     let minute_count = current_minute_count(key.rpm_window_start, key.rpm_count, now_min);
     let day_count = current_day_count(key.rpd_window_start, key.rpd_count, now_day);
     (
-        key_usage_score(key, now_secs),
+        key_usage_score(key, now_secs, pending),
         key_capacity_penalty(key),
         day_count,
         minute_count,
@@ -78,8 +78,13 @@ pub(super) fn key_capacity_penalty(key: &KeyState) -> u32 {
     u32::MAX.saturating_sub(capacity)
 }
 
-pub(super) fn key_quota_headroom(key: &KeyState, now_secs: u64) -> u32 {
-    100u32.saturating_sub(key_usage_score(key, now_secs).min(100))
+pub(super) fn key_quota_headroom(key: &KeyState, now_secs: u64, pending: u32) -> Option<u32> {
+    if [key.rpm_limit, key.rpd_limit, key.tpm_limit, key.tpd_limit]
+        .iter().all(Option::is_none)
+    {
+        return None;
+    }
+    Some(100u32.saturating_sub(key_usage_score(key, now_secs, pending).min(100)))
 }
 
 pub(super) fn key_request_capacity(key: &KeyState) -> u32 {
@@ -114,8 +119,9 @@ pub(super) fn is_request_selectable(key: &KeyState, now_secs: u64) -> bool {
 pub(super) fn key_usage_sort_key_for_selection(
     key: &KeyState,
     now_secs: u64,
+    pending: u32,
 ) -> (u32, u32, u32, u32, u32, u32) {
-    let mut sort_key = key_usage_sort_key(key, now_secs);
+    let mut sort_key = key_usage_sort_key(key, now_secs, pending);
     // ㉔ 忙碌感知:in-flight 计入首键(余量%同量级),并发多的 key 排后
     sort_key.0 = sort_key.0.saturating_add(
         key.in_flight.load(std::sync::atomic::Ordering::Relaxed).saturating_mul(10),
@@ -153,3 +159,21 @@ pub(super) fn set_request_limit(
     *source = Some(new_source.to_string());
 }
 
+
+#[cfg(test)]
+mod quota_headroom_tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_unknown_from_unused_and_partially_used() {
+        let mut key = KeyState::new("test".to_owned());
+        assert_eq!(key_quota_headroom(&key, 60, 0), None);
+        key.tpm_limit = Some(100);
+        assert_eq!(key_quota_headroom(&key, 60, 80), Some(20));
+        key.rpm_limit = Some(20);
+        key.rpm_window_start = 1;
+        assert_eq!(key_quota_headroom(&key, 60, 0), Some(100));
+        key.rpm_count = 15;
+        assert_eq!(key_quota_headroom(&key, 60, 0), Some(25));
+    }
+}

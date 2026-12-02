@@ -26,7 +26,7 @@ use crate::config::Config;
 /// occupy a slot.
 async fn concurrency_guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
     // Keep management available even when long-running inference saturates the pool.
-    if !request.uri().path().split('/').any(|segment| segment == "v1") {
+    if request.uri().path() == "/v1/task-results" || !request.uri().path().split('/').any(|segment| segment == "v1") {
         return next.run(request).await;
     }
     let permit = match state.request_semaphore.clone().try_acquire_owned() {
@@ -89,6 +89,58 @@ async fn runtime_guard(State(state): State<AppState>, request: Request, next: Ne
     RUNTIME_READ.scope(read, next.run(request)).await
 }
 
+fn task_id(headers: &axum::http::HeaderMap) -> Option<&str> {
+    headers.get("x-task-id")?.to_str().ok().filter(|value| {
+        (1..=128).contains(&value.len()) && value.bytes().all(|b|
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    })
+}
+
+async fn correlate_task(mut request: Request, next: Next) -> Response {
+    if request.method() != axum::http::Method::POST
+        || !request.uri().path().ends_with("/v1/chat/completions")
+        || !request.headers().contains_key("x-task-id")
+    {
+        return next.run(request).await;
+    }
+    let Some(task) = task_id(request.headers()).map(str::to_owned) else {
+        return (StatusCode::BAD_REQUEST, "Invalid X-Task-Id").into_response();
+    };
+    let id = request.headers().get("x-request-id")
+        .filter(|value| value.to_str().is_ok()).cloned()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string().parse().unwrap());
+    request.headers_mut().insert("x-request-id", id.clone());
+    tracing::info!(stage = "agent_task_request", task_id = %task, request_id = ?id,
+        "Agent task issued a chat request");
+    let mut response = next.run(request).await;
+    response.headers_mut().insert("x-request-id", id);
+    response
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TaskOutcome { Completed, Failed, Cancelled }
+
+#[derive(serde::Deserialize)]
+struct TaskResult {
+    outcome: TaskOutcome,
+    elapsed_ms: u64,
+}
+
+async fn report_task_result(headers: axum::http::HeaderMap, axum::Json(report): axum::Json<TaskResult>) -> Response {
+    let Some(task) = task_id(&headers) else {
+        return (StatusCode::BAD_REQUEST, "Valid X-Task-Id required").into_response();
+    };
+    let outcome = match report.outcome {
+        TaskOutcome::Completed => "completed",
+        TaskOutcome::Failed => "failed",
+        TaskOutcome::Cancelled => "cancelled",
+    };
+    tracing::info!(stage = "agent_task_result", task_id = %task, outcome,
+        agent_elapsed_ms = report.elapsed_ms, "Agent reported terminal task outcome");
+    StatusCode::NO_CONTENT.into_response()
+}
+
 /// Build the full application router.
 ///
 /// Layers run outermost-last, so the auth guard executes before the
@@ -97,6 +149,7 @@ async fn runtime_guard(State(state): State<AppState>, request: Request, next: Ne
 pub fn build(state: AppState, config: &Config) -> Router {
     Router::new()
         // ── OpenAI-compatible inference ──────────────────────────────
+        .route("/v1/task-results", post(report_task_result))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/v1/responses", post(responses))
@@ -300,6 +353,7 @@ pub fn build(state: AppState, config: &Config) -> Router {
             state.clone(),
             concurrency_guard,
         ))
+        .layer(middleware::from_fn(correlate_task))
         // Verify authorization again inside the runtime lease if a credential changed
         // while this already authenticated request waited for the lease.
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))

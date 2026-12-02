@@ -658,3 +658,19 @@ routing:
   confirmed_free_models:
     modelscope: ["your-confirmed-model-id"]
 ```
+
+## Agent task telemetry
+
+For all Chat Completions calls belonging to one task, send the same optional
+`X-Task-Id` (1–128 ASCII letters, digits, dots, underscores or hyphens).
+Generate a fresh opaque UUID per task. The gateway logs the task/request ID
+pair and returns `X-Request-Id` for correlated requests.
+
+After the task ends, POST JSON to `/v1/task-results` using the inference
+credential and the same task header. Example body:
+`{"outcome":"completed","elapsed_ms":18340}`. Outcomes are `completed`,
+`failed`, and `cancelled`. Measure elapsed time on the agent from task start
+through final outcome, including tools and retries. A valid report returns
+HTTP 204 and emits an INFO event with stage `agent_task_result`. Group by
+task ID when analyzing repeated submissions. Track tasks without a report
+as unknown and report their proportion alongside completion rates.

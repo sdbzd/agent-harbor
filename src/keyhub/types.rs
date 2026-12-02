@@ -68,7 +68,7 @@ pub struct RouteKeyCandidate {
     pub success_count: u64,
     pub total_fail_count: u64,
     pub last_error_status: Option<u16>,
-    pub quota_headroom: u32,
+    pub quota_headroom: Option<u32>,
     pub quota_capacity: u32,
     /// Least-used-first ordering key. The adaptive router has no other
     /// tiebreaker between two keys of the same provider, so without it every

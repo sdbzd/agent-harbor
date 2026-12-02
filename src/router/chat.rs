@@ -97,7 +97,7 @@ impl crate::Router {
             let cfg = self.config.load();
             crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
         };
-        let request = self.compress_context_if_enabled(&request).await;
+        let request = self.compress_with_budget(&request, &budget).await?;
         let chain = self.model_fallback_chain(&request.model);
         let mut last_error = None;
         for (idx, model) in chain.iter().enumerate() {
@@ -149,8 +149,7 @@ impl crate::Router {
             let cfg = self.config.load();
             crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
         };
-        let request = tokio::time::timeout_at(budget.deadline(), self.compress_context_if_enabled(&request))
-            .await.map_err(|_| budget.error())?;
+        let request = self.compress_with_budget(&request, &budget).await?;
         let chain = self.model_fallback_chain(&request.model);
         let mut last_error = None;
         for (idx, model) in chain.iter().enumerate() {
@@ -195,7 +194,7 @@ impl crate::Router {
             let cfg = self.config.load();
             crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
         };
-        let request = self.compress_context_if_enabled(&request).await;
+        let request = self.compress_with_budget(&request, &budget).await?;
         self.chat_inner(&request, false, &mut budget).await
     }
 
@@ -691,7 +690,7 @@ impl crate::Router {
             let cfg = self.config.load();
             crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
         };
-        let request = self.compress_context_if_enabled(request).await;
+        let request = self.compress_with_budget(request, &budget).await?;
         self.chat_stream_inner(&request, false, &mut budget).await
     }
 
@@ -1229,12 +1228,34 @@ impl crate::Router {
     /// `src/context_compression.rs` 模块注释）。配置来自 config.yaml 的
     /// `context_compression`（enabled / command / min_message_tokens /
     /// timeout_seconds），热加载即时生效；任何压缩失败原样透传。
-    pub(crate) async fn compress_context_if_enabled(
+    pub(crate) async fn compress_with_budget(
+        &self,
+        request: &ChatCompletionRequest,
+        budget: &crate::router::core::AttemptBudget,
+    ) -> GatewayResult<ChatCompletionRequest> {
+        let started = Instant::now();
+        tokio::time::timeout_at(budget.deadline(), self.compress_context_if_enabled(request))
+            .await
+            .map_err(|_| {
+                tracing::warn!(request_id = ?request.request_id, stage = "context_compression_deadline",
+                    requested_model = %request.model, elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Request deadline reached during context compression");
+                budget.error()
+            })
+    }
+
+    async fn compress_context_if_enabled(
         &self,
         request: &ChatCompletionRequest,
     ) -> ChatCompletionRequest {
         let cfg = &self.config.load().context_compression;
+        let has_tool = request.messages.iter().any(|message| message.role == "tool");
         if !cfg.enabled {
+            if has_tool {
+                tracing::info!(request_id = ?request.request_id, requested_model = %request.model,
+                    stage = "rtk_request", outcome = "disabled", saved_chars = 0, elapsed_ms = 0,
+                    "Tool context forwarded");
+            }
             return request.clone();
         }
         let started = std::time::Instant::now();
@@ -1256,14 +1277,16 @@ impl crate::Router {
                 }
             }
         }
-        if attempted > 0 {
+        if has_tool {
             tracing::info!(
                 request_id = ?request.request_id,
                 stage = "rtk_request",
                 attempts = attempted,
                 blocks = replaced,
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                process_metrics = %crate::context_compression::metrics_snapshot(),
+                requested_model = %request.model,
+                outcome = if replaced > 0 { "compressed" } else if attempted > 0 { "unchanged" } else { "ineligible" },
+                saved_chars = before.saturating_sub(after),
                 before_chars = before,
                 after_chars = after,
                 saved_pct = (100.0 * (before - after) as f64 / before.max(1) as f64) as u32,

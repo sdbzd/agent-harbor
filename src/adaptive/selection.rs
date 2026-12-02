@@ -412,6 +412,7 @@ pub(super) fn collect_candidates(
     // 新增模型默认参与，不会因为忘记勾选而静默消失。
     let config = state.config.load();
     let exclude_models = &config.adaptive_routing.exclude_models;
+    let scoring = state.scoring.effective_scoring(&state.config.load().routing.scoring);
     let mut candidates = Vec::new();
 
     for (provider, keys) in state
@@ -538,6 +539,12 @@ pub(super) fn collect_candidates(
                     recent_429s: model_429s,
                     recent_timeouts: model_timeouts,
                     quota_headroom: key.quota_headroom,
+                    speed_tiebreak: if scoring.enabled && scoring.weight_speed > 0.0 {
+                        state.scoring.score_for(&provider, model)
+                            .map_or(scoring.speed_neutral, |sample| sample.speed)
+                    } else {
+                        0.0
+                    },
                     quota_capacity: key.quota_capacity,
                     provider_priority: state
                         .config.load()
