@@ -1,0 +1,156 @@
+{
+  "schema_version": 1,
+  "source": "bundled_seed",
+  "resources": [
+    {
+      "id": "openrouter",
+      "name": "OpenRouter",
+      "hosts": [
+        "openrouter.ai"
+      ],
+      "official_portal": "https://openrouter.ai/settings/keys",
+      "official_docs": "https://openrouter.ai/docs",
+      "adapter_hint": "openai_compatible",
+      "policy_status": "unverified",
+      "quota": null
+    },
+    {
+      "id": "nvidia",
+      "name": "NVIDIA NIM",
+      "hosts": [
+        "integrate.api.nvidia.com",
+        "api.nvcf.nvidia.com"
+      ],
+      "official_portal": "https://build.nvidia.com/",
+      "official_docs": "https://docs.api.nvidia.com/",
+      "adapter_hint": "nvidia",
+      "policy_status": "unverified",
+      "quota": null
+    },
+    {
+      "id": "cloudflare",
+      "name": "Cloudflare Workers AI",
+      "hosts": [
+        "api.cloudflare.com"
+      ],
+      "official_portal": "https://dash.cloudflare.com/",
+      "official_docs": "https://developers.cloudflare.com/workers-ai/platform/pricing/",
+      "adapter_hint": "cloudflare",
+      "policy_status": "unverified",
+      "quota": null
+    },
+    {
+      "id": "groq",
+      "name": "Groq",
+      "hosts": [
+        "api.groq.com"
+      ],
+      "official_portal": "https://console.groq.com/keys",
+      "official_docs": "https://console.groq.com/docs/rate-limits",
+      "adapter_hint": "openai_compatible",
+      "policy_status": "unverified",
+      "quota": null
+    },
+    {
+      "id": "gemini",
+      "name": "Google Gemini",
+      "hosts": [
+        "generativelanguage.googleapis.com"
+      ],
+      "official_portal": "https://aistudio.google.com/apikey",
+      "official_docs": "https://ai.google.dev/gemini-api/docs/pricing",
+      "adapter_hint": "gemini",
+      "policy_status": "unverified",
+      "quota": null
+    },
+    {
+      "id": "zai",
+      "name": "Z.AI / 智谱",
+      "hosts": [
+        "api.z.ai",
+        "open.bigmodel.cn"
+      ],
+      "official_portal": "https://open.bigmodel.cn/",
+      "official_docs": "https://docs.z.ai/",
+      "adapter_hint": "openai_compatible",
+      "policy_status": "unverified",
+      "quota": null
+    },
+    {
+      "id": "sambanova",
+      "name": "SambaNova",
+      "hosts": [
+        "api.sambanova.ai"
+      ],
+      "official_portal": "https://cloud.sambanova.ai/",
+      "official_docs": "https://docs.sambanova.ai/",
+      "adapter_hint": "openai_compatible",
+      "policy_status": "unverified",
+      "quota": null
+    },
+    {
+      "id": "cerebras",
+      "name": "Cerebras",
+      "hosts": [
+        "api.cerebras.ai"
+      ],
+      "official_portal": "https://cloud.cerebras.ai/",
+      "official_docs": "https://inference-docs.cerebras.ai/",
+      "adapter_hint": "openai_compatible",
+      "policy_status": "unverified",
+      "quota": null
+    },
+    {
+      "id": "modelscope",
+      "name": "ModelScope",
+      "hosts": [
+        "api-inference.modelscope.cn"
+      ],
+      "official_portal": "https://modelscope.cn/",
+      "official_docs": "https://modelscope.cn/docs/",
+      "adapter_hint": "openai_compatible",
+      "policy_status": "unverified",
+      "quota": null
+    },
+    {
+      "id": "mistral",
+      "name": "Mistral",
+      "hosts": [
+        "api.mistral.ai"
+      ],
+      "official_portal": "https://console.mistral.ai/",
+      "official_docs": "https://docs.mistral.ai/",
+      "adapter_hint": "openai_compatible",
+      "policy_status": "unverified",
+      "quota": null
+    },
+    {
+      "id": "cohere",
+      "name": "Cohere",
+      "hosts": [
+        "api.cohere.com",
+        "api.cohere.ai"
+      ],
+      "official_portal": "https://dashboard.cohere.com/",
+      "official_docs": "https://docs.cohere.com/",
+      "adapter_hint": "requires_review",
+      "policy_status": "unverified",
+      "quota": null
+    },
+    {
+      "id": "microsoft-foundry",
+      "name": "Microsoft Foundry",
+      "hosts": [
+        "services.ai.azure.com",
+        "inference.ai.azure.com",
+        "openai.azure.com",
+        "models.ai.azure.com"
+      ],
+      "official_portal": "https://ai.azure.com/",
+      "official_docs": "https://learn.microsoft.com/azure/ai-foundry/",
+      "adapter_hint": "requires_review",
+      "policy_status": "unverified",
+      "quota": null
+    }
+  ]
+}
