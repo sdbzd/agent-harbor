@@ -1,0 +1,113 @@
+name: Publish Harbor portable release
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: harbor-release-v0.3.0-rc.1
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x64-portable
+            executable: free-agent-gateway.exe
+          - os: ubuntu-latest
+            platform: linux-x64
+            executable: free-agent-gateway
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      PACKAGE: agent-harbor-v0.3.0-rc.1-${{ matrix.platform }}
+      EXECUTABLE: ${{ matrix.executable }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo check --locked --all-targets
+      - run: cargo test --locked --all-targets
+      - run: cargo build --locked --release
+      - name: Verify empty database templates
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --locked --example init_databases -- "$RUNNER_TEMP/release-empty-gateway-db"
+          python scripts/verify_db_templates.py "$RUNNER_TEMP/release-empty-gateway-db"
+      - name: Runtime smoke tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/smoke.py "target/release/$EXECUTABLE"
+          python scripts/smoke_stream.py "target/release/$EXECUTABLE"
+          python scripts/smoke_reload.py "target/release/$EXECUTABLE"
+      - name: Stage allowlisted portable files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "dist/$PACKAGE/examples" "dist/$PACKAGE/db/templates"
+          cp "target/release/$EXECUTABLE" "dist/$PACKAGE/"
+          cp README.md README.zh-CN.md CONFIG.md UPGRADE.md LICENSE "dist/$PACKAGE/"
+          cp examples/config.local.yaml "dist/$PACKAGE/examples/"
+          cp db/templates/state.db db/templates/provider-rules.db db/templates/README.md "dist/$PACKAGE/db/templates/"
+      - name: Archive Windows portable package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Compress-Archive -Path "dist/$env:PACKAGE" -DestinationPath "dist/$env:PACKAGE.zip"
+      - name: Archive Linux package
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x "dist/$PACKAGE/$EXECUTABLE"
+          tar -C dist -czf "dist/$PACKAGE.tar.gz" "$PACKAGE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harbor-${{ matrix.platform }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: harbor-*
+          merge-multiple: true
+          path: dist
+      - name: Publish both validated packages
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=v0.3.0-rc.1
+          win="agent-harbor-$tag-windows-x64-portable.zip"
+          linux="agent-harbor-$tag-linux-x64.tar.gz"
+          test -s "dist/$win"
+          test -s "dist/$linux"
+          (cd dist && sha256sum "$win" "$linux" > SHA256SUMS.txt)
+          if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to replace assets."
+            exit 1
+          fi
+          gh release create "$tag" "dist/$win" "dist/$linux" dist/SHA256SUMS.txt \
+            --repo "$GH_REPO" --target "$GITHUB_SHA" --prerelease \
+            --title "Agent Harbor v0.3.0-rc.1" \
+            --notes "Windows x64 portable ZIP and Linux x64 tar.gz only; no installer, Docker image or external database. Includes the native executable, example local configuration, documentation, MIT license and verified empty SQLite templates. Extract to a new directory, copy examples/config.local.yaml to config.yaml and set the documented tokens before first startup. Preserve existing configuration, credentials, runtime databases and logs when upgrading. Linux build uses the GitHub Ubuntu runner and requires compatible system libraries. Both platforms must pass locked Rust tests, release builds, database-template validation and offline runtime/stream/reload smoke tests before publication. Real provider integration and sustained-load validation remain pending."
