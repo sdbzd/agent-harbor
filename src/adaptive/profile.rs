@@ -34,6 +34,7 @@ pub struct TaskProfile {
     pub needs_coding: bool,
     pub needs_long_context: bool,
     pub estimated_prompt_tokens: u32,
+    pub streaming: bool,
     pub latency_preference: LatencyPreference,
     pub cost_preference: CostPreference,
 }
@@ -44,8 +45,21 @@ pub fn build_task_profile(
     route_task: Option<&str>,
 ) -> TaskProfile {
     let text = request_text(request);
-    let lower = text.to_lowercase();
-    let estimated_prompt_tokens = estimate_prompt_tokens(&text);
+    // Prefer the latest user intent for soft task hints; old assistant/tool
+    // output and system boilerplate are not the current task.
+    let lower = request.messages.iter().rev().find(|m| m.role == "user")
+        .map(|m| { let mut parts = Vec::new(); collect_value_text(&m.content, &mut parts);
+            parts.join("\n").to_lowercase() })
+        .unwrap_or_else(|| text.to_lowercase());
+    let mut estimated_prompt_tokens = estimate_prompt_tokens(&text);
+    if let Some(tools) = request.extra.get("tools") {
+        estimated_prompt_tokens = estimated_prompt_tokens.saturating_add(estimate_prompt_tokens(&tools.to_string()));
+    }
+    for message in &request.messages {
+        if let Some(calls) = &message.tool_calls {
+            estimated_prompt_tokens = estimated_prompt_tokens.saturating_add(estimate_prompt_tokens(&calls.to_string()));
+        }
+    }
     let needs_vision = crate::models::request_has_vision(&request.messages);
     // Only protocol-level evidence is a hard capability requirement.
     // Text mentioning tools is not proof that a tool call will be requested.
@@ -64,12 +78,13 @@ pub fn build_task_profile(
         || lower.contains(".ts")
         || lower.contains(".py")
         || agent_lower.contains("coding")
-        || agent_lower.contains("hermes");
+        || ["编程", "代码", "源码", "调试", "编译", "重构"].iter().any(|hint| lower.contains(hint));
     let reasoning_signal = coding_signal
         || lower.contains("reason")
         || lower.contains("plan")
         || lower.contains("debug")
-        || lower.contains("analyze");
+        || lower.contains("analyze")
+        || ["推理", "分析", "论证", "规划"].iter().any(|hint| lower.contains(hint));
     let needs_long_context = estimated_prompt_tokens > 8_000
         || agent_lower.contains("document")
         || matches!(route_task, Some("document" | "long_context"));
@@ -104,6 +119,7 @@ pub fn build_task_profile(
         needs_coding: coding_signal || matches!(route_task, Some("coding")),
         needs_long_context,
         estimated_prompt_tokens,
+        streaming: request.stream.unwrap_or(false),
         latency_preference: LatencyPreference::Interactive,
         cost_preference: CostPreference::Balanced,
     }

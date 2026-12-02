@@ -520,6 +520,7 @@ pub(super) fn collect_candidates(
                         .map(|provider| provider.priority.min(i32::MAX as u32) as i32)
                         .unwrap_or(0),
                     prompt_price: meta.as_ref().and_then(|row| row.pricing_prompt),
+                    runtime: super::learning::RuntimeEstimate::default(),
                 });
             }
         }
@@ -535,10 +536,17 @@ pub(super) fn collect_candidates(
 pub(super) fn rank_candidates(
     state: &AppState,
     profile: &profile::TaskProfile,
-    candidates: Vec<AdaptiveCandidate>,
+    mut candidates: Vec<AdaptiveCandidate>,
     constraints: &RouteConstraints,
     exact_model: Option<&str>,
 ) -> Vec<scoring::ScoredCandidate> {
+    // One estimate per provider/model per selection pass, not per credential.
+    let mut estimates = std::collections::HashMap::new();
+    for candidate in &mut candidates {
+        candidate.runtime = *estimates.entry((candidate.provider.clone(), candidate.model.clone()))
+            .or_insert_with(|| state.scoring.adaptive_learning.estimate(
+                &candidate.provider, &candidate.model, profile));
+    }
     let mut ranked = score_candidates(profile, candidates, constraints);
     let Some(requested) = exact_model else { return ranked; };
     let cfg = state.config.load();

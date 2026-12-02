@@ -182,6 +182,7 @@ pub struct ScoringEngine {
     scores: RwLock<HashMap<(String, String), ScoredCandidate>>,
     /// UI 策略覆盖（PUT /admin/routing/strategy 写入；state.json 持久化；重启恢复）
     routing_override: RwLock<RoutingOverride>,
+    pub(crate) adaptive_learning: crate::adaptive::learning::RuntimeLearning,
 }
 
 impl ScoringEngine {

@@ -24,6 +24,9 @@ pub(super) async fn report_adaptive_failure(
     started: std::time::Instant,
 ) {
     let status_code = error.http_status();
+    // Count observed execution failures, not local deadlines or cancellation.
+    state.scoring.adaptive_learning.observe_error(
+        &selection.provider, &selection.model, profile, error);
     let kind = crate::error_classifier::classify_error(status_code, &reqwest::header::HeaderMap::new(), &error.to_string());
     if kind.penalizes_provider() {
         state.circuit_breaker_registry.get_or_create(&format!("{}::{}", selection.provider, selection.model))
@@ -198,6 +201,7 @@ pub(super) fn report_quality_rejection(
     usage: (Option<u32>, Option<u32>),
     reported: bool,
 ) {
+    state.scoring.adaptive_learning.observe_quality_failure(&selection.provider, &selection.model, profile);
     state.keyhub.add_stream_token_usage(
         &selection.provider, &selection.api_key, usage.0, usage.1,
     );
@@ -599,6 +603,7 @@ pub async fn chat_stream(
         }
 
         if let Some(error) = replaceable {
+            state.scoring.adaptive_learning.observe_error(&selection.provider, &selection.model, &profile, &error);
             report_stream_failure(state, &selection, &request_id, &error);
             record_request_attempt(
                 &state.model_meta, &request_id, (attempt_index + 1) as i64,
@@ -645,7 +650,8 @@ pub async fn chat_stream(
                 let error = GatewayError::UpstreamError(
                     "upstream closed stream without data".into(),
                 );
-                report_stream_failure(state, &selection, &request_id, &error);
+                state.scoring.adaptive_learning.observe_error(&selection.provider, &selection.model, &profile, &error);
+            report_stream_failure(state, &selection, &request_id, &error);
             record_request_attempt(
                 &state.model_meta, &request_id, (attempt_index + 1) as i64,
                 &selection.provider, &selection.model, &selection.api_key,
@@ -671,6 +677,7 @@ pub async fn chat_stream(
                 "Adaptive stream ready to relay");
         }
         let latency_ms = started.elapsed().as_millis() as u64;
+        let first_usable = started.elapsed();
         let outcome_state = AppState::clone(state);
         let outcome_scope = scope.clone();
         let outcome_profile = profile.clone();
@@ -735,9 +742,15 @@ pub async fn chat_stream(
                     let reported = last_usage.0.is_some() && last_usage.1.is_some();
                     let final_prompt = last_usage.0.or(Some(prompt_token_estimate));
                     let final_completion = last_usage.1.or(Some(stream_chars.div_ceil(4)));
+                    let completion_elapsed = started.elapsed();
+                    let completion_ms = completion_elapsed.as_millis().min(u64::MAX as u128) as u64;
+                    outcome_state.scoring.adaptive_learning.observe_success(
+                        &provider_name, &route_model, &outcome_profile, completion_elapsed,
+                        Some(first_usable), final_completion,
+                    );
                     crate::router::core::record_model_usage(
                         &model_meta, &provider_name, &route_model, true,
-                        final_prompt, final_completion, reported, Some(latency_ms),
+                        final_prompt, final_completion, reported, Some(completion_ms),
                     );
                     if let Some(meta) = model_meta.as_ref() {
                         for task in &outcome_selection.task_kinds {
@@ -747,7 +760,7 @@ pub async fn chat_stream(
                                 scope_agent(&outcome_scope),
                                 &format!("{task:?}").to_lowercase(),
                                 true,
-                                latency_ms as i64,
+                                completion_ms.min(i64::MAX as u64) as i64,
                                 final_prompt.map(i64::from),
                                 final_completion.map(i64::from),
                             );
@@ -816,6 +829,8 @@ pub async fn chat_stream(
                             yield Err(error);
                             return;
                         }
+                        outcome_state.scoring.adaptive_learning.observe_error(
+                            &provider_name, &route_model, &outcome_profile, &error);
                         crate::router::chat::record_stream_failure(
                             &cb_registry,
                             &keyhub,

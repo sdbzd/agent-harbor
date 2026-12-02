@@ -7,6 +7,7 @@ pub mod views;
 pub mod selection;
 pub mod stream;
 mod decision;
+pub(crate) mod learning;
 
 use selection::*;
 use stream::*;
@@ -81,6 +82,12 @@ pub struct DiagnosticCandidate {
     /// Legacy numeric display field; consult quota_headroom_known before interpreting.
     pub quota_headroom: u32,
     pub quota_headroom_known: bool,
+    pub recent_effective_samples: f64,
+    pub task_effective_samples: f64,
+    pub similar_request_samples: f64,
+    pub estimated_completion_ms: Option<u64>,
+    pub estimated_first_usable_ms: Option<u64>,
+    pub effective_completion_tokens_per_second: Option<f64>,
     pub breakdown: DiagnosticScoreBreakdown,
 }
 
@@ -88,6 +95,8 @@ pub struct DiagnosticCandidate {
 pub struct DiagnosticScoreBreakdown {
     pub capability_match: i32,
     pub reliability: i32,
+    pub task_fit: i32,
+    pub performance: i32,
     pub quota: i32,
     pub provider_priority: i32,
     pub cost: i32,
@@ -397,6 +406,10 @@ pub async fn chat(
                     None,
                     None,
                     false,
+                );
+                state.scoring.adaptive_learning.observe_success(
+                    &selection.provider, &selection.model, &profile,
+                    started.elapsed(), None, completion_tokens,
                 );
                 provider_probe.success();
                 key_probe.success();

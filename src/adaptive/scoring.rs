@@ -25,6 +25,7 @@ pub struct AdaptiveCandidate {
     pub quota_capacity: u32,
     pub provider_priority: i32,
     pub prompt_price: Option<f64>,
+    pub(crate) runtime: super::learning::RuntimeEstimate,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -41,6 +42,8 @@ pub struct RouteConstraints {
 pub struct ScoreBreakdown {
     pub capability_match: i32,
     pub reliability: i32,
+    pub task_fit: i32,
+    pub performance: i32,
     pub quota: i32,
     pub provider_priority: i32,
     pub cost: i32,
@@ -49,7 +52,7 @@ pub struct ScoreBreakdown {
 
 impl ScoreBreakdown {
     pub fn total(&self) -> i32 {
-        self.capability_match + self.reliability + self.quota + self.provider_priority + self.cost
+        self.capability_match + self.reliability + self.task_fit + self.performance + self.quota + self.provider_priority + self.cost
             - self.penalty
     }
 }
@@ -131,7 +134,10 @@ fn score_breakdown(profile: &TaskProfile, candidate: &AdaptiveCandidate) -> Scor
     let mut capability_match = 20;
     capability_match += capability_score(profile.needs_vision, candidate.supports_vision);
     capability_match += capability_score(profile.needs_tools, candidate.supports_tools);
-    capability_match += capability_score(profile.needs_reasoning, candidate.supports_reasoning);
+    // Reasoning is a soft preference, not a protocol requirement.
+    capability_match += if profile.needs_reasoning { match candidate.supports_reasoning {
+        Some(true) => 20, None => 10, Some(false) => 0,
+    } } else { 0 };
     capability_match += task_model_bonus(profile, &candidate.model);
     if profile.needs_long_context
         && candidate
@@ -143,7 +149,11 @@ fn score_breakdown(profile: &TaskProfile, candidate: &AdaptiveCandidate) -> Scor
 
     // Share the Beta-Bernoulli estimator; keep the existing cold-start
     // prior (5/15) rather than rewarding a single successful request.
-    let reliability = adaptive_reliability(candidate.recent_successes, candidate.recent_errors);
+    let baseline = crate::scoring::expected_reliability(
+        candidate.recent_successes as f64, candidate.recent_errors as f64, 1.0, 2.0);
+    let reliability = (15.0 * candidate.runtime.blended_reliability(baseline)).round() as i32;
+    let task_fit = candidate.runtime.task_fit_points();
+    let performance = candidate.runtime.performance_points();
     let quota_headroom = quota_headroom_points(candidate.quota_headroom);
     // 配额容量只做「小加分」，不能压过模型能力。
     // 旧值 10/7/4/1 让「1000 次/天」的 key 比「100 次/天」多拿 6 分，
@@ -176,6 +186,8 @@ fn score_breakdown(profile: &TaskProfile, candidate: &AdaptiveCandidate) -> Scor
     ScoreBreakdown {
         capability_match,
         reliability,
+        task_fit,
+        performance,
         quota,
         provider_priority,
         cost,
@@ -235,6 +247,7 @@ fn capability_score(required: bool, support: Option<bool>) -> i32 {
     }
 }
 
+#[cfg(test)]
 fn adaptive_reliability(successes: i64, failures: i64) -> i32 {
     (15.0 * crate::scoring::expected_reliability(
         successes as f64, failures as f64, 1.0, 2.0,
