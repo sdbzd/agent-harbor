@@ -101,6 +101,9 @@ impl crate::Router {
             }
         }
 
+        if !self.keyhub.any_inventory_loaded() && self.keyhub.any_catalog_pending() {
+            return Err(GatewayError::CatalogNotReady { retry_after_seconds: 5 });
+        }
         Err(GatewayError::ModelNotFound(model.to_string()))
     }
 
