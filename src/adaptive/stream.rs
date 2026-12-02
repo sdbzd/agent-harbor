@@ -349,7 +349,7 @@ pub async fn chat_stream(
             record_request_attempt(
                 &state.model_meta,
                 &request_id,
-                -((attempt_index + 1) as i64),
+                0, // No upstream dispatch; retain the existing unsigned Console contract.
                 &selection.provider,
                 &selection.model,
                 &selection.api_key,
@@ -827,25 +827,3 @@ pub async fn chat_stream(
     Err(last_error.unwrap_or_else(|| GatewayError::ModelNotFound(request.model.clone())))
 }
 
-/// Record a failure that happened before the first chunk was committed.
-pub(super) fn report_stream_failure(
-    state: &AppState,
-    selection: &AdaptiveSelection,
-    request_id: &str,
-    error: &GatewayError,
-) {
-    crate::router::chat::record_stream_failure(
-        &state.circuit_breaker_registry,
-        &state.keyhub,
-        &state.model_meta,
-        &state.route_learning,
-        &state.disabled_models,
-        &format!("{}::{}", selection.provider, selection.model),
-        &format!("{}::{}::{}", selection.provider, selection.model, crate::keyhub::key_fingerprint(&selection.api_key)),
-        &selection.provider,
-        &selection.api_key,
-        &selection.model,
-        request_id,
-        error,
-    );
-}
