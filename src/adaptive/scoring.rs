@@ -32,10 +32,20 @@ pub struct AdaptiveCandidate {
 pub struct RouteConstraints {
     pub provider: Option<String>,
     pub provider_group: Option<Vec<String>>,
+    pub groups: Option<Vec<crate::config::RoutingGroupConfig>>,
     pub allow_paid: bool,
     /// 有效候选上限（全局或组级覆盖解析后的值）。None=未设，调用方按不限处理。
     /// 这是让 candidate_limit 真正作用到兜底路径的载体，不再是只喂诊断视图的死字段。
     pub candidate_limit: Option<usize>,
+}
+
+impl RouteConstraints {
+    pub(crate) fn group_allows_model(&self, provider: &str, model: &str) -> bool {
+        self.groups.as_ref().is_none_or(|groups| groups.iter().any(|group|
+            group.enabled && group.contains_provider(provider)
+            && (group.models.is_empty() || group.matches_model(model)
+                || group.matches_model(&format!("{provider}/{model}")))))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -113,7 +123,7 @@ fn route_allows(candidate: &AdaptiveCandidate, constraints: &RouteConstraints) -
     {
         return false;
     }
-    true
+    constraints.group_allows_model(&candidate.provider, &candidate.model)
 }
 
 fn hard_capabilities_allow(profile: &TaskProfile, candidate: &AdaptiveCandidate) -> bool {
@@ -123,8 +133,7 @@ fn hard_capabilities_allow(profile: &TaskProfile, candidate: &AdaptiveCandidate)
     if profile.needs_tools && candidate.supports_tools == Some(false) {
         return false;
     }
-    if profile.needs_long_context
-        && let Some(context_window) = candidate.context_window
+    if let Some(context_window) = candidate.context_window
         && context_window < profile.estimated_prompt_tokens as i64
     {
         return false;
@@ -172,8 +181,10 @@ fn score_breakdown(profile: &TaskProfile, candidate: &AdaptiveCandidate) -> Scor
     // 排序就退化成「谁最少被用过谁第一」——glm-5.3-flash、deepseek-v4.1 这类主力
     // 反而排不到前面。错误率已经由 reliability（0~15，本身就是比例）承担，这里只
     // 惩罚「当前仍在阻断」的信号，并各自封顶，避免无限累积。
-    let penalty = (candidate.recent_429s.clamp(0, 5) as i32 * 5)
-        + (candidate.recent_timeouts.clamp(0, 5) as i32 * 5);
+    // A short deployment-local risk signal, not another full reliability
+    // score. Capacity/reliability already account for much of this evidence.
+    let penalty = (candidate.recent_429s.clamp(0, 2) as i32 * 2)
+        .max(candidate.recent_timeouts.clamp(0, 1) as i32 * 2);
 
     ScoreBreakdown {
         capability_match,

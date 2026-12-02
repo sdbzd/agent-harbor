@@ -17,6 +17,7 @@ pub(crate) fn record_stream_failure(
     request_id: &str,
     error: &GatewayError,
 ) {
+    if error.is_client_disconnect() { return; }
     let error_kind = classify_error(
         error.http_status(),
         &reqwest::header::HeaderMap::new(),

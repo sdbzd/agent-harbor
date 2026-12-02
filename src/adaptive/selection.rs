@@ -213,7 +213,11 @@ pub(super) fn constraints_for_scope(
     scope: &AdaptiveScope,
 ) -> GatewayResult<RouteConstraints> {
     let config = state.config.load();
-    let ar = &config.adaptive_routing;
+    constraints_from_config(&config.adaptive_routing, scope)
+}
+
+fn constraints_from_config(ar: &crate::config::AdaptiveRoutingConfig,
+    scope: &AdaptiveScope) -> GatewayResult<RouteConstraints> {
     let global_allow_paid = ar.allow_paid;
     let global_limit = ar.candidate_limit;
     // 该作用域是否「明确归属唯一一个组」——只有这种情况组级覆盖才不含糊地生效：
@@ -245,23 +249,21 @@ pub(super) fn constraints_for_scope(
             ..RouteConstraints::default()
         }),
         AdaptiveScope::Agent(agent) => {
-            let groups = ar
-                .agent_profiles
-                .get(agent)
-                .filter(|p| p.enabled)
-                .map(|profile| profile.provider_groups.clone())
-                .unwrap_or_default();
-            let providers = groups
-                .iter()
-                .filter_map(|group| ar.routing_groups.get(group))
-                .flat_map(|group| group.providers.clone())
-                .collect::<Vec<_>>();
+            let profile = ar.agent_profiles.get(agent).filter(|p| p.enabled)
+                .ok_or_else(|| GatewayError::InvalidRequest("unknown or disabled agent".into()))?;
+            let groups = &profile.provider_groups;
+            let providers = groups.iter()
+                .filter_map(|group| ar.routing_groups.get(group).filter(|g| g.enabled))
+                .flat_map(|group| group.providers.clone()).collect::<Vec<_>>();
             Ok(RouteConstraints {
-                provider_group: if providers.is_empty() {
+                provider_group: if groups.is_empty() {
                     None
                 } else {
                     Some(providers)
                 },
+                groups: if groups.is_empty() { None } else { Some(groups.iter()
+                    .filter_map(|name| ar.routing_groups.get(name).filter(|g| g.enabled))
+                    .cloned().collect()) },
                 allow_paid,
                 candidate_limit: Some(candidate_limit),
                 ..RouteConstraints::default()
@@ -274,13 +276,14 @@ pub(super) fn constraints_for_scope(
             ..RouteConstraints::default()
         }),
         AdaptiveScope::ProviderGroup(group) => {
-            let Some(group) = ar.routing_groups.get(group) else {
+            let Some(group) = ar.routing_groups.get(group).filter(|g| g.enabled) else {
                 return Err(GatewayError::InvalidRequest(
-                    "unknown provider group".into(),
+                    "unknown or disabled provider group".into(),
                 ));
             };
             Ok(RouteConstraints {
                 provider_group: Some(group.providers.clone()),
+                groups: Some(vec![group.clone()]),
                 allow_paid,
                 candidate_limit: Some(candidate_limit),
                 ..RouteConstraints::default()
@@ -394,11 +397,13 @@ pub(super) fn collect_candidates(
         if !provider_allowed(&provider, constraints) {
             continue;
         }
+        if !config.providers.get(&provider).is_some_and(|p| p.enabled) { continue; }
         let openrouter = config.providers.get(&provider).is_some_and(|pcfg| {
             crate::providers::openai_compatible::is_openrouter(&provider, &pcfg.base_url)
         });
         for key in keys {
             for model in &key.models {
+                if !constraints.group_allows_model(&provider, model) { continue; }
                 if !crate::router::core::model_confirmed_free(&config.routing, &provider, model) {
                     continue;
                 }
@@ -631,6 +636,8 @@ pub(super) fn selection_still_allowed(state: &AppState, scope: &AdaptiveScope,
     let Ok(constraints) = constraints_for_scope(state, scope) else { return false; };
     let config = state.config.load();
     if !config.adaptive_routing.enabled || !provider_allowed(&selection.provider, &constraints)
+        || !config.providers.get(&selection.provider).is_some_and(|p| p.enabled)
+        || !constraints.group_allows_model(&selection.provider, &selection.model)
         || (selection.allow_paid && !constraints.allow_paid)
         || !gate_permits(&state.provider_gates.read(), &selection.provider, &selection.model) {
         return false;
@@ -692,5 +699,41 @@ mod kernel_signal_tests {
         let entries = vec![("p1","m","a"),("p1","m","b"),("p2","m","c"),("p3","n","d")];
         let ranked = dedupe_by_model(entries, 2, |x| (x.0.into(), x.1.into()));
         assert_eq!(ranked, vec![("p1","m","a"),("p2","m","c"),("p1","m","b")]);
+    }
+}
+
+#[cfg(test)]
+mod kernel_scope_tests {
+    use super::*;
+    #[test]
+    fn disabled_or_missing_groups_never_expand_agent_scope() {
+        let mut ar = crate::config::AdaptiveRoutingConfig::default();
+        let mut agent = crate::config::AdaptiveAgentProfile::default();
+        agent.provider_groups = vec!["gone".into(), "off".into()];
+        ar.agent_profiles.insert("a".into(), agent);
+        ar.routing_groups.insert("off".into(), crate::config::RoutingGroupConfig {
+            enabled:false, providers:vec!["p".into()], ..Default::default()
+        });
+        let c=constraints_from_config(&ar,&AdaptiveScope::Agent("a".into())).unwrap();
+        assert!(!provider_allowed("p",&c));
+        assert!(constraints_from_config(&ar,&AdaptiveScope::ProviderGroup("off".into())).is_err());
+        assert!(constraints_from_config(&ar,&AdaptiveScope::Agent("unknown".into())).is_err());
+        ar.agent_profiles.get_mut("a").unwrap().enabled=false;
+        assert!(constraints_from_config(&ar,&AdaptiveScope::Agent("a".into())).is_err());
+    }
+    #[test]
+    fn group_membership_is_a_union_of_pairs_not_cross_product() {
+        let mut ar = crate::config::AdaptiveRoutingConfig::default();
+        for (name,provider,model) in [("a","p","m"),("b","q","n")] {
+            ar.routing_groups.insert(name.into(), crate::config::RoutingGroupConfig {
+                enabled:true,providers:vec![provider.into()],models:vec![model.into()],..Default::default()
+            });
+        }
+        ar.agent_profiles.insert("agent".into(),crate::config::AdaptiveAgentProfile {
+            provider_groups:vec!["a".into(),"b".into()],..Default::default()
+        });
+        let c=constraints_from_config(&ar,&AdaptiveScope::Agent("agent".into())).unwrap();
+        assert!(c.group_allows_model("p","m")); assert!(c.group_allows_model("q","n"));
+        assert!(!c.group_allows_model("p","n")); assert!(!c.group_allows_model("q","m"));
     }
 }

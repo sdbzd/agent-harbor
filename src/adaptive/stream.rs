@@ -23,6 +23,12 @@ pub(super) async fn report_adaptive_failure(
     started: std::time::Instant,
 ) {
     let status_code = error.http_status();
+    if error.is_client_disconnect() {
+        record_request_attempt(&state.model_meta, request_id, dispatch_id,
+            &selection.provider, &selection.model, &selection.api_key,
+            false, "client_disconnect", None, None, None, dispatch_id > 1);
+        return;
+    }
     // Count observed execution failures, not local deadlines or cancellation.
     state.scoring.adaptive_learning.observe_error(
         &selection.provider, &selection.model, profile, error);
@@ -51,10 +57,14 @@ pub(super) async fn report_adaptive_failure(
             state.keyhub.report_gateway_error(&selection.provider, &selection.api_key, error);
             None
         } else {
-            report_real_model_key_cooldown_with(
+            let cooldown = report_real_model_key_cooldown_with(
                 &state.keyhub, &selection.provider, &selection.api_key,
                 &selection.model, error, honor_retry_after,
-            )
+            );
+            if cooldown.is_none() {
+                state.keyhub.report_gateway_error(&selection.provider, &selection.api_key, error);
+            }
+            cooldown
         }
     } else { None };
     if let Some(meta) = state.model_meta.as_ref() {
@@ -566,6 +576,10 @@ pub async fn chat_stream(
         }
 
         if tokio::time::Instant::now() >= deadline {
+            if precommit_usage.0.is_some() && precommit_usage.1.is_some() {
+                state.keyhub.add_stream_token_usage(&selection.provider, &selection.api_key, precommit_usage.0, precommit_usage.1);
+                in_flight_guard.mark_accounted();
+            }
             tracing::info!(request_id = %request_id, attempt_index = dispatch_id,
                 stage = "stream_open_deadline", route = "adaptive",
                 phase = if first_event_elapsed.is_some() { "quality_buffer" } else { "first_event" },
@@ -608,6 +622,14 @@ pub async fn chat_stream(
         }
 
         if let Some(error) = replaceable {
+            // A complete upstream usage pair can settle the reservation.
+            // Without it, keep the existing uncertain hold (do not charge
+            // observed estimates on top of the same reservation).
+            if precommit_usage.0.is_some() && precommit_usage.1.is_some() {
+                state.keyhub.add_stream_token_usage(&selection.provider, &selection.api_key,
+                    precommit_usage.0, precommit_usage.1);
+                in_flight_guard.mark_accounted();
+            }
             state.scoring.adaptive_learning.observe_error(&selection.provider, &selection.model, &profile, &error);
             report_stream_failure(state, &selection, &request_id, &error);
             record_request_attempt(

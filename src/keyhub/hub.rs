@@ -618,6 +618,10 @@ impl KeyHub {
         &self,
         allow_paid: bool,
     ) -> Vec<(String, Vec<RouteKeyCandidate>)> {
+        self.routing_candidate_infos_inner(allow_paid, false)
+    }
+
+    fn routing_candidate_infos_inner(&self, allow_paid: bool, preview: bool) -> Vec<(String, Vec<RouteKeyCandidate>)> {
         self.pools
             .iter()
             .map(|entry| {
@@ -629,15 +633,31 @@ impl KeyHub {
                     if now < cooldown_until {
                         return (provider_name, Vec::new());
                     }
-                    pool.provider_cooldown_until.store(0, Ordering::Relaxed);
-                    pool.provider_fail_count.store(0, Ordering::Relaxed);
+                    if !preview {
+                        pool.provider_cooldown_until.store(0, Ordering::Relaxed);
+                        pool.provider_fail_count.store(0, Ordering::Relaxed);
+                    }
                 }
 
-                let mut keys = pool.keys.write();
-                pool.recover_expired(&mut keys);
-                for key in keys.iter_mut() {
-                    key.reset_rate_windows(now);
-                }
+                // Diagnostic requests must not mutate live recovery state.
+                let mut preview_keys;
+                let mut live_keys;
+                let keys: &mut [crate::models::KeyState] = if preview {
+                    preview_keys = pool.keys.read().clone();
+                    for key in &mut preview_keys {
+                        if (key.status == KeyStatus::Probing && key.cooldown_until.is_none())
+                            || (matches!(key.status, KeyStatus::Cooldown | KeyStatus::RateLimited)
+                                && key.cooldown_until.is_some_and(|until| now >= until)) {
+                            key.status = KeyStatus::Available;
+                        }
+                    }
+                    &mut preview_keys
+                } else {
+                    live_keys = pool.keys.write();
+                    pool.recover_expired(&mut live_keys);
+                    &mut live_keys
+                };
+                for key in keys.iter_mut() { key.reset_rate_windows(now); }
                 let candidates = keys
                     .iter()
                     .filter(|key| is_request_selectable(key, now))
@@ -679,7 +699,7 @@ impl KeyHub {
     }
 
     fn routing_candidate_infos_with_order(&self, allow_paid: bool, preview: bool) -> Vec<(String, Vec<RouteKeyCandidate>)> {
-        let mut infos = self.routing_candidate_infos(allow_paid);
+        let mut infos = self.routing_candidate_infos_inner(allow_paid, preview);
         for (provider_name, keys) in infos.iter_mut() {
             match self.routing.read().strategy {
                 RoutingStrategy::LeastRate | RoutingStrategy::LoadBalance => {
