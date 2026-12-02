@@ -22,6 +22,7 @@ pub mod limit_policy;
 pub mod providers;
 pub mod provider_rules;
 pub mod rate_rules;
+pub mod radar;
 pub mod rate_spec;
 pub mod drift;
 pub mod route_learning;
