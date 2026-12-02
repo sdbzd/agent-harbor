@@ -68,7 +68,20 @@ pub async fn admin_config_get(State(state): State<AppState>) -> Json<serde_json:
 }
 
 /// GET /admin/status — Full gateway status with per-key rate data.
-pub async fn admin_status(State(state): State<AppState>) -> Json<serde_json::Value> {
+#[derive(Debug, serde::Deserialize)]
+pub struct AdminStatusQuery {
+    // Preserve the complete response for existing web and API clients.
+    #[serde(default = "default_include_key_waste")]
+    include_key_waste: bool,
+}
+
+fn default_include_key_waste() -> bool { true }
+
+pub async fn admin_status(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<AdminStatusQuery>,
+) -> Json<serde_json::Value> {
+    let status_started = std::time::Instant::now();
     let health_states = state.health_registry.snapshot();
     let uptime = state.start_time.elapsed().as_secs();
     let total_requests = state
@@ -178,6 +191,19 @@ pub async fn admin_status(State(state): State<AppState>) -> Json<serde_json::Val
         }));
     }
 
+    // Console's frequent snapshot does not consume the seven-day SQL aggregate.
+    // Keep it available to existing clients, but never run the SQL on an async worker.
+    let waste = if query.include_key_waste {
+        let state_for_stats = state.clone();
+        tokio::task::spawn_blocking(move || crate::api::admin::key_waste_stats_7d(&state_for_stats.model_meta))
+            .await.unwrap_or_else(|_| json!({}))
+    } else {
+        serde_json::Value::Null
+    };
+    let elapsed_ms = status_started.elapsed().as_millis() as u64;
+    if elapsed_ms >= 1000 {
+        tracing::warn!(elapsed_ms, include_key_waste = query.include_key_waste, "Slow admin status snapshot");
+    }
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_seconds": uptime,
@@ -186,7 +212,9 @@ pub async fn admin_status(State(state): State<AppState>) -> Json<serde_json::Val
         "providers": providers_detail,
         // F6（11-14 复盘）：key 级 7 天内容废率——把"假健康"暴露给管理员
         // （11-14: 0bc8a 废 217 次 fail_count=0，面板曾显示全部 available）
-        "key_waste_stats_7d": crate::api::admin::key_waste_stats_7d(&state.model_meta),
+        "key_waste_stats_7d": waste,
+        "key_waste_stats_included": query.include_key_waste,
+        "status_build_ms": elapsed_ms,
         "fallback_chain": state.config.load().fallback,
         "healthy_count": healthy + degraded,
         "degraded_count": degraded,
