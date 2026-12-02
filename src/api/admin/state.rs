@@ -215,6 +215,7 @@ pub async fn admin_status(
         "key_waste_stats_7d": waste,
         "key_waste_stats_included": query.include_key_waste,
         "status_build_ms": elapsed_ms,
+        "telemetry": state.model_meta.as_ref().map(|meta| meta.telemetry_status_json()),
         "fallback_chain": state.config.load().fallback,
         "healthy_count": healthy + degraded,
         "degraded_count": degraded,
