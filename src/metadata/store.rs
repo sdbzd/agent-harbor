@@ -433,6 +433,16 @@ mod wal_isolation_tests {
             store.record_usage("test", "paid", true, Some(10), Some(2), true, 1).unwrap();
         }
         assert_eq!(store.get_usage_lifetime().unwrap().total_prompt_tokens, 10);
+        {
+            // WAL must allow readers to see committed pricing during an
+            // outstanding write transaction, not expose an uncommitted free price.
+            let writer = store.db.lock();
+            writer.execute_batch("BEGIN IMMEDIATE;
+                UPDATE model_meta SET pricing_prompt=0 WHERE provider='test' AND model_id='paid';").unwrap();
+            assert!(store.model_has_positive_price("test", "paid").unwrap());
+            assert_eq!(store.list_models(Some("test")).unwrap().len(), 1);
+            writer.execute_batch("ROLLBACK").unwrap();
+        }
         store.upsert_model("test", "paid", None, None, None, None, None, None,
             Some(0.0), Some(0.0), None, None, None, None, None, "test").unwrap();
         assert!(!store.model_has_positive_price("test", "paid").unwrap());
