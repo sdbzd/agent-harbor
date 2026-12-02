@@ -215,8 +215,7 @@ providers:
                                 after = model_usage(db)
                                 delta = tuple(end - start for start, end in zip(before, after))
                             if len(rows) == 1 and rows[0][0] == int(prompt == "clean") and (not route.startswith("/auto/") or delta == expected):
-                                if route == "/v1/chat/completions":
-                                    assert rows[0][1] == 0, (request_id, "first dispatch marked fallback", rows)
+                                assert rows[0][1] == 0, (request_id, "first dispatch marked fallback", rows)
                                 break
                             assert time.monotonic() < deadline, (request_id, rows, delta, expected)
                             time.sleep(.05)
