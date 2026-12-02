@@ -94,10 +94,17 @@ mod attempt_budget_tests {
     use super::*;
     #[test]
     fn blocked_deployment_is_shared_across_aliases_not_providers() {
+        let hub = KeyHub::new(crate::config::RoutingConfig::default());
+        hub.register_provider("nvidia", vec!["test-key".into()]);
+        hub.update_models("nvidia", "test-key", vec!["vendor/model".into()]);
+        let original = hub.resolve_model_for_provider("nvidia", "vendor/model").unwrap();
+        let alias = hub.resolve_model_for_provider("nvidia", "vendor/model:free").unwrap();
+        assert_eq!(original, alias);
         let mut budget = AttemptBudget::new(120, None);
-        budget.block_deployment("nvidia", "vendor/model");
-        assert!(budget.deployment_blocked("nvidia", "vendor/model"));
-        assert!(!budget.deployment_blocked("other", "vendor/model"));
+        budget.block_deployment("nvidia", &original);
+        assert!(budget.deployment_blocked("nvidia", &alias));
+        assert!(!budget.deployment_blocked("other", &original));
+        // An actually distinct published model must never be collapsed by its spelling.
         assert!(!budget.deployment_blocked("nvidia", "vendor/model:free"));
     }
 
