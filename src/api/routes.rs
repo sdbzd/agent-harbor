@@ -140,6 +140,7 @@ pub fn build(state: AppState, config: &Config) -> Router {
         .route("/admin/drift", get(admin_drift_index))
         .route("/admin/config", get(admin_config_get))
         .route("/admin/status", get(admin_status))
+        .route("/admin/radar/resources", get(crate::radar::resources))
         .route("/admin/events", get(admin_events))
         // 控制台日志页：进程内 tracing 环形缓冲（真实事件，非缓存文件）
         .route("/admin/logs", get(admin_logs))
