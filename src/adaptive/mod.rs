@@ -392,7 +392,7 @@ pub async fn chat(
                     Some(response.status),
                     None,
                     None,
-                    false,
+                    dispatch_id > 1,
                 );
                 provider_probe.success();
                 key_probe.success();
