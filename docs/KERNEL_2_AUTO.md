@@ -6,7 +6,10 @@ Baseline: d1095bc1d4c4bf4edc7aee432ef1f1fd505c04c6. Do not merge before CI and r
 - Share the Bayesian reliability estimator; preserve the conservative Auto cold-start prior.
 - Apply exact-model provider/group preference after scoring, identically in execution and diagnostics; resolve overlapping patterns deterministically.
 - Include existing in-flight load signal in Auto key candidate ordering.
-- Use a neutral numerical ranking prior for entirely unknown quotas. This is not actual measured headroom; the legacy diagnostics schema still needs an explicit evidence indicator.
+- Use a neutral numerical ranking prior for entirely unknown quotas. This is not actual measured headroom; additive quota_has_known_limit metadata identifies when at least one local limit is known. Complete quota provenance, scope and Console rendering remain follow-up work.
+
+- Reuse a single task profile across Auto dispatch and selection; enforce the existing deadline during non-stream context compression as in streaming.
+- Add regression cases for unknown quota evidence and model preference patterns.
 
 ## Next, independent workstreams
 1. Perception: explicit quota scope/source/freshness, no fabricated diagnostic percentages; preserve journal/reservation invariants.

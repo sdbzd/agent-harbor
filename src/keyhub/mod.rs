@@ -54,6 +54,32 @@ mod tests {
     }
 
     #[test]
+    fn kernel_unknown_quota_is_not_reported_as_known_full_capacity() {
+        let hub = KeyHub::new(test_routing());
+        hub.register_provider("test", vec![
+            crate::config::KeyConfig::Detailed {
+                value: "unknown-key".to_string(),
+                tier: crate::config::KeyTier::Free,
+                account_id: None,
+                rpm_limit: None,
+                rpd_limit: None,
+                tpm_limit: None,
+                tpd_limit: None,
+                daily_reset_utc_offset_secs: None,
+                disabled: false,
+            },
+            key_with_daily_limit("known-key", 100),
+        ]);
+        let infos = hub.routing_candidate_infos(true);
+        let unknown = infos[0].1.iter().find(|c| c.key == "unknown-key").unwrap();
+        let known = infos[0].1.iter().find(|c| c.key == "known-key").unwrap();
+        assert!(!unknown.quota_has_known_limit);
+        assert_eq!(unknown.quota_headroom, 50);
+        assert!(known.quota_has_known_limit);
+        assert_eq!(known.quota_headroom, 100);
+    }
+
+    #[test]
     fn routing_candidate_infos_ordered_puts_the_used_key_last() {
         // Regression: the adaptive router used `routing_candidate_infos`, which
         // returns config order. Every request for a model therefore pinned the

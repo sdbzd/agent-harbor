@@ -7,6 +7,18 @@ pub(super) fn select_model_candidates(
     scope: &AdaptiveScope,
     request: &ChatCompletionRequest,
 ) -> GatewayResult<Vec<AdaptiveSelection>> {
+    let route_task = route_task(state, scope, &request.model);
+    let agent = scope_agent(scope).or(request.agent_name.as_deref());
+    let profile = build_task_profile(agent, request, route_task.as_deref());
+    select_model_candidates_with_profile(state, scope, request, &profile)
+}
+
+pub(super) fn select_model_candidates_with_profile(
+    state: &AppState,
+    scope: &AdaptiveScope,
+    request: &ChatCompletionRequest,
+    profile: &profile::TaskProfile,
+) -> GatewayResult<Vec<AdaptiveSelection>> {
     ensure_enabled(state)?;
     if let AdaptiveScope::Provider(provider) = scope
         && is_reserved_provider_prefix(provider)
@@ -16,13 +28,10 @@ pub(super) fn select_model_candidates(
         )));
     }
 
-    let route_task = route_task(state, scope, &request.model);
-    let agent = scope_agent(scope).or(request.agent_name.as_deref());
-    let profile = build_task_profile(agent, request, route_task.as_deref());
     let constraints = constraints_for_scope(state, scope)?;
     let exact_model = concrete_requested_model(state, &request.model);
     let candidates = collect_candidates(state, exact_model.as_deref(), &constraints);
-    let scored = rank_candidates(state, &profile, candidates, &constraints, exact_model.as_deref());
+    let scored = rank_candidates(state, profile, candidates, &constraints, exact_model.as_deref());
     let mut selections = scored
         .into_iter()
         .filter_map(|candidate| {
@@ -83,6 +92,26 @@ pub(super) fn select_model_candidates(
 }
 
 
+fn preference_pattern_matches(pattern: &str, requested: &str) -> bool {
+    pattern == requested
+        || pattern.strip_suffix('*').is_some_and(|p| requested.starts_with(p))
+        || pattern.strip_prefix('*').is_some_and(|p| requested.ends_with(p))
+}
+
+#[cfg(test)]
+mod kernel_preference_tests {
+    use super::preference_pattern_matches;
+    #[test]
+    fn exact_prefix_suffix_and_global_patterns() {
+        assert!(preference_pattern_matches("model-a", "model-a"));
+        assert!(preference_pattern_matches("model-*", "model-a"));
+        assert!(preference_pattern_matches("*-a", "model-a"));
+        assert!(preference_pattern_matches("*", ""));
+        assert!(!preference_pattern_matches("model-b", "model-a"));
+        assert!(!preference_pattern_matches("model-*", ""));
+    }
+}
+
 /// Apply the same policy order after scoring for execution and diagnostics.
 /// A preference is not an allowlist; it cannot reintroduce rejected candidates.
 /// Exact matches win; overlapping wildcard rules are resolved deterministically
@@ -95,14 +124,12 @@ pub(super) fn rank_candidates(
     exact_model: Option<&str>,
 ) -> Vec<scoring::ScoredCandidate> {
     let mut scored = score_candidates(profile, candidates, constraints);
-    let Some(requested) = exact_model else { return scored; };
+    let requested = exact_model.unwrap_or_default();
     let config = state.config.load();
     let ar = &config.adaptive_routing;
     let matching = ar.model_routing.iter().filter(|(pattern, _)| {
         let pattern = pattern.as_str();
-        pattern == requested
-            || pattern.strip_suffix('*').is_some_and(|p| requested.starts_with(p))
-            || pattern.strip_prefix('*').is_some_and(|p| requested.ends_with(p))
+        preference_pattern_matches(pattern, requested)
     }).max_by(|(left, _), (right, _)| {
         (left.as_str() == requested, left.len(), left.as_str())
             .cmp(&(right.as_str() == requested, right.len(), right.as_str()))
@@ -578,6 +605,7 @@ pub(super) fn collect_candidates(
                     recent_429s: model_429s,
                     recent_timeouts: model_timeouts,
                     quota_headroom: key.quota_headroom,
+                    quota_has_known_limit: key.quota_has_known_limit,
                     quota_capacity: key.quota_capacity,
                     provider_priority: state
                         .config.load()

@@ -61,6 +61,7 @@ pub fn routing_diagnostics(
                 recent_429s: scored.candidate.recent_429s,
                 recent_timeouts: scored.candidate.recent_timeouts,
                 quota_headroom: scored.candidate.quota_headroom,
+                quota_has_known_limit: scored.candidate.quota_has_known_limit,
                 breakdown: DiagnosticScoreBreakdown {
                     capability_match: scored.breakdown.capability_match,
                     reliability: scored.breakdown.reliability,

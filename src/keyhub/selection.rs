@@ -78,13 +78,16 @@ pub(super) fn key_capacity_penalty(key: &KeyState) -> u32 {
     u32::MAX.saturating_sub(capacity)
 }
 
+pub(super) fn key_quota_has_known_limit(key: &KeyState) -> bool {
+    [key.rpm_limit, key.rpd_limit, key.tpm_limit, key.tpd_limit]
+        .iter().any(Option::is_some)
+}
+
 pub(super) fn key_quota_headroom(key: &KeyState, now_secs: u64) -> u32 {
     // No known limit is not evidence of full quota. Keep the legacy numeric
     // diagnostic contract for now, but rank completely unobserved capacity
     // neutrally; actual admission remains the quota ledger's responsibility.
-    if [key.rpm_limit, key.rpd_limit, key.tpm_limit, key.tpd_limit]
-        .iter().all(Option::is_none)
-    {
+    if !key_quota_has_known_limit(key) {
         return 50;
     }
     100u32.saturating_sub(key_usage_score(key, now_secs).min(100))

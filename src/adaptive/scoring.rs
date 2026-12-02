@@ -22,6 +22,8 @@ pub struct AdaptiveCandidate {
     pub recent_429s: i64,
     pub recent_timeouts: i64,
     pub quota_headroom: u32,
+    /// True when at least one local limit is known; false means headroom is a ranking prior, not a measurement.
+    pub quota_has_known_limit: bool,
     pub quota_capacity: u32,
     pub provider_priority: i32,
     pub prompt_price: Option<f64>,
@@ -243,8 +245,6 @@ fn capability_score(required: bool, support: Option<bool>) -> i32 {
 
 #[cfg(test)]
 mod kernel_score_tests {
-    use super::*;
-
     #[test]
     fn cold_start_and_small_samples_are_smoothed() {
         let cold = crate::scoring::expected_reliability(0.0, 0.0, 1.0, 2.0);
