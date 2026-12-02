@@ -446,7 +446,7 @@ pub async fn chat_stream(
                     started,
                 )
                 .await;
-                if skip_sibling_deployment(&error) { failed_deployments.insert(deployment.clone()); }
+                if skip_sibling_deployment(&selection.provider, &error) { failed_deployments.insert(deployment.clone()); }
                 last_error = Some(error);
                 continue;
             }
@@ -602,7 +602,7 @@ pub async fn chat_stream(
 
         if let Some(error) = replaceable {
             report_stream_failure(state, &selection, &request_id, &error);
-            if skip_sibling_deployment(&error) { failed_deployments.insert(deployment.clone()); }
+            if skip_sibling_deployment(&selection.provider, &error) { failed_deployments.insert(deployment.clone()); }
             last_error = Some(error);
             continue;
         }
@@ -639,7 +639,7 @@ pub async fn chat_stream(
                     "upstream closed stream without data".into(),
                 );
                 report_stream_failure(state, &selection, &request_id, &error);
-                if skip_sibling_deployment(&error) { failed_deployments.insert(deployment.clone()); }
+                if skip_sibling_deployment(&selection.provider, &error) { failed_deployments.insert(deployment.clone()); }
                 last_error = Some(error);
                 continue;
             }
