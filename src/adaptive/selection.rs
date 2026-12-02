@@ -22,7 +22,7 @@ pub(super) fn select_model_candidates(
     let constraints = constraints_for_scope(state, scope)?;
     let exact_model = concrete_requested_model(state, &request.model);
     let candidates = collect_candidates(state, exact_model.as_deref(), &constraints);
-    let scored = score_candidates(&profile, candidates, &constraints);
+    let scored = rank_candidates(state, &profile, candidates, &constraints, exact_model.as_deref());
     let mut selections = scored
         .into_iter()
         .filter_map(|candidate| {
@@ -551,39 +551,49 @@ pub(super) fn collect_candidates(
         }
     }
 
-    // ㉒ 模型→组/渠道偏好重排（用户裁定 2026-11-02）：匹配请求模型的偏好
-    // 条目时，偏好组/渠道的候选整体前移（稳定排序，组内相对次序不变——
-    // 学习评分继续生效）；无偏好=纯 auto，全自动兜底语义不变。
-    {
-        let requested = exact_model.unwrap_or_default();
-        let routing = &state.config.load().adaptive_routing.model_routing;
-        let entry = routing.iter().find(|(pat, _)| {
-            if let Some(pre) = pat.strip_suffix('*') {
-                requested.starts_with(pre)
-            } else if let Some(suf) = pat.strip_prefix('*') {
-                requested.ends_with(suf)
-            } else {
-                &requested == pat
-            }
-        });
-        if let Some((_, pref)) = entry {
-            let in_group = |prov: &str| -> bool {
-                pref.preferred_providers.iter().any(|x| x == prov)
-                    || pref.preferred_groups.iter().any(|g| {
-                        state
-                            .config
-                            .load()
-                            .adaptive_routing
-                            .routing_groups
-                            .get(g)
-                            .map(|grp| grp.contains_provider(prov) && grp.enabled)
-                            .unwrap_or(false)
-                    })
-            };
-            candidates.sort_by_key(|c| if in_group(&c.provider) { 0 } else { 1 });
-        }
-    }
+
     candidates
+}
+
+/// Apply explicit provider/group preference AFTER scoring. Both the live
+/// path and diagnostics use this function; stable sorting preserves score
+/// and KeyHub ordering within each preference partition.
+pub(super) fn rank_candidates(
+    state: &AppState,
+    profile: &profile::TaskProfile,
+    candidates: Vec<AdaptiveCandidate>,
+    constraints: &RouteConstraints,
+    exact_model: Option<&str>,
+) -> Vec<scoring::ScoredCandidate> {
+    let mut ranked = score_candidates(profile, candidates, constraints);
+    let Some(requested) = exact_model else { return ranked; };
+    let cfg = state.config.load();
+    let routing = &cfg.adaptive_routing.model_routing;
+    // Exact rule wins; otherwise prefer the most specific matching wildcard.
+    let pref = routing.iter().filter(|(pat, _)| {
+        if let Some(pre) = pat.strip_suffix('*') {
+            requested.starts_with(pre)
+        } else if let Some(suf) = pat.strip_prefix('*') {
+            requested.ends_with(suf)
+        } else {
+            requested == pat.as_str()
+        }
+    }).max_by(|(a, _), (b, _)| {
+        let specificity = |p: &str| (p == requested, p.len());
+        specificity(a).cmp(&specificity(b)).then_with(|| b.cmp(a))
+    });
+    if let Some((_, pref)) = pref {
+        ranked.sort_by_key(|c| {
+            let provider = &c.candidate.provider;
+            let preferred = pref.preferred_providers.iter().any(|p| p == provider)
+                || pref.preferred_groups.iter().any(|g| {
+                    cfg.adaptive_routing.routing_groups.get(g)
+                        .is_some_and(|group| group.enabled && group.contains_provider(provider))
+                });
+            !preferred
+        });
+    }
+    ranked
 }
 
 pub(super) fn is_paid_catalog_model(meta: Option<&crate::metadata::ModelMetaRow>) -> bool {

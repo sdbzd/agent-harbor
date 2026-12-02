@@ -651,7 +651,7 @@ impl KeyHub {
                         last_error_status: key.last_error_status,
                         quota_headroom: key_quota_headroom(key, now),
                         quota_capacity: key_request_capacity(key),
-                        usage_sort_key: key_usage_sort_key(key, now),
+                        usage_sort_key: key_usage_sort_key_for_selection(key, now),
                     })
                     .collect();
                 (provider_name, candidates)

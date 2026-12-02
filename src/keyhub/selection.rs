@@ -78,8 +78,13 @@ pub(super) fn key_capacity_penalty(key: &KeyState) -> u32 {
     u32::MAX.saturating_sub(capacity)
 }
 
-pub(super) fn key_quota_headroom(key: &KeyState, now_secs: u64) -> u32 {
-    100u32.saturating_sub(key_usage_score(key, now_secs).min(100))
+pub(super) fn key_quota_headroom(key: &KeyState, now_secs: u64) -> Option<u32> {
+    // No locally known limit is not evidence of 100% remaining quota.
+    if [key.rpm_limit, key.rpd_limit, key.tpm_limit, key.tpd_limit]
+        .iter().all(Option::is_none) {
+        return None;
+    }
+    Some(100u32.saturating_sub(key_usage_score(key, now_secs).min(100)))
 }
 
 pub(super) fn key_request_capacity(key: &KeyState) -> u32 {

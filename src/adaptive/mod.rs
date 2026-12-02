@@ -77,7 +77,9 @@ pub struct DiagnosticCandidate {
     pub recent_errors: i64,
     pub recent_429s: i64,
     pub recent_timeouts: i64,
+    /// Legacy numeric display field; consult quota_headroom_known before interpreting.
     pub quota_headroom: u32,
+    pub quota_headroom_known: bool,
     pub breakdown: DiagnosticScoreBreakdown,
 }
 

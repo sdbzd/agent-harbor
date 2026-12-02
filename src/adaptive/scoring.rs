@@ -21,7 +21,7 @@ pub struct AdaptiveCandidate {
     pub recent_errors: i64,
     pub recent_429s: i64,
     pub recent_timeouts: i64,
-    pub quota_headroom: u32,
+    pub quota_headroom: Option<u32>,
     pub quota_capacity: u32,
     pub provider_priority: i32,
     pub prompt_price: Option<f64>,
@@ -141,18 +141,10 @@ fn score_breakdown(profile: &TaskProfile, candidate: &AdaptiveCandidate) -> Scor
         capability_match += 10;
     }
 
-    let total = candidate.recent_successes + candidate.recent_errors;
-    let reliability = if total > 0 {
-        ((candidate.recent_successes * 15) / total) as i32
-    } else {
-        // A3（2026-11-12 用户同意）：没数据 ≠ 好模型。
-        // 旧值 8 是「没试过就送 8 分」，比 0 分模型还高，于是
-        // 「谁最少被用过谁第一」——越冷门越靠前，越热门越靠后。
-        // 改成 5（0–15 的中位），与「429/超时只认 300 秒窗口」一致：
-        // 没数据只表示中性，不表示优秀。
-        5
-    };
-    let quota_headroom = (candidate.quota_headroom.min(100) / 10) as i32;
+    // Share the Beta-Bernoulli estimator; keep the existing cold-start
+    // prior (5/15) rather than rewarding a single successful request.
+    let reliability = adaptive_reliability(candidate.recent_successes, candidate.recent_errors);
+    let quota_headroom = quota_headroom_points(candidate.quota_headroom);
     // 配额容量只做「小加分」，不能压过模型能力。
     // 旧值 10/7/4/1 让「1000 次/天」的 key 比「100 次/天」多拿 6 分，
     // 而 openrouter 的 6 把 key 每把 1000 次/天，把 quota 顶到 18 分，
@@ -240,5 +232,35 @@ fn capability_score(required: bool, support: Option<bool>) -> i32 {
         // 真正的硬不兼容由 hard_capabilities_allow() 提前过滤（Some(false) 直接排除）。
         Some(false) => -100,
         None => 10,
+    }
+}
+
+fn adaptive_reliability(successes: i64, failures: i64) -> i32 {
+    (15.0 * crate::scoring::expected_reliability(
+        successes as f64, failures as f64, 1.0, 2.0,
+    )).round() as i32
+}
+
+fn quota_headroom_points(headroom: Option<u32>) -> i32 {
+    // Unknown is neutral, not confirmed empty or full.
+    headroom.map_or(5, |value| (value.min(100) / 10) as i32)
+}
+
+#[cfg(test)]
+mod kernel_foundation_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_quota_is_not_full_or_empty() {
+        assert_eq!(quota_headroom_points(None), 5);
+        assert_eq!(quota_headroom_points(Some(100)), 10);
+        assert_eq!(quota_headroom_points(Some(0)), 0);
+    }
+
+    #[test]
+    fn reliability_has_a_cold_start_prior_and_sample_size() {
+        assert_eq!(adaptive_reliability(0, 0), 5);
+        assert!(adaptive_reliability(1, 0) < adaptive_reliability(100, 0));
+        assert!(adaptive_reliability(0, 100) < adaptive_reliability(0, 1));
     }
 }

@@ -47,10 +47,12 @@ pub fn build_task_profile(
     let lower = text.to_lowercase();
     let estimated_prompt_tokens = estimate_prompt_tokens(&text);
     let needs_vision = crate::models::request_has_vision(&request.messages);
-    let needs_tools = request.extra.contains_key("tools")
-        || request.extra.contains_key("tool_choice")
-        || lower.contains("tool call")
-        || lower.contains("function call");
+    // Only protocol-level evidence is a hard capability requirement.
+    // Text mentioning tools is not proof that a tool call will be requested.
+    let needs_tools = request.extra.get("tools")
+        .and_then(|v| v.as_array()).is_some_and(|v| !v.is_empty())
+        || request.messages.iter().any(|m| m.role == "tool"
+            || m.tool_calls.as_ref().and_then(|v| v.as_array()).is_some_and(|v| !v.is_empty()));
     let agent_name = agent.map(str::to_string);
     let agent_lower = agent.unwrap_or_default().to_lowercase();
     let coding_signal = lower.contains("```")
@@ -175,4 +177,24 @@ fn estimate_prompt_tokens(text: &str) -> u32 {
         }
     }
     wide.saturating_add(narrow / 4).max(1)
+}
+
+#[cfg(test)]
+mod kernel_profile_tests {
+    use super::*;
+    #[test]
+    fn mentioning_tool_calls_does_not_require_tools() {
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model":"auto","messages":[{"role":"user","content":"Explain a tool call"}]
+        })).unwrap();
+        assert!(!build_task_profile(None, &request, None).needs_tools);
+    }
+    #[test]
+    fn actual_tools_are_a_hard_requirement() {
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model":"auto","messages":[{"role":"user","content":"hello"}],
+            "tools":[{"type":"function","function":{"name":"test"}}]
+        })).unwrap();
+        assert!(build_task_profile(None, &request, None).needs_tools);
+    }
 }
