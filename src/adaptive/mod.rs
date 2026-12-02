@@ -211,7 +211,6 @@ pub async fn chat(
     let mut last_error: Option<GatewayError> = None;
     let generated_id = format!("req-{}", uuid::Uuid::new_v4());
     let request_id = request.request_id.as_deref().unwrap_or(&generated_id);
-    let attempt_count = selections.len();
     // 质量闸门配置：热加载，一次请求只读一次。
     let quality_config = state.config.load().routing.quality_guard;
     let mut failed_deployments = std::collections::HashSet::new();
@@ -253,7 +252,7 @@ pub async fn chat(
             record_request_attempt(
                 &state.model_meta,
                 request_id,
-                (attempt_index + 1) as i64,
+                -((attempt_index + 1) as i64),
                 &selection.provider,
                 &selection.model,
                 &selection.api_key,
@@ -262,7 +261,7 @@ pub async fn chat(
                 None,
                 Some("reserve_key failed: all keys cooling"),
                 None,
-                attempt_index + 1 < attempt_count,
+                false,
             );
             tracing::warn!(
                 request_id = %request_id,
@@ -306,10 +305,10 @@ pub async fn chat(
             Err(_) => {
                 // This is a request-wide deadline, not proof the provider or key is unhealthy.
                 record_request_attempt(
-                    &state.model_meta, request_id, (attempt_index + 1) as i64,
+                    &state.model_meta, request_id, dispatch_id,
                     &selection.provider, &selection.model, &selection.api_key,
                     false, "gateway_deadline", None, Some("adaptive total budget expired"),
-                    None, false,
+                    None, dispatch_id > 1,
                 );
                 return Err(adaptive_budget_error());
             }
@@ -332,8 +331,7 @@ pub async fn chat(
                         &profile,
                         &selection,
                         issue,
-                        attempt_index,
-                        attempt_count,
+                        dispatch_id,
                         request_id,
                         started,
                         (prompt_tokens, completion_tokens),
@@ -385,7 +383,7 @@ pub async fn chat(
                 record_request_attempt(
                     &state.model_meta,
                     request_id,
-                    (attempt_index + 1) as i64,
+                    dispatch_id,
                     &selection.provider,
                     &selection.model,
                     &selection.api_key,
@@ -408,8 +406,7 @@ pub async fn chat(
                     &profile,
                     &selection,
                     &error,
-                    attempt_index,
-                    attempt_count,
+                    dispatch_id,
                     request_id,
                     started,
                 )
