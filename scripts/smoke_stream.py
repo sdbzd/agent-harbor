@@ -38,6 +38,12 @@ class MockUpstream(BaseHTTPRequestHandler):
         params = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.dispatched_models.append(params["model"])
         prompt = params.get("messages", [{}])[0].get("content")
+        if prompt == "endpoint-404":
+            self.send_response(404)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"404 page not found")
+            return
         if prompt == "timeout-headers":
             time.sleep(3)
             return
@@ -86,7 +92,7 @@ providers:
     enabled: true
     base_url: http://127.0.0.1:{upstream.server_port}/v1
     health_check_model: mock-model
-    keys: [{{value: local-only, tier: free}}]
+    keys: [{{value: local-only, tier: free}}, {{value: local-sibling, tier: free}}]
 """, encoding="utf-8")
         (root / "state.json").write_text(json.dumps({"version":1, "providers":{},
             "provider_gates":{"local":list(MockUpstream.models)},
@@ -205,14 +211,27 @@ providers:
                         while True:
                             wait_telemetry()
                             with contextlib.closing(sqlite3.connect(root / "state.db")) as db:
-                                rows = db.execute("select success from request_attempts where request_id = ?", (request_id,)).fetchall()
+                                rows = db.execute("select success, fallback from request_attempts where request_id = ?", (request_id,)).fetchall()
                                 after = model_usage(db)
                                 delta = tuple(end - start for start, end in zip(before, after))
-                            if rows == [(int(prompt == "clean"),)] and (not route.startswith("/auto/") or delta == expected):
+                            if len(rows) == 1 and rows[0][0] == int(prompt == "clean") and (not route.startswith("/auto/") or delta == expected):
+                                if route == "/v1/chat/completions":
+                                    assert rows[0][1] == 0, (request_id, "first dispatch marked fallback", rows)
                                 break
                             assert time.monotonic() < deadline, (request_id, rows, delta, expected)
                             time.sleep(.05)
                         print(route, prompt, "HTTP, SSE, and SQLite attempt verified")
+                # A plain endpoint 404 must not walk the sibling key pool.
+                for route in ("/v1/chat/completions", "/auto/v1/chat/completions"):
+                    for stream in (False, True):
+                        before = len(MockUpstream.dispatched_models)
+                        status, body = request(route, {
+                            "model": "mock-model", "stream": stream,
+                            "messages": [{"role": "user", "content": "endpoint-404"}],
+                        })
+                        assert status == 404, (route, stream, status, body)
+                        assert MockUpstream.dispatched_models[before:] == ["mock-model"], (route, stream)
+                print("Confirmed endpoint 404 does not burn sibling keys")
                 for route in ("/v1/chat/completions", "/auto/v1/chat/completions"):
                     for prompt, phase in [("timeout-headers", "response_headers"),
                                           ("timeout-first-event", "first_event")]:
