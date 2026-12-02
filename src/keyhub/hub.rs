@@ -1285,6 +1285,19 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
 
 /// Whether any key anywhere has discovered inventory loaded.
     /// Guards diagnostics from claiming model_not_found before discovery ran.
+    /// Only unprobed usable free keys indicate a cold catalogue, not an
+    /// intentionally empty inventory or a completed failed lookup.
+    pub fn any_catalog_pending(&self) -> bool {
+        self.pools.iter().any(|entry| {
+            let keys = entry.value().keys.read();
+            keys.iter().any(|key| key.tier == KeyTier::Free
+                && key.status != KeyStatus::Disabled
+                && key.models.is_empty()
+                && key.models_updated_at.is_none()
+                && key.models_last_error.trim().is_empty())
+        })
+    }
+
     pub fn any_inventory_loaded(&self) -> bool {
         self.pools.iter().any(|entry| {
             let keys = entry.value().keys.read();
