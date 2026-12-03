@@ -443,6 +443,7 @@ pub async fn chat_stream(
             Err(_) => Err(GatewayError::Timeout("adaptive stream open timed out".into())),
         };
         let headers_elapsed = started.elapsed();
+        let first_answer = std::sync::Arc::new(std::sync::OnceLock::new());
         let mut stream = match opened {
             Ok(stream) => crate::providers::sse::normalize_observed(
                 stream,
@@ -453,7 +454,7 @@ pub async fn chat_stream(
                 request.n.unwrap_or(1),
                 Some(crate::providers::sse::StreamTrace::new(&request_id, dispatch_id,
                     &selection.provider, &selection.model, &selection.api_key, "adaptive",
-                    started, headers_elapsed)),
+                    started, headers_elapsed).with_first_answer(first_answer.clone())),
             ),
             Err(error) => {
                 in_flight_guard.mark_if_rejected(&error);
@@ -776,7 +777,7 @@ pub async fn chat_stream(
                     let completion_elapsed = started.elapsed();
                     super::outcome::record_success(&outcome_state, &outcome_scope, &outcome_profile,
                         &outcome_selection, &stream_request_id, dispatch_id, 200,
-                        completion_elapsed, Some(first_usable), (final_prompt, final_completion), reported);
+                        completion_elapsed, first_answer.get().copied(), (final_prompt, final_completion), reported);
                     probe_permits.0.success();
                     probe_permits.1.success();
                     let elapsed = started.elapsed();

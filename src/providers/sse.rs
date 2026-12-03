@@ -213,6 +213,7 @@ pub(crate) struct StreamTrace {
     route: &'static str,
     started: std::time::Instant,
     headers_elapsed: std::time::Duration,
+    first_answer: Option<std::sync::Arc<std::sync::OnceLock<std::time::Duration>>>,
 }
 impl StreamTrace {
     #[allow(clippy::too_many_arguments)]
@@ -220,10 +221,17 @@ impl StreamTrace {
         key: &str, route: &'static str, started: std::time::Instant,
         headers_elapsed: std::time::Duration) -> Self {
         Self { request_id: request_id.into(), attempt_index, provider: provider.into(),
-            model: model.into(), key_id: crate::keyhub::key_fingerprint(key), route, started, headers_elapsed }
+            model: model.into(), key_id: crate::keyhub::key_fingerprint(key), route, started, headers_elapsed, first_answer: None }
+    }
+    pub(crate) fn with_first_answer(mut self, sample: std::sync::Arc<std::sync::OnceLock<std::time::Duration>>) -> Self {
+        self.first_answer = Some(sample);
+        self
     }
     fn event(&self, stage: &'static str, kind: &'static str) {
         let elapsed = self.started.elapsed();
+        if stage == "stream_first_answer" {
+            if let Some(sample) = &self.first_answer { let _ = sample.set(elapsed); }
+        }
         tracing::info!(request_id = %self.request_id, attempt_index = self.attempt_index,
             provider = %self.provider, model = %self.model, key_id = %self.key_id,
             route = self.route, stage, event_kind = kind,

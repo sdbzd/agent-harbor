@@ -353,6 +353,34 @@ async fn main() -> anyhow::Result<()> {
             _sync_handle: Arc::new(parking_lot::Mutex::new(None)),
         };
 
+    // Auto history is refreshed off the request path; live feedback remains
+    // in the existing RuntimeLearning and KeyHub. One task, no idle polling of requests.
+    if let Some(meta) = model_meta.clone() {
+        let live = live_config.clone();
+        let days = live.load().adaptive_routing.learning_window_days.clamp(1,30);
+        let initial = meta.clone();
+        match tokio::task::spawn_blocking(move || initial.refresh_routing_history(days)).await {
+            Ok(Ok(())) => {},
+            Ok(Err(error)) => tracing::warn!(%error, "Initial routing history unavailable"),
+            Err(error) => tracing::warn!(%error, "Initial routing history worker failed"),
+        }
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                let cfg = live.load();
+                if !cfg.adaptive_routing.enabled { continue; }
+                let days = cfg.adaptive_routing.learning_window_days.clamp(1,30);
+                drop(cfg);
+                let store = meta.clone();
+                match tokio::task::spawn_blocking(move || store.refresh_routing_history(days)).await {
+                    Ok(Ok(())) => {},
+                    Ok(Err(error)) => tracing::warn!(%error, "Routing history refresh failed; retaining previous snapshot"),
+                    Err(error) => tracing::warn!(%error, "Routing history worker failed"),
+                }
+            }
+        });
+    }
+
     // ─── Start metadata sync scheduler ───────────────────────────────
     if let Some(ref meta_store) = model_meta {
         let sync_scheduler = Arc::new(SyncScheduler::new(

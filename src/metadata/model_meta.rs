@@ -211,7 +211,7 @@ impl ModelMetaStore {
         provider: &str,
         model_id: &str,
     ) -> GatewayResult<Option<ModelMetaRow>> {
-        let Some(db) = self.db.try_lock() else {
+        let Ok(db) = self.pricing_read_lock() else {
             return Ok(None);
         };
         let mut stmt = db.prepare_cached(

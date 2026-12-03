@@ -16,9 +16,46 @@ pub struct ModelMetaStore {
     report_db: Arc<Mutex<Connection>>,
     pricing_db: Arc<Mutex<Connection>>,
     telemetry: Option<mpsc::SyncSender<TelemetryMessage>>,
+    routing_history: Arc<parking_lot::RwLock<Option<Arc<RoutingHistory>>>>,
+}
+
+/// Soft historical evidence, refreshed outside the request path.
+#[derive(Default)]
+pub(crate) struct RoutingHistory {
+    pub(crate) models: std::collections::HashMap<(String,String), (i64,i64)>,
+    pub(crate) deployments: std::collections::HashMap<(String,String,String), super::DeploymentStateRow>,
 }
 
 impl ModelMetaStore {
+    /// Refresh the scoring snapshot. Keep the last good snapshot on read failure.
+    pub fn refresh_routing_history(&self, days: i64) -> GatewayResult<()> {
+        let cutoff = super::unix_timestamp().saturating_sub(days.clamp(1,30)*86400);
+        let models = {
+            let db = self.report_read_lock();
+            // Only real dispatches with attributable execution outcomes. Generic
+            // HTTP 4xx, auth, quota, policy and local failures are not model evidence.
+            let mut stmt = db.prepare_cached(
+                "SELECT provider, model_id, SUM(CASE WHEN success=1 THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN success=0 THEN 1 ELSE 0 END)
+                 FROM request_attempts WHERE created_at >= ?1 AND attempt_index > 0
+                 AND (success=1 OR error_category IN ('timeout','empty_response','malformed_stream',
+                    'empty_content','reasoning_only','repetition_loop','quality_rejected')
+                    OR (http_status >= 500 AND http_status < 600 AND error_category IN ('upstream_error','upstream_http_error')))
+                 GROUP BY provider, model_id")?;
+            let rows = stmt.query_map([cutoff], |r| Ok(((r.get::<_,String>(0)?,r.get::<_,String>(1)?),
+                (r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))))?;
+            rows.collect::<rusqlite::Result<std::collections::HashMap<_,_>>>()?
+        };
+        let deployments = self.get_deployment_states()?.into_iter().map(|d|
+            ((d.provider.clone(),d.model_id.clone(),d.key_id.clone()),d)).collect();
+        *self.routing_history.write() = Some(Arc::new(RoutingHistory { models, deployments }));
+        Ok(())
+    }
+
+    pub(crate) fn routing_history(&self) -> Option<Arc<RoutingHistory>> {
+        self.routing_history.read().clone()
+    }
+
     /// F6（11-14 复盘）：暴露内部连接给 admin 报表模块（waste_stats 7 天废率）。
     /// 仅限同 crate 的报表读取使用；写路径仍必须走 ModelMetaStore 的方法。
     pub(crate) fn inner_db(&self) -> &Arc<Mutex<Connection>> {
@@ -42,6 +79,7 @@ impl ModelMetaStore {
             report_db: writer.clone(),
             pricing_db: writer,
             telemetry: None,
+            routing_history: Arc::new(parking_lot::RwLock::new(None)),
         };
         store.migrate()?;
         if path != Path::new(":memory:") && !path.as_os_str().is_empty() {
@@ -569,5 +607,25 @@ mod telemetry_batch_tests {
         store.record_rtk_totals(1, 1, 10, 2, 1).unwrap();
         assert!(store.flush_telemetry().is_err());
         assert_eq!(store.rtk_totals_json().unwrap()["requests"], 2);
+    }
+}
+
+#[cfg(test)]
+mod routing_history_tests {
+    use super::*;
+    #[test]
+    fn historical_reliability_excludes_quota_auth_and_local_rejections() {
+        let store = ModelMetaStore::open(":memory:").unwrap();
+        for (i, ok, category, status) in [
+            (1,true,"success",200), (2,false,"rate_limited",429),
+            (3,false,"auth_failed",401), (4,false,"upstream_http_error",422),
+            (5,false,"timeout",504), (6,false,"empty_content",200),
+            (-1,false,"no_available_key",503), (7,false,"gateway_deadline",504),
+        ] {
+            store.record_request_attempt("test",i,"p","m","key",ok,category,Some(status),None,None,false).unwrap();
+        }
+        store.refresh_routing_history(7).unwrap();
+        let snapshot = store.routing_history().unwrap();
+        assert_eq!(snapshot.models.get(&("p".into(),"m".into())),Some(&(1,2)));
     }
 }

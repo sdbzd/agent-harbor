@@ -142,11 +142,14 @@ impl RuntimeEstimate {
         // Bounded tie-break signal; latency does not bypass hard capabilities.
         // Streaming responsiveness uses first usable output if available,
         // otherwise completion time. Absolute thresholds are initial defaults.
-        let ms = if self.streaming { self.first_usable_ms().or_else(|| self.completion_ms()) }
+        // Missing first-answer evidence is not a slow first answer. Never
+        // substitute total completion time for streaming responsiveness.
+        let ms = if self.streaming { self.first_usable_ms() }
             else { self.completion_ms() };
         let raw = match ms { Some(0..=3000) => 4.0, Some(3001..=15000) => 2.0,
             Some(15001..=60000) => 0.0, Some(_) => -4.0, None => return 0 };
-        (raw * (self.performance.samples / 8.0).min(1.0)).round() as i32
+        let samples = if self.streaming { self.performance.first_samples } else { self.performance.samples };
+        (raw * (samples / 8.0).min(1.0)).round() as i32
     }
 }
 
@@ -232,6 +235,16 @@ mod tests {
         assert_eq!(e.completion_ms(),Some(20000)); assert_eq!(e.first_usable_ms(),Some(2000));
         assert_eq!(e.effective_tps(),Some(5.0)); assert_eq!(l.estimate_at("p","m",&q,now).completion_ms(),None);
         assert_eq!(l.estimate_at("p","m",&p,now+Duration::from_secs(1800)).completion_ms(),None);
+    }
+    #[test]
+    fn absent_first_answer_is_neutral_even_for_fast_completion() {
+        let l = RuntimeLearning::default(); let p = profile(true,"coding"); let now = Instant::now();
+        l.update("p","m",now,|s| for _ in 0..8 {
+            s.performance[performance_bucket(&p)].observe(Duration::from_secs(1),None,Some(100));
+        });
+        let e = l.estimate_at("p","m",&p,now);
+        assert_eq!(e.first_usable_ms(),None);
+        assert_eq!(e.performance_points(),0);
     }
     #[test]
     fn quota_failures_do_not_teach_model_or_task_quality() {
