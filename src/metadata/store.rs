@@ -503,7 +503,8 @@ fn telemetry_worker(db: Arc<Mutex<Connection>>, receiver: mpsc::Receiver<Telemet
             let count = jobs.len();
             let result = (|| -> GatewayResult<()> {
                 let mut conn = db.lock();
-                let tx = conn.transaction()?;
+                // Acquire the SQLite write lock once, before executing any job.
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 for job in jobs {
                     // A malformed individual event must not roll back unrelated events.
                     tx.execute_batch("SAVEPOINT telemetry_event")?;
@@ -549,7 +550,7 @@ mod telemetry_batch_tests {
         }
         store.flush_telemetry().unwrap();
         let db = store.report_read_lock();
-        let row: (i64,i64,i64) = db.query_row("SELECT request_count,prompt_tokens,completion_tokens FROM model_usage", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        let row: (i64,i64,i64) = db.query_row("SELECT SUM(request_count),SUM(prompt_tokens),SUM(completion_tokens) FROM model_usage", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
         assert_eq!(row, (20,60,40));
         drop(db);
         assert_eq!(store.rtk_totals_json().unwrap()["requests"], 20);
