@@ -119,7 +119,7 @@ pub(super) async fn open_failover_stream(
         let candidate_deadline = budget.deadline().min(tokio::time::Instant::now() + FIRST_CHUNK_TIMEOUT);
         tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
             key_id = %crate::keyhub::key_fingerprint(&candidate.api_key), attempt_index = candidate.attempt_index,
-            stage = "attempt_start", "Dispatch upstream stream");
+            stage = "attempt_start", route = "standard", stream = true, "Dispatch upstream stream");
         in_flight_guard.mark_dispatched();
         let result = match tokio::time::timeout_at(candidate_deadline,
             provider.chat_stream(&candidate.api_key, attempt_request)).await {
@@ -138,13 +138,16 @@ pub(super) async fn open_failover_stream(
 
         let headers_elapsed = attempt_started.elapsed();
         let mut stream = match result {
-            Ok(stream) => crate::providers::sse::normalize_with_policy(
+            Ok(stream) => crate::providers::sse::normalize_observed(
                 stream,
                 crate::providers::sse::request_end_policy(
                     stream_end_policies.get(&candidate.provider_name).copied().unwrap_or_default(),
                     request,
                 ),
                 request.n.unwrap_or(1),
+                Some(crate::providers::sse::StreamTrace::new(request_id, candidate.attempt_index,
+                    &candidate.provider_name, &candidate.model, &candidate.api_key, "standard",
+                    attempt_started, headers_elapsed)),
             ),
             Err(error) => {
                 in_flight_guard.mark_if_rejected(&error);
@@ -224,10 +227,10 @@ pub(super) async fn open_failover_stream(
                 // 首 chunk 后流死 → record_stream_failure 记 failed，不双记。
                 tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
                     key_id = %crate::keyhub::key_fingerprint(&candidate.api_key), attempt_index = candidate.attempt_index,
-                    stage = "stream_commit", first_event_ms = attempt_started.elapsed().as_millis() as u64,
+                    stage = "stream_commit", route = "standard",
+                    commit_ms = attempt_started.elapsed().as_millis() as u64,
                     response_headers_ms = headers_elapsed.as_millis() as u64,
-                    first_event_wait_ms = attempt_started.elapsed().saturating_sub(headers_elapsed).as_millis() as u64,
-                    "First usable upstream event");
+                    "Normalized upstream stream selected; not a completed request");
                 return OpenedStream::Healthy {
                     stream,
                     first,

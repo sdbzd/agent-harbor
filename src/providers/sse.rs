@@ -198,9 +198,79 @@ pub(crate) fn normalize(input: StreamResponse) -> StreamResponse {
 }
 
 pub(crate) fn normalize_with_policy(
+    input: StreamResponse, policy: StreamEndPolicy, expected_choices: u32,
+) -> StreamResponse {
+    normalize_observed(input, policy, expected_choices, None)
+}
+
+/// Timing is captured before preamble buffering, never from a transport chunk.
+pub(crate) struct StreamTrace {
+    request_id: String,
+    attempt_index: i64,
+    provider: String,
+    model: String,
+    key_id: String,
+    route: &'static str,
+    started: std::time::Instant,
+    headers_elapsed: std::time::Duration,
+}
+impl StreamTrace {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(request_id: &str, attempt_index: i64, provider: &str, model: &str,
+        key: &str, route: &'static str, started: std::time::Instant,
+        headers_elapsed: std::time::Duration) -> Self {
+        Self { request_id: request_id.into(), attempt_index, provider: provider.into(),
+            model: model.into(), key_id: crate::keyhub::key_fingerprint(key), route, started, headers_elapsed }
+    }
+    fn event(&self, stage: &'static str, kind: &'static str) {
+        let elapsed = self.started.elapsed();
+        tracing::info!(request_id = %self.request_id, attempt_index = self.attempt_index,
+            provider = %self.provider, model = %self.model, key_id = %self.key_id,
+            route = self.route, stage, event_kind = kind,
+            elapsed_ms = elapsed.as_millis() as u64,
+            response_headers_ms = self.headers_elapsed.as_millis() as u64,
+            after_headers_ms = elapsed.saturating_sub(self.headers_elapsed).as_millis() as u64,
+            "Upstream SSE timing");
+    }
+}
+
+// Classify real output independently of the existing normalizer admission
+// rule. A finish marker, role, usage or an empty tool-call placeholder is not output.
+fn output_kind(value: &Value) -> Option<&'static str> {
+    fn nonempty(v: &Value) -> bool {
+        match v {
+            Value::String(s) => !s.is_empty(),
+            Value::Array(a) => a.iter().any(nonempty),
+            Value::Object(o) => o.values().any(nonempty),
+            _ => false,
+        }
+    }
+    let choices = value.get("choices")?.as_array()?;
+    for choice in choices {
+        let Some(delta) = choice.get("delta") else { continue; };
+        if delta.get("content").is_some_and(nonempty) { return Some("content"); }
+        if delta.get("tool_calls").and_then(Value::as_array).is_some_and(|calls|
+            calls.iter().any(|call| call.get("function").is_some_and(nonempty)
+                || call.get("custom").is_some_and(nonempty)))
+            || delta.get("function_call").is_some_and(nonempty) { return Some("tool_call"); }
+        if ["reasoning_content", "reasoning"].iter().any(|name| delta.get(*name).is_some_and(nonempty)) {
+            return Some("reasoning");
+        }
+        if delta.get("audio").is_some_and(nonempty) { return Some("audio"); }
+        if delta.get("refusal").is_some_and(nonempty) { return Some("refusal"); }
+    }
+    None
+}
+
+pub(crate) fn normalize_observed(
     mut input: StreamResponse, policy: StreamEndPolicy, expected_choices: u32,
+    trace: Option<StreamTrace>,
 ) -> StreamResponse {
     Box::pin(async_stream::stream! {
+        let mut first_event_seen = false;
+        let mut first_output_seen = false;
+        let mut first_answer_seen = false;
+        if let Some(trace) = &trace { trace.event("stream_headers", "accepted"); }
         let mut decoder = Decoder::default();
         let mut preamble = Vec::<Bytes>::new();
         let mut preamble_bytes = 0usize;
@@ -262,6 +332,24 @@ pub(crate) fn normalize_with_policy(
                     return;
                 }
                 if let Err(error) = evidence.observe(&value) { yield Err(error); return; }
+                if let Some(trace) = &trace {
+                    if !first_event_seen {
+                        first_event_seen = true;
+                        trace.event("stream_first_event", output_kind(&value).unwrap_or("metadata"));
+                    }
+                    if !first_output_seen || !first_answer_seen {
+                        if let Some(kind) = output_kind(&value) {
+                            if !first_output_seen {
+                                first_output_seen = true;
+                                trace.event("stream_first_output", kind);
+                            }
+                            if kind != "reasoning" && !first_answer_seen {
+                                first_answer_seen = true;
+                                trace.event("stream_first_answer", kind);
+                            }
+                        }
+                    }
+                }
                 let frame = Bytes::from(format!("data: {value}\n\n"));
                 if !committed {
                     preamble_bytes = preamble_bytes.saturating_add(frame.len());
@@ -296,6 +384,23 @@ pub(crate) fn normalize_with_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn first_output_excludes_metadata_and_empty_tool_placeholders() {
+        for value in [
+            serde_json::json!({"choices":[{"delta":{"role":"assistant"}}]}),
+            serde_json::json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+            serde_json::json!({"choices":[],"usage":{"prompt_tokens":3}}),
+            serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":""}}]}}]}),
+        ] { assert_eq!(output_kind(&value), None); }
+        for (delta, kind) in [
+            (serde_json::json!({"reasoning_content":"think"}), "reasoning"),
+            (serde_json::json!({"content":"answer"}), "content"),
+            (serde_json::json!({"tool_calls":[{"function":{"name":"test"}}]}), "tool_call"),
+        ] {
+            assert_eq!(output_kind(&serde_json::json!({"choices":[{"delta":delta}]})), Some(kind));
+        }
+    }
+
     fn source(parts: Vec<Bytes>) -> StreamResponse {
         Box::pin(futures::stream::iter(parts.into_iter().map(Ok)))
     }

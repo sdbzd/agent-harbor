@@ -313,6 +313,8 @@ pub async fn chat(
         let started = std::time::Instant::now();
 
         tracing::info!(
+            request_id, attempt_index = dispatch_id,
+            key_id = %key_fingerprint(&selection.api_key), route = "adaptive", stream = false,
             provider = %selection.provider,
             model = %selection.model,
             score = selection.score,
@@ -323,6 +325,9 @@ pub async fn chat(
             "Adaptive route selected candidate"
         );
 
+        tracing::info!(request_id, attempt_index = dispatch_id, provider = %selection.provider,
+            model = %selection.model, key_id = %key_fingerprint(&selection.api_key),
+            stage = "attempt_start", route = "adaptive", stream = false, "Dispatch adaptive upstream request");
         in_flight_guard.mark_dispatched();
         let response = match tokio::time::timeout_at(
             deadline, provider.chat(&selection.api_key, attempt_request),

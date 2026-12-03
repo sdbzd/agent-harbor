@@ -26,6 +26,7 @@ use free_agent_gateway::{
 
 /// Gateway version, embedded at compile time.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const BUILD_ID: &str = env!("HARBOR_BUILD_ID");
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -33,7 +34,7 @@ async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [flag] if flag == "--version" || flag == "-V" => {
-            println!("Agent Harbor {VERSION}");
+            println!("Agent Harbor {VERSION} ({BUILD_ID})");
             return Ok(());
         }
         [flag] if flag == "--help" || flag == "-h" => {
@@ -63,7 +64,8 @@ async fn main() -> anyhow::Result<()> {
     );
     start_log_cleanup_task(config.logging.clone());
 
-    tracing::info!("🦀 Agent Harbor v{}", VERSION);
+    tracing::info!(stage = "gateway_start", version = VERSION, build_id = BUILD_ID,
+        log_schema = 2, "🦀 Agent Harbor v{}", VERSION);
     tracing::info!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 
     // ─── Initialize state ──────────────────────────────────────────

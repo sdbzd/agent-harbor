@@ -964,7 +964,8 @@ impl crate::Router {
                             }
                             Err(error) => {
                                 tracing::info!(request_id = %request_id, provider = %provider_name, model = %route_model,
-                                    key_id = %crate::keyhub::key_fingerprint(&api_key), stage = "attempt_end", outcome = "error",
+                                    key_id = %crate::keyhub::key_fingerprint(&api_key), attempt_index,
+                                    stage = "attempt_end", route = "standard", phase = "stream_body", outcome = "error",
                                     elapsed_ms = attempt_started.elapsed().as_millis() as u64, error_kind = error.category(),
                                     "Upstream stream ended with error");
                                 // Explicit error handling owns settlement from here.
@@ -1061,7 +1062,7 @@ impl crate::Router {
                         .map(|tokens| f64::from(tokens) / elapsed.as_secs_f64());
                     tracing::info!(request_id = %request_id, provider = %provider_name, model = %route_model,
                         key_id = %crate::keyhub::key_fingerprint(&api_key), attempt_index,
-                        stage = "attempt_end", outcome = "success",
+                        stage = "attempt_end", route = "standard", phase = "stream_body", outcome = "success",
                         elapsed_ms = elapsed.as_millis() as u64, prompt_tokens = ?usage_final.0,
                         completion_tokens = ?usage_final.1, tokens_reported = last_usage.0.is_some() && last_usage.1.is_some(),
                         completion_tokens_source = if last_usage.1.is_some() { "reported" } else { "estimated" },
