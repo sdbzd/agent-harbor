@@ -6,6 +6,11 @@ pub mod diagnostics;
 pub mod views;
 pub mod selection;
 pub mod stream;
+mod decision;
+#[cfg(test)]
+mod replay;
+mod outcome;
+pub(crate) mod learning;
 
 use selection::*;
 use stream::*;
@@ -77,7 +82,18 @@ pub struct DiagnosticCandidate {
     pub recent_errors: i64,
     pub recent_429s: i64,
     pub recent_timeouts: i64,
+    /// Legacy numeric display field; consult quota_headroom_known before interpreting.
     pub quota_headroom: u32,
+    pub quota_headroom_known: bool,
+    pub known_request_slots: Option<u64>,
+    pub daily_reset_in_secs: Option<u64>,
+    pub estimated_reservation_tokens: u64,
+    pub recent_effective_samples: f64,
+    pub task_effective_samples: f64,
+    pub similar_request_samples: f64,
+    pub estimated_completion_ms: Option<u64>,
+    pub estimated_first_usable_ms: Option<u64>,
+    pub effective_completion_tokens_per_second: Option<f64>,
     pub breakdown: DiagnosticScoreBreakdown,
 }
 
@@ -85,6 +101,8 @@ pub struct DiagnosticCandidate {
 pub struct DiagnosticScoreBreakdown {
     pub capability_match: i32,
     pub reliability: i32,
+    pub task_fit: i32,
+    pub performance: i32,
     pub quota: i32,
     pub provider_priority: i32,
     pub cost: i32,
@@ -202,23 +220,25 @@ pub async fn chat(
     if let Some(reason) = crate::router::core::validate_chat_request_shape(&request) {
         return Err(GatewayError::InvalidRequest(reason));
     }
-    let request = state.router.compress_context_if_enabled(&request).await;
+    let request = tokio::time::timeout_at(deadline, state.router.compress_context_if_enabled(&request))
+        .await.map_err(|_| budget.error())?;
     let route_task = route_task(state, &scope, &request.model);
     let agent = scope_agent(&scope).or(request.agent_name.as_deref());
     let profile = build_task_profile(agent, &request, route_task.as_deref());
-    let selections = select_model_candidates(state, &scope, &request)?;
+    let selections = select_model_candidates_with_profile(state, &scope, &request, &profile)?;
     let mut last_error: Option<GatewayError> = None;
     let generated_id = format!("req-{}", uuid::Uuid::new_v4());
     let request_id = request.request_id.as_deref().unwrap_or(&generated_id);
-    let attempt_count = selections.len();
     // 质量闸门配置：热加载，一次请求只读一次。
     let quality_config = state.config.load().routing.quality_guard;
-    let mut failed_deployments = std::collections::HashSet::new();
-    for (attempt_index, selection) in selections.into_iter().enumerate() {
-        let deployment = (selection.provider.clone(), selection.model.clone());
-        if failed_deployments.contains(&deployment) { continue; }
+    let mut plan = decision::CandidatePlan::new(selections);
+    while let Some((attempt_index, selection)) = plan.next_ready(&budget).await {
         if !budget.available() {
             return Err(last_error.unwrap_or_else(|| budget.error()));
+        }
+        if !selection_still_allowed(state, &scope, &request.model, &selection) {
+            last_error = Some(GatewayError::ModelNotAllowed(selection.model.clone()));
+            continue;
         }
         let Some(provider) = state.providers.get(&selection.provider) else {
             last_error = Some(GatewayError::ProviderNotFound(selection.provider));
@@ -231,7 +251,7 @@ pub async fn chat(
         };
         if let Err(error) = pricing {
             last_error = Some(error);
-            failed_deployments.insert(deployment);
+            plan.block_deployment(&selection);
             continue;
         }
         let provider_cb_key = format!("{}::{}", selection.provider, selection.model);
@@ -239,20 +259,24 @@ pub async fn chat(
         let provider_cb = state.circuit_breaker_registry.get_or_create(&provider_cb_key);
         let key_cb = state.circuit_breaker_registry.get_or_create(&key_cb_key);
         let Some(provider_probe) = provider_cb.acquire() else {
-            last_error = Some(GatewayError::CircuitOpen { circuit: provider_cb_key, retry_after_seconds: provider_cb.cooldown_remaining_secs() });
+            let recovery = provider_cb.cooldown_remaining_secs().max(key_cb.cooldown_remaining_secs());
+            plan.defer(&selection, recovery);
+            last_error = Some(GatewayError::CircuitOpen { circuit: provider_cb_key, retry_after_seconds: recovery });
             continue;
         };
         let Some(key_probe) = key_cb.acquire() else {
-            last_error = Some(GatewayError::CircuitOpen { circuit: key_cb_key, retry_after_seconds: key_cb.cooldown_remaining_secs() });
+            let recovery = key_cb.cooldown_remaining_secs();
+            plan.defer(&selection, recovery);
+            last_error = Some(GatewayError::CircuitOpen { circuit: key_cb_key, retry_after_seconds: recovery });
             continue;
         };
-        let Some(mut in_flight_guard) = state.keyhub.reserve_key_with_tokens(&selection.provider, &selection.api_key, crate::models::estimate_chat_reservation(&request)) else {
+        let Some(mut in_flight_guard) = state.keyhub.reserve_key_with_tokens(&selection.provider, &selection.api_key, profile.reservation_tokens) else {
             // F2（11-14 复盘）：候选因 key 冷却被丢弃也要落 attempt 账本——
             // 否则断链请求在账本里只剩「1 attempt」，考古无法归因（v4 D2'②）。
             record_request_attempt(
                 &state.model_meta,
                 request_id,
-                (attempt_index + 1) as i64,
+                -((attempt_index + 1) as i64),
                 &selection.provider,
                 &selection.model,
                 &selection.api_key,
@@ -261,7 +285,7 @@ pub async fn chat(
                 None,
                 Some("reserve_key failed: all keys cooling"),
                 None,
-                attempt_index + 1 < attempt_count,
+                false,
             );
             tracing::warn!(
                 request_id = %request_id,
@@ -270,9 +294,11 @@ pub async fn chat(
                 stage = "candidate_dropped",
                 "Adaptive candidate dropped: no free key (reserve failed)"
             );
+            let recovery = state.keyhub.key_recovery_secs(&selection.provider, &selection.api_key);
+            if let Some(seconds) = recovery { plan.defer(&selection, seconds); }
             last_error = Some(GatewayError::NoAvailableKeys {
                 provider: selection.provider.clone(),
-                retry_after_seconds: state.keyhub.earliest_recovery_secs(&selection.provider),
+                retry_after_seconds: recovery,
             });
             continue;
         };
@@ -305,7 +331,7 @@ pub async fn chat(
             Err(_) => {
                 // This is a request-wide deadline, not proof the provider or key is unhealthy.
                 record_request_attempt(
-                    &state.model_meta, request_id, (attempt_index + 1) as i64,
+                    &state.model_meta, request_id, dispatch_id,
                     &selection.provider, &selection.model, &selection.api_key,
                     false, "gateway_deadline", None, Some("adaptive total budget expired"),
                     None, false,
@@ -331,13 +357,13 @@ pub async fn chat(
                         &profile,
                         &selection,
                         issue,
-                        attempt_index,
-                        attempt_count,
+                        dispatch_id,
                         request_id,
                         started,
                         (prompt_tokens, completion_tokens),
                         reported,
                     );
+                    plan.on_quality_rejection(&selection);
                     last_error = Some(GatewayError::QualityRejected(format!(
                         "{}: {}",
                         selection.model,
@@ -348,53 +374,9 @@ pub async fn chat(
                 let (prompt_tokens, completion_tokens, reported) = crate::models::extract_usage_or_estimate(
                     &response.body, crate::models::estimate_message_tokens(&request.messages),
                 );
-                state.keyhub.report_reserved_success(
-                    &selection.provider,
-                    &selection.api_key,
-                    prompt_tokens,
-                    completion_tokens,
-                );
-                if let Some(meta) = state.model_meta.as_ref() {
-                    meta.learn_from_request_with_token_source(
-                        &selection.provider, &selection.model, true,
-                        prompt_tokens.map(i64::from), completion_tokens.map(i64::from),
-                        reported,
-                        started.elapsed().as_millis() as i64,
-                    );
-                    for task in &selection.task_kinds {
-                        let _ = meta.record_task_usage(
-                            &selection.provider,
-                            &selection.model,
-                            scope_agent(&scope),
-                            &format!("{task:?}").to_lowercase(),
-                            true,
-                            started.elapsed().as_millis() as i64,
-                            prompt_tokens.map(i64::from),
-                            completion_tokens.map(i64::from),
-                        );
-                    }
-                }
-                record_profile_observations(
-                    state,
-                    &selection.provider,
-                    &selection.model,
-                    &profile,
-                    "success",
-                );
-                record_request_attempt(
-                    &state.model_meta,
-                    request_id,
-                    (attempt_index + 1) as i64,
-                    &selection.provider,
-                    &selection.model,
-                    &selection.api_key,
-                    true,
-                    "success",
-                    Some(response.status),
-                    None,
-                    None,
-                    false,
-                );
+                outcome::record_success(state, &scope, &profile, &selection, request_id,
+                    dispatch_id, response.status, started.elapsed(), None,
+                    (prompt_tokens, completion_tokens), reported);
                 provider_probe.success();
                 key_probe.success();
                 return Ok(response);
@@ -407,13 +389,12 @@ pub async fn chat(
                     &profile,
                     &selection,
                     &error,
-                    attempt_index,
-                    attempt_count,
+                    dispatch_id,
                     request_id,
                     started,
                 )
                 .await;
-                if skip_sibling_deployment(&error) { failed_deployments.insert(deployment.clone()); }
+                plan.on_failure(&selection, &error);
                 last_error = Some(error);
             }
         }
@@ -432,8 +413,3 @@ pub fn select_model(
         .ok_or_else(|| GatewayError::ModelNotFound(request.model.clone()))
 }
 
-fn skip_sibling_deployment(error: &GatewayError) -> bool {
-    use crate::error_classifier::{classify_error, ErrorKind};
-    matches!(classify_error(error.http_status(), &reqwest::header::HeaderMap::new(), &error.to_string()),
-        ErrorKind::Timeout | ErrorKind::ConnectionError | ErrorKind::ServerError | ErrorKind::UpstreamSharedRateLimit)
-}

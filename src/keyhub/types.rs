@@ -68,13 +68,75 @@ pub struct RouteKeyCandidate {
     pub success_count: u64,
     pub total_fail_count: u64,
     pub last_error_status: Option<u16>,
-    pub quota_headroom: u32,
+    pub quota_headroom: Option<u32>,
     pub quota_capacity: u32,
+    pub quota: QuotaSnapshot,
     /// Least-used-first ordering key. The adaptive router has no other
     /// tiebreaker between two keys of the same provider, so without it every
     /// request for a model pins the first configured key and the rest of the
     /// pool sits idle.
     pub usage_sort_key: (u32, u32, u32, u32, u32, u32),
+}
+
+/// Local quota evidence only: None is unknown, never unlimited upstream capacity.
+/// Windows are independent constraints, and pending/uncertain tokens are included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QuotaSnapshot {
+    pub remaining_rpm: Option<u64>,
+    pub remaining_rpd: Option<u64>,
+    pub remaining_tpm: Option<u64>,
+    pub remaining_tpd: Option<u64>,
+    pub daily_reset_in_secs: Option<u64>,
+}
+
+impl QuotaSnapshot {
+    pub fn request_slots(self, estimated_tokens: u64) -> Option<u64> {
+        let tokens = estimated_tokens.max(1);
+        [self.remaining_rpm, self.remaining_rpd,
+            self.remaining_tpm.map(|n| n / tokens),
+            self.remaining_tpd.map(|n| n / tokens)]
+            .into_iter().flatten().min()
+    }
+    pub(crate) fn value_points(self, estimated_tokens: u64) -> i32 {
+        let slots = self.request_slots(estimated_tokens);
+        let capacity = match slots {
+            Some(0) => -3, Some(1) => 0, Some(2..=9) => 1,
+            Some(10..=49) => 2, Some(_) => 3, None => 0,
+        };
+        // Only confirmed matching fixed-window evidence can justify a small
+        // expiry preference. No artificial traffic or override of admission.
+        let daily_slots = [self.remaining_rpd,
+            self.remaining_tpd.map(|n| n / estimated_tokens.max(1))]
+            .into_iter().flatten().min();
+        let expiry = if self.daily_reset_in_secs.is_some_and(|s| s <= 900)
+            && daily_slots.is_some_and(|n| n >= 2)
+            && slots.is_some_and(|n| n >= 2) { 2 } else { 0 };
+        capacity + expiry
+    }
+}
+
+#[cfg(test)]
+mod quota_value_tests {
+    use super::*;
+    #[test]
+    fn windows_are_converted_to_request_slots_not_added() {
+        let q = QuotaSnapshot { remaining_rpm: Some(20), remaining_rpd: Some(100),
+            remaining_tpm: Some(2500), remaining_tpd: Some(8000), daily_reset_in_secs: None };
+        assert_eq!(q.request_slots(1000), Some(2));
+        assert_eq!(q.request_slots(3000), Some(0));
+        assert_eq!(QuotaSnapshot::default().request_slots(1000), None);
+    }
+    #[test]
+    fn expiring_capacity_is_only_a_bounded_preference() {
+        let mut q = QuotaSnapshot { remaining_rpm: Some(10), remaining_rpd: Some(100),
+            ..Default::default() };
+        let normal = q.value_points(1000);
+        q.daily_reset_in_secs = Some(60);
+        assert_eq!(q.value_points(1000), normal + 2);
+        q.remaining_tpm = Some(999);
+        assert_eq!(q.value_points(1000), -3);
+        assert_eq!(QuotaSnapshot::default().value_points(1000), 0);
+    }
 }
 
 /// FNV-1a with the 64-bit offset basis and prime from the FNV specification.

@@ -618,6 +618,10 @@ impl KeyHub {
         &self,
         allow_paid: bool,
     ) -> Vec<(String, Vec<RouteKeyCandidate>)> {
+        self.routing_candidate_infos_inner(allow_paid, false)
+    }
+
+    fn routing_candidate_infos_inner(&self, allow_paid: bool, preview: bool) -> Vec<(String, Vec<RouteKeyCandidate>)> {
         self.pools
             .iter()
             .map(|entry| {
@@ -629,15 +633,31 @@ impl KeyHub {
                     if now < cooldown_until {
                         return (provider_name, Vec::new());
                     }
-                    pool.provider_cooldown_until.store(0, Ordering::Relaxed);
-                    pool.provider_fail_count.store(0, Ordering::Relaxed);
+                    if !preview {
+                        pool.provider_cooldown_until.store(0, Ordering::Relaxed);
+                        pool.provider_fail_count.store(0, Ordering::Relaxed);
+                    }
                 }
 
-                let mut keys = pool.keys.write();
-                pool.recover_expired(&mut keys);
-                for key in keys.iter_mut() {
-                    key.reset_rate_windows(now);
-                }
+                // Diagnostic requests must not mutate live recovery state.
+                let mut preview_keys;
+                let mut live_keys;
+                let keys: &mut [crate::models::KeyState] = if preview {
+                    preview_keys = pool.keys.read().clone();
+                    for key in &mut preview_keys {
+                        if (key.status == KeyStatus::Probing && key.cooldown_until.is_none())
+                            || (matches!(key.status, KeyStatus::Cooldown | KeyStatus::RateLimited)
+                                && key.cooldown_until.is_some_and(|until| now >= until)) {
+                            key.status = KeyStatus::Available;
+                        }
+                    }
+                    &mut preview_keys
+                } else {
+                    live_keys = pool.keys.write();
+                    pool.recover_expired(&mut live_keys);
+                    &mut live_keys
+                };
+                for key in keys.iter_mut() { key.reset_rate_windows(now); }
                 let candidates = keys
                     .iter()
                     .filter(|key| is_request_selectable(key, now))
@@ -651,7 +671,9 @@ impl KeyHub {
                         last_error_status: key.last_error_status,
                         quota_headroom: key_quota_headroom(key, now),
                         quota_capacity: key_request_capacity(key),
-                        usage_sort_key: key_usage_sort_key(key, now),
+                        quota: quota_snapshot(key, &provider_name, now,
+                            pool.pending_tokens_for_key_id(&key_fingerprint(&key.key))),
+                        usage_sort_key: key_usage_sort_key_for_selection(key, now),
                     })
                     .collect();
                 (provider_name, candidates)
@@ -669,7 +691,15 @@ impl KeyHub {
         &self,
         allow_paid: bool,
     ) -> Vec<(String, Vec<RouteKeyCandidate>)> {
-        let mut infos = self.routing_candidate_infos(allow_paid);
+        self.routing_candidate_infos_with_order(allow_paid, false)
+    }
+
+    pub(crate) fn routing_candidate_infos_preview(&self, allow_paid: bool) -> Vec<(String, Vec<RouteKeyCandidate>)> {
+        self.routing_candidate_infos_with_order(allow_paid, true)
+    }
+
+    fn routing_candidate_infos_with_order(&self, allow_paid: bool, preview: bool) -> Vec<(String, Vec<RouteKeyCandidate>)> {
+        let mut infos = self.routing_candidate_infos_inner(allow_paid, preview);
         for (provider_name, keys) in infos.iter_mut() {
             match self.routing.read().strategy {
                 RoutingStrategy::LeastRate | RoutingStrategy::LoadBalance => {
@@ -695,13 +725,13 @@ impl KeyHub {
                 RoutingStrategy::RoundRobin | RoutingStrategy::Conditional => {
                     // 按池取偏移：共享计数器会让一次调用推进「池数」步，
                     // 池数能被池大小整除时所有池都钉在同一把 key 上。
-                    if let Some(pool) = self.pools.get(provider_name.as_str()) {
+                    if !preview && let Some(pool) = self.pools.get(provider_name.as_str()) {
                         let shift = pool.next_rotation_shift(keys.len());
                         keys.rotate_left(shift);
                     }
                 }
                 RoutingStrategy::Random => {
-                    if keys.len() > 1 {
+                    if !preview && keys.len() > 1 {
                         let shift = rand::random::<usize>() % keys.len();
                         keys.rotate_left(shift);
                     }
@@ -758,6 +788,19 @@ impl KeyHub {
             .iter()
             .map(|until| (until - now).clamp(1, 3600))
             .min()
+    }
+
+    /// Earliest local re-admission time for this exact credential, not an
+    /// upstream guarantee. A provider cooldown and key cooldown must BOTH end.
+    pub(crate) fn key_recovery_secs(&self, provider: &str, api_key: &str) -> Option<u64> {
+        let pool = self.pools.get(provider)?;
+        let now = chrono::Utc::now().timestamp() as u64;
+        let keys = pool.keys.read();
+        let key = keys.iter().find(|k| k.key == api_key)?;
+        if key.status == KeyStatus::Disabled { return None; }
+        let until = key.cooldown_until.unwrap_or(0)
+            .max(pool.provider_cooldown_until.load(Ordering::Relaxed));
+        (until > now).then(|| until - now)
     }
 
     pub fn provider_key_status_summary(&self, provider_name: &str) -> String {

@@ -146,13 +146,14 @@ impl Router {
         request_id: &str,
         provider: &str,
         model: &str,
+        api_key: &str,
         error: &GatewayError,
     ) {
-        match self.route_learning.observe_chat_failure(
+        match self.route_learning.observe_deployment_failure(
             provider,
             model,
+            api_key,
             error,
-            &self.disabled_models,
             None,
         ) {
             crate::route_learning::RouteLearningAction::Recorded {

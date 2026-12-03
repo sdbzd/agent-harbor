@@ -182,6 +182,7 @@ pub struct ScoringEngine {
     scores: RwLock<HashMap<(String, String), ScoredCandidate>>,
     /// UI 策略覆盖（PUT /admin/routing/strategy 写入；state.json 持久化；重启恢复）
     routing_override: RwLock<RoutingOverride>,
+    pub(crate) adaptive_learning: crate::adaptive::learning::RuntimeLearning,
 }
 
 impl ScoringEngine {
@@ -376,7 +377,7 @@ impl ScoringEngine {
 
 /// Beta-Bernoulli 后验均值（freellmapi expectedReliability 同款）：
 /// alpha = 成功数 + 先验成功，beta = 失败数 + 先验失败，均值 = alpha/(alpha+beta)
-fn expected_reliability(successes: f64, failures: f64, prior_s: f64, prior_f: f64) -> f64 {
+pub(crate) fn expected_reliability(successes: f64, failures: f64, prior_s: f64, prior_f: f64) -> f64 {
     let alpha = successes.max(0.0) + prior_s;
     let beta = failures.max(0.0) + prior_f;
     alpha / (alpha + beta)

@@ -427,7 +427,7 @@ impl crate::Router {
                             None,
                             None,
                             None,
-                            attempt_index > 0 || key_idx > 0,
+                            dispatch_id > 1,
                         );
 
                         tracing::info!(request_id = %request_id, provider = %provider_name, model = %route.model,
@@ -456,7 +456,7 @@ impl crate::Router {
                             Some(error.http_status()),
                             Some(&crate::error::sanitize_diagnostic(&error.to_string())),
                             crate::router::core::attempt_ledger_cooldown_seconds(&error),
-                            attempt_index > 0 || key_idx > 0,
+                            dispatch_id > 1,
                         );
                         // Record the failure on whichever breaker owns it.
                         let error_kind = classify_error(
@@ -530,6 +530,7 @@ impl crate::Router {
                             &format!("{}-{}", request_id, attempt_index),
                             provider_name,
                             &route.model,
+                            &api_key,
                             &error,
                         );
 
@@ -967,13 +968,7 @@ impl crate::Router {
                                     elapsed_ms = attempt_started.elapsed().as_millis() as u64, error_kind = error.category(),
                                     "Upstream stream ended with error");
                                 // Explicit error handling owns settlement from here.
-                                cancellation.disarm();
-                                // A failed stream may still consume upstream tokens.
-                                keyhub.add_stream_token_usage(
-                                    &provider_name, &api_key,
-                                    last_usage.0.or(Some(prompt_token_estimate)),
-                                    last_usage.1.or(Some(stream_chars.div_ceil(4))),
-                                );
+                                cancellation.settle_partial();
                                 if error.is_client_disconnect() {
                                     // Downstream client went away: the
                                     // upstream is not at fault — do NOT
@@ -983,6 +978,9 @@ impl crate::Router {
                                         provider = %provider_name,
                                         "Stream ended by client disconnect; not recording failure"
                                     );
+                                    crate::router::core::record_request_attempt(&model_meta, &request_id,
+                                        attempt_index, &provider_name, &route_model, &api_key,
+                                        false, "client_disconnect", None, None, None, attempt_index > 1);
                                     yield Err(error);
                                     return;
                                 }
@@ -1011,7 +1009,7 @@ impl crate::Router {
                                     Some(error.http_status()),
                                     Some(&crate::error::sanitize_diagnostic(&error.to_string())),
                                     crate::router::core::attempt_ledger_cooldown_seconds(&error),
-                                    attempt_index > 0,
+                                    attempt_index > 1,
                                 );
                                 yield Err(error);
                                 return;
@@ -1029,7 +1027,7 @@ impl crate::Router {
                     record_model_usage(
                         &model_meta, &provider_name, &route_model, true,
                         usage_final.0, usage_final.1,
-                        last_usage.0.is_some() && last_usage.1.is_some(), None,
+                        last_usage.0.is_some() && last_usage.1.is_some(), Some(attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64),
                     );
                     keyhub.report_reserved_success(
                         &provider_name,
@@ -1053,7 +1051,7 @@ impl crate::Router {
                         None,
                         None,
                         None,
-                        attempt_index > 0,
+                        attempt_index > 1,
                     );
                     let elapsed = attempt_started.elapsed();
                     // End-to-end completion throughput includes connection, prefill and

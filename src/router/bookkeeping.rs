@@ -8,7 +8,7 @@ pub(crate) fn record_stream_failure(
     keyhub: &Arc<KeyHub>,
     model_meta: &Option<ModelMetaStore>,
     route_learning: &Arc<RouteLearning>,
-    disabled_models: &Arc<parking_lot::RwLock<std::collections::HashMap<String, std::collections::HashSet<String>>>>,
+    _disabled_models: &Arc<parking_lot::RwLock<std::collections::HashMap<String, std::collections::HashSet<String>>>>,
     provider_cb_key: &str,
     key_cb_key: &str,
     provider_name: &str,
@@ -17,6 +17,7 @@ pub(crate) fn record_stream_failure(
     request_id: &str,
     error: &GatewayError,
 ) {
+    if error.is_client_disconnect() { return; }
     let error_kind = classify_error(
         error.http_status(),
         &reqwest::header::HeaderMap::new(),
@@ -52,11 +53,11 @@ pub(crate) fn record_stream_failure(
         }
 
         // Feed route learning (threshold-based auto-disable).
-        let _ = route_learning.observe_chat_failure(
+        let _ = route_learning.observe_deployment_failure(
             provider_name,
             model,
+            api_key,
             error,
-            disabled_models,
             None,
         );
     }
@@ -96,7 +97,7 @@ pub(super) fn record_attempt_failure(
         Some(error.http_status()),
         Some(&crate::error::sanitize_diagnostic(&error.to_string())),
         crate::router::core::attempt_ledger_cooldown_seconds(error),
-        candidate.attempt_index > 0,
+        candidate.attempt_index > 1,
     );
 }
 
@@ -114,7 +115,7 @@ pub(super) fn record_candidate_dropped(
     model: &str,
     api_key: &str,
     reason: &str,
-    had_next_candidate: bool,
+    _had_next_candidate: bool,
 ) {
     crate::router::core::record_request_attempt(
         model_meta,
@@ -128,7 +129,7 @@ pub(super) fn record_candidate_dropped(
         None,
         Some(reason),
         None,
-        had_next_candidate,
+        false,
     );
     tracing::warn!(
         request_id = %request_id,

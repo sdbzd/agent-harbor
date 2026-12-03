@@ -78,8 +78,38 @@ pub(super) fn key_capacity_penalty(key: &KeyState) -> u32 {
     u32::MAX.saturating_sub(capacity)
 }
 
-pub(super) fn key_quota_headroom(key: &KeyState, now_secs: u64) -> u32 {
-    100u32.saturating_sub(key_usage_score(key, now_secs).min(100))
+pub(super) fn key_quota_headroom(key: &KeyState, now_secs: u64) -> Option<u32> {
+    // No locally known limit is not evidence of 100% remaining quota.
+    if [key.rpm_limit, key.rpd_limit, key.tpm_limit, key.tpd_limit]
+        .iter().all(Option::is_none) {
+        return None;
+    }
+    Some(100u32.saturating_sub(key_usage_score(key, now_secs).min(100)))
+}
+
+pub(super) fn quota_snapshot(key: &KeyState, provider: &str, now: u64, pending: u64) -> super::types::QuotaSnapshot {
+    let minute = now / 60;
+    let shifted = (now as i64).saturating_add(key.daily_reset_offset_secs).max(0) as u64;
+    let day = shifted / 86400;
+    let used_rpm = current_minute_count(key.rpm_window_start, key.rpm_count, minute);
+    let used_rpd = current_day_count(key.rpd_window_start, key.rpd_count, day);
+    let used_tpm = current_minute_count(key.rpm_window_start,
+        key.tpm_prompt_count.saturating_add(key.tpm_completion_count).saturating_add(key.recovered_tpm_hold), minute);
+    let used_tpd = current_day_count(key.rpd_window_start,
+        key.tpd_prompt_count.saturating_add(key.tpd_completion_count).saturating_add(key.recovered_tpd_hold), day);
+    let policy = crate::limit_policy::policy_for(provider);
+    let local_reset = 86400 - shifted % 86400;
+    let daily_reset_in_secs = policy.reset_boundary_utc
+        .filter(|_| policy.local_window_meaningful && (key.rpd_limit.is_some() || key.tpd_limit.is_some()))
+        .map(|b| b.seconds_until_next(now))
+        .filter(|seconds| *seconds == local_reset);
+    super::types::QuotaSnapshot {
+        remaining_rpm: key.rpm_limit.map(|n| u64::from(n.saturating_sub(used_rpm))),
+        remaining_rpd: key.rpd_limit.map(|n| u64::from(n.saturating_sub(used_rpd))),
+        remaining_tpm: key.tpm_limit.map(|n| u64::from(n).saturating_sub(u64::from(used_tpm).saturating_add(pending))),
+        remaining_tpd: key.tpd_limit.map(|n| u64::from(n).saturating_sub(u64::from(used_tpd).saturating_add(pending))),
+        daily_reset_in_secs,
+    }
 }
 
 pub(super) fn key_request_capacity(key: &KeyState) -> u32 {
@@ -153,3 +183,21 @@ pub(super) fn set_request_limit(
     *source = Some(new_source.to_string());
 }
 
+
+#[cfg(test)]
+mod request_quota_tests {
+    use super::*;
+    #[test]
+    fn reservations_and_uncertain_holds_are_included() {
+        let mut k = KeyState::new("test".into());
+        k.tpm_limit = Some(1000);
+        k.rpm_window_start = 10;
+        k.tpm_prompt_count = 200;
+        k.recovered_tpm_hold = 100;
+        let q = quota_snapshot(&k, "unknown", 600, 300);
+        assert_eq!(q.remaining_tpm, Some(400));
+        assert_eq!(q.remaining_rpd, None);
+        assert_eq!(q.daily_reset_in_secs, None);
+        assert_eq!(quota_snapshot(&k, "unknown", 660, 300).remaining_tpm, Some(700));
+    }
+}

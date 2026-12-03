@@ -75,7 +75,19 @@ routing:
   quality_guard: {{enabled: false}}
   confirmed_free_models:
     local: [mock-model, paid-model]
-adaptive_routing: {{enabled: true}}
+adaptive_routing:
+  enabled: true
+  auto_models:
+    coding-auto: {{task: coding}}
+  routing_groups:
+    allowed: {{enabled: true, providers: [local], models: [mock-model]}}
+    restricted: {{enabled: true, providers: [local], models: [other-model]}}
+    stopped: {{enabled: false, providers: [local], models: [mock-model]}}
+  agent_profiles:
+    allowed-agent: {{enabled: true, provider_groups: [allowed]}}
+    orphan-agent: {{enabled: true, provider_groups: [missing]}}
+    stopped-agent: {{enabled: false, provider_groups: [allowed]}}
+    restricted-agent: {{enabled: true, provider_groups: [restricted]}}
 models:
   mock-model: {{provider: local, model: mock-model}}
   paid-model: {{provider: local, model: paid-model}}
@@ -153,6 +165,58 @@ providers:
                     assert status == 200, (stream, status, response)
                 assert MockUpstream.dispatched_models[seen:] == ["mock-model", "mock-model"]
                 print("Paid and unconfirmed routes blocked before dispatch; free fallback verified")
+
+                # Exercise every real adaptive namespace, not only pure selection tests.
+                for route in ("/auto", "/local", "/provider-groups/allowed", "/agents/allowed-agent"):
+                    for model in ("auto", "coding-auto", "mock-model"):
+                        for stream in (False, True):
+                            seen = len(MockUpstream.dispatched_models)
+                            status, response = request(route + "/v1/chat/completions", {
+                                "model": model, "stream": stream,
+                                "messages": [{"role": "user", "content": "clean"}],
+                            })
+                            assert status == 200, (route, model, stream, status, response)
+                            assert MockUpstream.dispatched_models[seen:] == ["mock-model"], (route, model, stream)
+                for route in ("/provider-groups/restricted", "/provider-groups/stopped",
+                              "/provider-groups/missing", "/agents/orphan-agent",
+                              "/agents/stopped-agent", "/agents/restricted-agent"):
+                    for model in ("auto", "mock-model"):
+                        for stream in (False, True):
+                            seen = len(MockUpstream.dispatched_models)
+                            status, response = request(route + "/v1/chat/completions", {
+                                "model": model, "stream": stream,
+                                "messages": [{"role": "user", "content": "clean"}],
+                            })
+                            assert status >= 400, (route, model, stream, status, response)
+                            assert MockUpstream.dispatched_models[seen:] == [], (route, model, stream)
+                status, body = request("/provider-groups/allowed/v1/models")
+                assert status == 200 and {x["id"] for x in json.loads(body)["data"]} == {"mock-model"}, body
+                status, body = request("/agents/orphan-agent/v1/models")
+                assert status >= 400 or not json.loads(body)["data"], body
+                print("All Auto namespaces: model locking, group isolation, stream/nonstream verified")
+
+                # Console's actual diagnostic and trace HTTP contract.
+                seen = len(MockUpstream.dispatched_models)
+                status, body = request("/admin/routing/diagnostics/resolve?model=auto")
+                assert status == 200, body
+                data = json.loads(body)
+                assert data["sample_only"] is True, data
+                candidates = data["auto_diagnostics"]["candidates"]
+                assert candidates and {x["model"] for x in candidates} == {"mock-model"}, data
+                for candidate in candidates:
+                    assert isinstance(candidate["quota_headroom_known"], bool), candidate
+                    assert "known_request_slots" in candidate and "estimated_completion_ms" in candidate
+                    assert {"reliability", "task_fit", "performance", "quota"} <= candidate["breakdown"].keys()
+                assert b"local-only" not in body
+                status, body = request("/admin/metadata/attempts/recent?limit=20")
+                assert status == 200, body
+                traces = json.loads(body)["traces"]
+                assert traces and any(n["dispatched"] for t in traces for n in t["attempts"]), body
+                assert all(isinstance(n["dispatched"], bool) for t in traces for n in t["attempts"])
+                assert b"local-only" not in body
+                assert MockUpstream.dispatched_models[seen:] == []
+                print("Console HTTP contract: Auto diagnostics and trace dispatch fields verified")
+
 
                 def model_usage(db):
                     return db.execute("""

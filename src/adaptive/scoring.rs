@@ -21,26 +21,39 @@ pub struct AdaptiveCandidate {
     pub recent_errors: i64,
     pub recent_429s: i64,
     pub recent_timeouts: i64,
-    pub quota_headroom: u32,
-    pub quota_capacity: u32,
+    pub quota_headroom: Option<u32>,
+    pub quota: crate::keyhub::QuotaSnapshot,
     pub provider_priority: i32,
     pub prompt_price: Option<f64>,
+    pub(crate) runtime: super::learning::RuntimeEstimate,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct RouteConstraints {
     pub provider: Option<String>,
     pub provider_group: Option<Vec<String>>,
+    pub groups: Option<Vec<crate::config::RoutingGroupConfig>>,
     pub allow_paid: bool,
     /// 有效候选上限（全局或组级覆盖解析后的值）。None=未设，调用方按不限处理。
     /// 这是让 candidate_limit 真正作用到兜底路径的载体，不再是只喂诊断视图的死字段。
     pub candidate_limit: Option<usize>,
 }
 
+impl RouteConstraints {
+    pub(crate) fn group_allows_model(&self, provider: &str, model: &str) -> bool {
+        self.groups.as_ref().is_none_or(|groups| groups.iter().any(|group|
+            group.enabled && group.contains_provider(provider)
+            && (group.models.is_empty() || group.matches_model(model)
+                || group.matches_model(&format!("{provider}/{model}")))))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ScoreBreakdown {
     pub capability_match: i32,
     pub reliability: i32,
+    pub task_fit: i32,
+    pub performance: i32,
     pub quota: i32,
     pub provider_priority: i32,
     pub cost: i32,
@@ -49,7 +62,7 @@ pub struct ScoreBreakdown {
 
 impl ScoreBreakdown {
     pub fn total(&self) -> i32 {
-        self.capability_match + self.reliability + self.quota + self.provider_priority + self.cost
+        self.capability_match + self.reliability + self.task_fit + self.performance + self.quota + self.provider_priority + self.cost
             - self.penalty
     }
 }
@@ -75,6 +88,8 @@ pub fn score_candidates(
                 || (constraints.allow_paid && candidate.tier == CandidateTier::Paid)
         })
         .filter(|candidate| hard_capabilities_allow(profile, candidate))
+        // Reject only a proven local reservation bottleneck, not unknown limits.
+        .filter(|candidate| candidate.quota.request_slots(profile.reservation_tokens) != Some(0))
         .map(|candidate| {
             let breakdown = score_breakdown(profile, &candidate);
             let score = breakdown.total();
@@ -108,7 +123,7 @@ fn route_allows(candidate: &AdaptiveCandidate, constraints: &RouteConstraints) -
     {
         return false;
     }
-    true
+    constraints.group_allows_model(&candidate.provider, &candidate.model)
 }
 
 fn hard_capabilities_allow(profile: &TaskProfile, candidate: &AdaptiveCandidate) -> bool {
@@ -118,8 +133,7 @@ fn hard_capabilities_allow(profile: &TaskProfile, candidate: &AdaptiveCandidate)
     if profile.needs_tools && candidate.supports_tools == Some(false) {
         return false;
     }
-    if profile.needs_long_context
-        && let Some(context_window) = candidate.context_window
+    if let Some(context_window) = candidate.context_window
         && context_window < profile.estimated_prompt_tokens as i64
     {
         return false;
@@ -131,7 +145,10 @@ fn score_breakdown(profile: &TaskProfile, candidate: &AdaptiveCandidate) -> Scor
     let mut capability_match = 20;
     capability_match += capability_score(profile.needs_vision, candidate.supports_vision);
     capability_match += capability_score(profile.needs_tools, candidate.supports_tools);
-    capability_match += capability_score(profile.needs_reasoning, candidate.supports_reasoning);
+    // Reasoning is a soft preference, not a protocol requirement.
+    capability_match += if profile.needs_reasoning { match candidate.supports_reasoning {
+        Some(true) => 20, None => 10, Some(false) => 0,
+    } } else { 0 };
     capability_match += task_model_bonus(profile, &candidate.model);
     if profile.needs_long_context
         && candidate
@@ -141,31 +158,17 @@ fn score_breakdown(profile: &TaskProfile, candidate: &AdaptiveCandidate) -> Scor
         capability_match += 10;
     }
 
-    let total = candidate.recent_successes + candidate.recent_errors;
-    let reliability = if total > 0 {
-        ((candidate.recent_successes * 15) / total) as i32
-    } else {
-        // A3（2026-11-12 用户同意）：没数据 ≠ 好模型。
-        // 旧值 8 是「没试过就送 8 分」，比 0 分模型还高，于是
-        // 「谁最少被用过谁第一」——越冷门越靠前，越热门越靠后。
-        // 改成 5（0–15 的中位），与「429/超时只认 300 秒窗口」一致：
-        // 没数据只表示中性，不表示优秀。
-        5
-    };
-    let quota_headroom = (candidate.quota_headroom.min(100) / 10) as i32;
-    // 配额容量只做「小加分」，不能压过模型能力。
-    // 旧值 10/7/4/1 让「1000 次/天」的 key 比「100 次/天」多拿 6 分，
-    // 而 openrouter 的 6 把 key 每把 1000 次/天，把 quota 顶到 18 分，
-    // 直接盖过 glm-5.3-flash 的 10 分——渠道 key 多不等于模型好。
-    // 6/4/2/1 保留容量偏好，但不再主导排序。
-    let quota_capacity = match candidate.quota_capacity {
-        1000.. => 6,
-        500..=999 => 4,
-        100..=499 => 2,
-        1..=99 => 1,
-        0 => 0,
-    };
-    let quota = quota_headroom + quota_capacity;
+    // Share the Beta-Bernoulli estimator; keep the existing cold-start
+    // prior (5/15) rather than rewarding a single successful request.
+    let baseline = crate::scoring::expected_reliability(
+        candidate.recent_successes as f64, candidate.recent_errors as f64, 1.0, 2.0);
+    let reliability = (15.0 * candidate.runtime.blended_reliability(baseline)).round() as i32;
+    let task_fit = candidate.runtime.task_fit_points();
+    let performance = candidate.runtime.performance_points();
+    let quota_headroom = quota_headroom_points(candidate.quota_headroom);
+    // Convert each known limit to equivalent requests of this size, then
+    // use the binding constraint. Unknown is neutral; do not sum RPM/TPM.
+    let quota = quota_headroom + candidate.quota.value_points(profile.reservation_tokens);
     let provider_priority = 5 - candidate.provider_priority.clamp(0, 5);
     let cost = candidate
         .prompt_price
@@ -178,12 +181,16 @@ fn score_breakdown(profile: &TaskProfile, candidate: &AdaptiveCandidate) -> Scor
     // 排序就退化成「谁最少被用过谁第一」——glm-5.3-flash、deepseek-v4.1 这类主力
     // 反而排不到前面。错误率已经由 reliability（0~15，本身就是比例）承担，这里只
     // 惩罚「当前仍在阻断」的信号，并各自封顶，避免无限累积。
-    let penalty = (candidate.recent_429s.clamp(0, 5) as i32 * 5)
-        + (candidate.recent_timeouts.clamp(0, 5) as i32 * 5);
+    // A short deployment-local risk signal, not another full reliability
+    // score. Capacity/reliability already account for much of this evidence.
+    let penalty = (candidate.recent_429s.clamp(0, 2) as i32 * 2)
+        .max(candidate.recent_timeouts.clamp(0, 1) as i32 * 2);
 
     ScoreBreakdown {
         capability_match,
         reliability,
+        task_fit,
+        performance,
         quota,
         provider_priority,
         cost,
@@ -240,5 +247,36 @@ fn capability_score(required: bool, support: Option<bool>) -> i32 {
         // 真正的硬不兼容由 hard_capabilities_allow() 提前过滤（Some(false) 直接排除）。
         Some(false) => -100,
         None => 10,
+    }
+}
+
+#[cfg(test)]
+fn adaptive_reliability(successes: i64, failures: i64) -> i32 {
+    (15.0 * crate::scoring::expected_reliability(
+        successes as f64, failures as f64, 1.0, 2.0,
+    )).round() as i32
+}
+
+fn quota_headroom_points(headroom: Option<u32>) -> i32 {
+    // Unknown is neutral, not confirmed empty or full.
+    headroom.map_or(5, |value| (value.min(100) / 10) as i32)
+}
+
+#[cfg(test)]
+mod kernel_foundation_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_quota_is_not_full_or_empty() {
+        assert_eq!(quota_headroom_points(None), 5);
+        assert_eq!(quota_headroom_points(Some(100)), 10);
+        assert_eq!(quota_headroom_points(Some(0)), 0);
+    }
+
+    #[test]
+    fn reliability_has_a_cold_start_prior_and_sample_size() {
+        assert_eq!(adaptive_reliability(0, 0), 5);
+        assert!(adaptive_reliability(1, 0) < adaptive_reliability(100, 0));
+        assert!(adaptive_reliability(0, 100) < adaptive_reliability(0, 1));
     }
 }

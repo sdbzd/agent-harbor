@@ -216,6 +216,7 @@ impl ModelMetaStore {
                         "http_status": n.http_status,
                         "error_message": n.error_message,
                         "fallback": n.fallback,
+                        "dispatched": n.error_category.as_deref() != Some("no_available_key") && n.error_category.as_deref() != Some("circuit_open"),
                         "created_at": n.created_at,
                     })).collect::<Vec<_>>(),
                 }))

@@ -229,4 +229,48 @@ mod tests {
         journal.restore("p", &mut recovered, now + 86400).unwrap();
         assert_eq!(recovered.recovered_tpd_hold, 0);
     }
+    #[test]
+    fn concurrent_reservations_and_settlement_do_not_oversubscribe_daily_cap() {
+        use std::sync::{Arc, Barrier};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let hub = Arc::new(super::super::KeyHub::with_quota_journal(
+            crate::config::RoutingConfig::default(), QuotaJournal::open(&path).unwrap(),
+        ));
+        let config = serde_yaml::from_str("value: test-key\ntpd_limit: 50\n").unwrap();
+        hub.register_provider("p", vec![config]);
+        let workers = 16;
+        let start = Arc::new(Barrier::new(workers));
+        let admitted = Arc::new(Barrier::new(workers));
+        let count = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let (hub, start, admitted, count) = (hub.clone(), start.clone(), admitted.clone(), count.clone());
+                scope.spawn(move || {
+                    start.wait();
+                    let lease = hub.reserve_key_with_tokens("p", "test-key", 30);
+                    if lease.is_some() { count.fetch_add(1, Ordering::SeqCst); }
+                    // All workers hold their reservation (if any) until every
+                    // competing admission has finished.
+                    admitted.wait();
+                    if let Some(mut lease) = lease {
+                        lease.mark_dispatched();
+                        hub.add_stream_token_usage("p", "test-key", Some(10), Some(20));
+                        lease.mark_accounted();
+                    }
+                });
+            }
+        });
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        let snapshot = hub.snapshot();
+        let key = &snapshot[0].1[0];
+        assert_eq!(key.tpd_prompt_count, 10);
+        assert_eq!(key.tpd_completion_count, 20);
+        assert_eq!(key.recovered_tpd_hold, 0);
+        assert_eq!(hub.pending_tokens_for_key_id("p", &super::super::key_fingerprint("test-key")), 0);
+        assert!(hub.reserve_key_with_tokens("p", "test-key", 21).is_none());
+        assert!(hub.reserve_key_with_tokens("p", "test-key", 20).is_some());
+    }
+
 }

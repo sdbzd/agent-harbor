@@ -21,8 +21,8 @@ pub fn routing_diagnostics(
     let profile = build_task_profile(agent, request, route_task.as_deref());
     let constraints = constraints_for_scope(state, scope)?;
     let concrete_model = concrete_requested_model(state, &request.model);
-    let candidates = collect_candidates(state, concrete_model.as_deref(), &constraints);
-    let mut scored = score_candidates(&profile, candidates, &constraints);
+    let candidates = collect_candidates(state, concrete_model.as_deref(), &constraints, true);
+    let mut scored = rank_candidates(state, &profile, candidates, &constraints, concrete_model.as_deref());
     // 诊断视图必须和真实路径（select_model_candidates）走同一套去重 + 轮次交错，
     // 否则它展示的是原始顺序（6 个 key 连排），跟真实请求的尝试顺序对不上，
     // 排查时会被误导成「去重没生效」。
@@ -60,10 +60,22 @@ pub fn routing_diagnostics(
                 recent_errors: scored.candidate.recent_errors,
                 recent_429s: scored.candidate.recent_429s,
                 recent_timeouts: scored.candidate.recent_timeouts,
-                quota_headroom: scored.candidate.quota_headroom,
+                quota_headroom: scored.candidate.quota_headroom.unwrap_or(50),
+                quota_headroom_known: scored.candidate.quota_headroom.is_some(),
+                known_request_slots: scored.candidate.quota.request_slots(profile.reservation_tokens),
+                daily_reset_in_secs: scored.candidate.quota.daily_reset_in_secs,
+                estimated_reservation_tokens: profile.reservation_tokens,
+                recent_effective_samples: scored.candidate.runtime.recent_samples(),
+                task_effective_samples: scored.candidate.runtime.task_samples(),
+                similar_request_samples: scored.candidate.runtime.performance_samples(),
+                estimated_completion_ms: scored.candidate.runtime.completion_ms(),
+                estimated_first_usable_ms: scored.candidate.runtime.first_usable_ms(),
+                effective_completion_tokens_per_second: scored.candidate.runtime.effective_tps(),
                 breakdown: DiagnosticScoreBreakdown {
                     capability_match: scored.breakdown.capability_match,
                     reliability: scored.breakdown.reliability,
+                    task_fit: scored.breakdown.task_fit,
+                    performance: scored.breakdown.performance,
                     quota: scored.breakdown.quota,
                     provider_priority: scored.breakdown.provider_priority,
                     cost: scored.breakdown.cost,
