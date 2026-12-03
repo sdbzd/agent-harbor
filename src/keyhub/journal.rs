@@ -65,7 +65,8 @@ impl QuotaJournal {
         let json = serde_json::to_string(&cp).map_err(|e| GatewayError::StateError(e.to_string()))?;
         self.lock()?.execute(
             "INSERT INTO quota_checkpoints(provider,key_id,checkpoint_json) VALUES(?1,?2,?3)
-             ON CONFLICT(provider,key_id) DO UPDATE SET checkpoint_json=excluded.checkpoint_json",
+             ON CONFLICT(provider,key_id) DO UPDATE SET checkpoint_json=excluded.checkpoint_json
+             WHERE quota_checkpoints.checkpoint_json <> excluded.checkpoint_json",
             params![provider, super::key_fingerprint(&k.key), json],
         )?;
         Ok(())

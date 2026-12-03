@@ -1,6 +1,7 @@
 //! ModelMetaStore：SQLite 连接、建表迁移（自 mod.rs 迁出，2026-11-23 拆分）
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use rusqlite::Connection;
 use crate::error::GatewayResult;
@@ -14,6 +15,7 @@ pub struct ModelMetaStore {
     // Reports and admission pricing never acquire the telemetry writer mutex.
     report_db: Arc<Mutex<Connection>>,
     pricing_db: Arc<Mutex<Connection>>,
+    telemetry: Option<mpsc::SyncSender<TelemetryMessage>>,
 }
 
 impl ModelMetaStore {
@@ -39,6 +41,7 @@ impl ModelMetaStore {
             db: writer.clone(),
             report_db: writer.clone(),
             pricing_db: writer,
+            telemetry: None,
         };
         store.migrate()?;
         if path != Path::new(":memory:") && !path.as_os_str().is_empty() {
@@ -51,6 +54,47 @@ impl ModelMetaStore {
             store.pricing_db = open_reader()?;
         }
         Ok(store)
+    }
+
+    /// Enable only for the long-lived gateway. Direct store callers retain synchronous
+    /// semantics (including migration/rollback tests). One bounded worker owns batch execution.
+    pub fn enable_telemetry_batching(&mut self) -> GatewayResult<()> {
+        if self.telemetry.is_some() { return Ok(()); }
+        let (sender, receiver) = mpsc::sync_channel(8192);
+        let db = self.db.clone();
+        std::thread::Builder::new().name("harbor-telemetry".into())
+            .spawn(move || telemetry_worker(db, receiver))
+            .map_err(|e| crate::error::GatewayError::StateError(e.to_string()))?;
+        self.telemetry = Some(sender);
+        Ok(())
+    }
+
+    pub(super) fn write_telemetry(
+        &self, job: impl FnOnce(&Connection) -> GatewayResult<()> + Send + 'static,
+    ) -> GatewayResult<()> {
+        if let Some(sender) = &self.telemetry {
+            sender.try_send(TelemetryMessage::Write(Box::new(job)))
+                .map_err(|e| crate::error::GatewayError::StateError(match e {
+                    mpsc::TrySendError::Full(_) => "SQLite telemetry queue full".into(),
+                    mpsc::TrySendError::Disconnected(_) => "SQLite telemetry worker unavailable".into(),
+                }))
+        } else {
+            let mut conn = self.request_write_lock()?;
+            let tx = conn.transaction()?;
+            job(&tx)?;
+            tx.commit()?;
+            Ok(())
+        }
+    }
+
+    /// FIFO barrier: all events accepted before this call are committed or logged
+    /// as failed before the acknowledgement. Call off the async executor.
+    pub fn flush_telemetry(&self) -> GatewayResult<()> {
+        let Some(sender) = &self.telemetry else { return Ok(()); };
+        let (ack, wait) = mpsc::channel();
+        sender.send(TelemetryMessage::Flush(ack))
+            .map_err(|_| crate::error::GatewayError::StateError("SQLite telemetry worker unavailable".into()))?;
+        wait.recv().map_err(|_| crate::error::GatewayError::StateError("SQLite telemetry flush interrupted".into()))?
     }
 
     pub(super) fn report_read_lock(&self) -> parking_lot::MutexGuard<'_, Connection> {
@@ -72,7 +116,7 @@ impl ModelMetaStore {
     /// Store aggregate compression counts; no input/output text is retained.
     pub fn record_rtk_totals(&self, attempted: usize, replaced: usize, before: usize, after: usize, elapsed_ms: u64) -> GatewayResult<()> {
         if attempted == 0 { return Ok(()); }
-        let db = self.request_write_lock()?;
+        self.write_telemetry(move |db| {
         db.execute(
             "INSERT INTO rtk_totals (id,requests,attempted,replaced,before_chars,after_chars,elapsed_ms)
              VALUES (1,1,?1,?2,?3,?4,?5)
@@ -83,6 +127,7 @@ impl ModelMetaStore {
             rusqlite::params![attempted as i64,replaced as i64,before as i64,after as i64,elapsed_ms.min(i64::MAX as u64) as i64],
         )?;
         Ok(())
+        })
     }
 
     pub fn rtk_totals_json(&self) -> GatewayResult<serde_json::Value> {
@@ -428,5 +473,100 @@ mod reader_isolation_tests {
         assert!(!store.model_has_positive_price("test", "model").unwrap());
         assert!(store.get_usage_lifetime().is_ok());
         drop(writer);
+    }
+}
+
+type TelemetryJob = Box<dyn FnOnce(&Connection) -> GatewayResult<()> + Send>;
+enum TelemetryMessage {
+    Write(TelemetryJob),
+    Flush(mpsc::Sender<GatewayResult<()>>),
+}
+
+fn telemetry_worker(db: Arc<Mutex<Connection>>, receiver: mpsc::Receiver<TelemetryMessage>) {
+    let mut failed = false;
+    while let Ok(first) = receiver.recv() {
+        let mut jobs = Vec::with_capacity(128);
+        let mut barrier = None;
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let mut next = Some(first);
+        while let Some(message) = next.take() {
+            match message {
+                TelemetryMessage::Write(job) => jobs.push(job),
+                TelemetryMessage::Flush(ack) => { barrier = Some(ack); break; }
+            }
+            if jobs.len() >= 128 { break; }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { break; }
+            next = receiver.recv_timeout(remaining).ok();
+        }
+        if !jobs.is_empty() {
+            let count = jobs.len();
+            let result = (|| -> GatewayResult<()> {
+                let mut conn = db.lock();
+                let tx = conn.transaction()?;
+                for job in jobs {
+                    // A malformed individual event must not roll back unrelated events.
+                    tx.execute_batch("SAVEPOINT telemetry_event")?;
+                    match job(&tx) {
+                        Ok(()) => tx.execute_batch("RELEASE telemetry_event")?,
+                        Err(error) => {
+                            failed = true;
+                            tracing::warn!(%error, stage = "sqlite_write_failed", "Telemetry event rolled back");
+                            tx.execute_batch("ROLLBACK TO telemetry_event; RELEASE telemetry_event")?;
+                        }
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                failed = true;
+                tracing::warn!(%error, count, stage = "sqlite_write_failed", "Telemetry batch failed; no automatic replay of ambiguous commit");
+            }
+        }
+        if let Some(ack) = barrier {
+            let result = if failed {
+                Err(crate::error::GatewayError::StateError("One or more telemetry writes failed since last flush".into()))
+            } else { Ok(()) };
+            let _ = ack.send(result);
+            failed = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod telemetry_batch_tests {
+    use super::*;
+    #[test]
+    fn batch_preserves_usage_and_late_token_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ModelMetaStore::open(dir.path().join("meta.db")).unwrap();
+        store.enable_telemetry_batching().unwrap();
+        for _ in 0..20 {
+            store.record_usage("p", "m", true, None, None, false, 1).unwrap();
+            store.update_usage_tokens("p", "m", Some(3), Some(2), true);
+            store.record_rtk_totals(1, 1, 10, 2, 1).unwrap();
+        }
+        store.flush_telemetry().unwrap();
+        let db = store.report_read_lock();
+        let row: (i64,i64,i64) = db.query_row("SELECT request_count,prompt_tokens,completion_tokens FROM model_usage", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(row, (20,60,40));
+        drop(db);
+        assert_eq!(store.rtk_totals_json().unwrap()["requests"], 20);
+    }
+
+    #[test]
+    fn failed_event_does_not_rollback_neighboring_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ModelMetaStore::open(dir.path().join("meta.db")).unwrap();
+        store.enable_telemetry_batching().unwrap();
+        store.record_rtk_totals(1, 1, 10, 2, 1).unwrap();
+        store.write_telemetry(|db| {
+            db.execute_batch("UPDATE rtk_totals SET requests=999; INSERT INTO nonexistent_table VALUES (1)")?;
+            Ok(())
+        }).unwrap();
+        store.record_rtk_totals(1, 1, 10, 2, 1).unwrap();
+        assert!(store.flush_telemetry().is_err());
+        assert_eq!(store.rtk_totals_json().unwrap()["requests"], 2);
     }
 }

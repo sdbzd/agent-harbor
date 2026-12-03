@@ -266,7 +266,10 @@ async fn main() -> anyhow::Result<()> {
 
     // ─── Initialize metadata database ───────────────────────────────
     let model_meta = match ModelMetaStore::open(&meta_db_path) {
-        Ok(store) => {
+        Ok(mut store) => {
+            if let Err(error) = store.enable_telemetry_batching() {
+                tracing::warn!(%error, "Could not start telemetry batch worker; using synchronous writes");
+            }
             tracing::info!("📚 Model metadata DB opened: {meta_db_path}");
             Some(store)
         }
@@ -670,6 +673,13 @@ tokio::spawn(async move {
     .with_graceful_shutdown(shutdown_signal())
         .await?;
 
+    if let Some(meta) = shutdown_state.model_meta.clone() {
+        match tokio::task::spawn_blocking(move || meta.flush_telemetry()).await {
+            Ok(Ok(())) => {},
+            Ok(Err(error)) => tracing::warn!(%error, "Telemetry shutdown flush failed"),
+            Err(error) => tracing::warn!(%error, "Telemetry shutdown worker failed"),
+        }
+    }
     free_agent_gateway::api::admin::state::persist_state(&shutdown_state).map_err(anyhow::Error::msg)?;
     tracing::info!("Gateway shutdown complete");
     Ok(())

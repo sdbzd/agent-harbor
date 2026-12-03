@@ -45,8 +45,9 @@ impl ModelMetaStore {
         let success_inc = if success { 1 } else { 0 };
         let error_inc = if success { 0 } else { 1 };
 
-        let mut conn = self.request_write_lock()?;
-        let db = conn.transaction()?;
+        let provider = provider.to_owned();
+        let model_id = model_id.to_owned();
+        self.write_telemetry(move |db| {
         {
         let mut stmt = db.prepare_cached(
             "INSERT INTO model_usage (provider, model_id, date, request_count, prompt_tokens,
@@ -159,8 +160,8 @@ impl ModelMetaStore {
         ])?;
 
         }
-        db.commit()?;
         Ok(())
+        })
     }
 
     /// A1（2026-11-16）：流末补记 token（reported 或估算），不新增请求计数。
@@ -190,9 +191,11 @@ impl ModelMetaStore {
         let estimated_prompt = if tokens_reported { 0 } else { prompt };
         let estimated_completion = if tokens_reported { 0 } else { completion };
 
-        let result = (|| -> GatewayResult<()> {
-        let mut conn = self.request_write_lock()?;
-        let db = conn.transaction()?;
+        let provider_owned = provider.to_owned();
+        let model_owned = model_id.to_owned();
+        let result = self.write_telemetry(move |db| {
+        let provider = provider_owned.as_str();
+        let model_id = model_owned.as_str();
         {
 
         // daily + hourly：SET 用 ?1..?7 累加列，WHERE 用 ?8=provider ?9=model_id ?10=date/hour
@@ -267,9 +270,8 @@ impl ModelMetaStore {
                 token_reported,
             ])?;
         }
-        db.commit()?;
         Ok(())
-        })();
+        });
         if let Err(e) = result {
             tracing::warn!(provider, model_id, error = %e, stage = "sqlite_write_failed", "Atomic late usage update failed");
         }
