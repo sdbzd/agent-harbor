@@ -68,7 +68,7 @@ impl ModelMetaStore {
             .format("%Y-%m-%d")
             .to_string();
 
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT category, SUM(count) as total, MAX(last_error_at) as last_at
              FROM model_errors
@@ -100,7 +100,7 @@ impl ModelMetaStore {
             .format("%Y-%m-%d")
             .to_string();
 
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT provider, model_id, category, SUM(count) as total
              FROM model_errors

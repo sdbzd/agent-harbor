@@ -11,29 +11,55 @@ pub struct ModelMetaStore {
     // 可见性还原：拆分前字段在 metadata 模块私有（模块+后代可见）；
     // impl 现分散在 metadata 的兄弟子模块，pub(in crate::metadata) 精确保持原语义。
     pub(in crate::metadata) db: Arc<Mutex<Connection>>,
+    // Reports and admission pricing never acquire the telemetry writer mutex.
+    report_db: Arc<Mutex<Connection>>,
+    pricing_db: Arc<Mutex<Connection>>,
 }
 
 impl ModelMetaStore {
     /// F6（11-14 复盘）：暴露内部连接给 admin 报表模块（waste_stats 7 天废率）。
     /// 仅限同 crate 的报表读取使用；写路径仍必须走 ModelMetaStore 的方法。
     pub(crate) fn inner_db(&self) -> &Arc<Mutex<Connection>> {
-        &self.db
+        &self.report_db
     }
     /// Open (or create) the database at the given path and run migrations.
     pub fn open(path: impl AsRef<Path>) -> GatewayResult<Self> {
+        let path = path.as_ref();
         let db = Connection::open(path)?;
         // Bound contention with external SQLite writers. Keep DB failure
         // visible instead of allowing seconds of hidden request-path waiting.
         db.busy_timeout(std::time::Duration::from_millis(250))?;
         // ㉔ WAL:高并发下写不阻塞读(账本写入与报表查询解耦)
-        db.pragma_update(None, "journal_mode", "WAL")
-            .ok();
-        db.pragma_update(None, "synchronous", "NORMAL").ok();
-        let store = Self {
-            db: Arc::new(Mutex::new(db)),
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "NORMAL")?;
+        let writer = Arc::new(Mutex::new(db));
+        // In-memory databases are private to their connection. Preserve that
+        // behavior for unit tests and callers using SQLite temporary databases.
+        let mut store = Self {
+            db: writer.clone(),
+            report_db: writer.clone(),
+            pricing_db: writer,
         };
         store.migrate()?;
+        if path != Path::new(":memory:") && !path.as_os_str().is_empty() {
+            let open_reader = || -> GatewayResult<Arc<Mutex<Connection>>> {
+                let reader = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                reader.busy_timeout(std::time::Duration::from_millis(250))?;
+                Ok(Arc::new(Mutex::new(reader)))
+            };
+            store.report_db = open_reader()?;
+            store.pricing_db = open_reader()?;
+        }
         Ok(store)
+    }
+
+    pub(super) fn report_read_lock(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        self.report_db.lock()
+    }
+
+    pub(super) fn pricing_read_lock(&self) -> GatewayResult<parking_lot::MutexGuard<'_, Connection>> {
+        self.pricing_db.try_lock_for(std::time::Duration::from_millis(100))
+            .ok_or_else(|| crate::error::GatewayError::StateError("SQLite pricing read lock busy".into()))
     }
 
     /// Bounded wait for request-path telemetry writes. The primary route and
@@ -60,7 +86,7 @@ impl ModelMetaStore {
     }
 
     pub fn rtk_totals_json(&self) -> GatewayResult<serde_json::Value> {
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let (requests,attempted,replaced,before,after,elapsed): (i64,i64,i64,i64,i64,i64) = db.query_row(
             "SELECT COALESCE(sum(requests),0),COALESCE(sum(attempted),0),COALESCE(sum(replaced),0),
              COALESCE(sum(before_chars),0),COALESCE(sum(after_chars),0),COALESCE(sum(elapsed_ms),0) FROM rtk_totals",
@@ -379,5 +405,28 @@ mod rtk_aggregate_tests {
         assert_eq!(totals["replaced"], 1);
         assert_eq!(totals["saved_chars"], 60);
         assert_eq!(totals["elapsed_ms"], 12);
+    }
+}
+
+#[cfg(test)]
+mod reader_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn report_and_pricing_reads_do_not_hold_telemetry_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelMetaStore::open(dir.path().join("meta.db")).unwrap();
+        let report = store.report_read_lock();
+        // Hold a genuine SQLite reader snapshot while writing.
+        report.execute_batch("BEGIN").unwrap();
+        let _: i64 = report.query_row("SELECT COUNT(*) FROM model_usage", [], |r| r.get(0)).unwrap();
+        store.record_usage("test", "model", true, Some(1), Some(1), true, 1).unwrap();
+        assert!(!store.model_has_positive_price("test", "model").unwrap());
+        report.execute_batch("ROLLBACK").unwrap();
+        drop(report);
+        let writer = store.db.lock();
+        assert!(!store.model_has_positive_price("test", "model").unwrap());
+        assert!(store.get_usage_lifetime().is_ok());
+        drop(writer);
     }
 }
