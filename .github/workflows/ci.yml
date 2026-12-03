@@ -29,7 +29,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked --all-targets
       - run: cargo test --locked --all-targets
-      - run: cargo build --locked --release
+      - id: release_build
+        run: cargo build --locked --release
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -50,9 +51,12 @@ jobs:
             python scripts/smoke_stream.py target/release/free-agent-gateway
             python scripts/smoke_reload.py target/release/free-agent-gateway
           fi
+      # A successful compilation is useful for manual testing even when smoke fails.
+      # The workflow still fails on any validation error; this is not a release.
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.release_build.outcome == 'success' }}
         with:
-          name: gateway-${{ matrix.os }}
+          name: gateway-test-${{ matrix.os }}-${{ github.sha }}
           path: |
             target/release/free-agent-gateway
             target/release/free-agent-gateway.exe
