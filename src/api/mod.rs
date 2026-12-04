@@ -22,6 +22,7 @@ pub mod admin_html;
 pub mod chat;
 pub mod compat;
 pub mod anthropic;
+mod protocol_stream;
 pub mod models;
 pub mod routes;
 pub mod mirror;
@@ -120,7 +121,16 @@ pub async fn require_auth(
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .map(str::trim);
+        .map(str::trim)
+        .or_else(|| {
+            // Native protocol authentication uses the same inference token,
+            // never the management token or a provider credential.
+            if guard != Guard::Inference { return None; }
+            let header = if path.ends_with("/v1/messages") { "x-api-key" }
+                else if path.starts_with("/v1beta/") { "x-goog-api-key" }
+                else { return None; };
+            request.headers().get(header).and_then(|v| v.to_str().ok()).map(str::trim)
+        });
 
     if let (Some(expected), Some(supplied)) = (expected, supplied)
         && tokens_match(expected, supplied)
@@ -208,6 +218,7 @@ pub const SECURITY_REDACT_HEADERS: &[&str] = &[
     "api-key",
     "apikey",
     "x-api-key",
+    "x-goog-api-key",
     "token",
     "x-token",
 ];

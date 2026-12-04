@@ -104,6 +104,7 @@ pub fn build(state: AppState, config: &Config) -> Router {
         .route("/v1/models", get(list_models))
         // ── Anthropic Messages API (native protocol) ─────────────────
         .route("/anthropic/v1/messages", post(anthropic_messages))
+        .route("/v1/messages", post(anthropic_messages))
         // ── Adaptive routing namespaces ──────────────────────────────
         .route("/auto/v1/chat/completions", post(adaptive_chat_completions))
         .route("/auto/v1/models", get(adaptive_models))

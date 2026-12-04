@@ -18,12 +18,16 @@ pub async fn responses(
 ) -> Response {
     let request_id = request_id(&headers);
     match responses_to_chat_request(body) {
-        Ok(request) if request.stream.unwrap_or(false) => {
-            GatewayError::InvalidRequest("Responses streaming is not implemented yet".into())
-                .into_response()
-        }
         Ok(mut request) => {
             request.request_id = Some(request_id.clone());
+            request.agent_name = headers.get("x-agent-name").and_then(|v| v.to_str().ok()).map(str::to_owned);
+            if request.stream.unwrap_or(false) {
+                return match state.router.chat_stream_with_fallbacks(&request).await {
+                    Ok(stream) => super::protocol_stream::relay_bridge(stream, &request_id,
+                        super::protocol_stream::Target::Responses),
+                    Err(error) => error.into_response(),
+                };
+            }
             // F7（11-14 复盘）：兼容端点与 /v1/chat/completions 同链——
             // chat_with_fallbacks 让 model_fallbacks 链生效（此前绕过，
             // 主模型 5xx/429 时直接终局，与其他端点行为不一致）。
@@ -114,49 +118,23 @@ pub fn json_response(status: StatusCode, request_id: &str, body: Value) -> Respo
 }
 
 fn responses_to_chat_request(body: Value) -> Result<ChatCompletionRequest, GatewayError> {
-    let model = body
-        .get("model")
-        .and_then(|value| value.as_str())
-        .ok_or_else(|| GatewayError::InvalidRequest("Responses request missing model".into()))?;
-    let mut messages = Vec::new();
-    if let Some(instructions) = body.get("instructions").and_then(|value| value.as_str())
-        && !instructions.trim().is_empty()
-    {
-        messages.push(chat_message(
-            "system",
-            Value::String(instructions.to_string()),
-        ));
+    // This adapter is stateless. Do not silently discard server-side state
+    // or pretend hosted tools are local function tools.
+    if ["previous_response_id", "conversation"].iter().any(|key| body.get(*key).is_some_and(|v| !v.is_null()))
+        || body.get("background").and_then(Value::as_bool) == Some(true)
+        || body.get("tools").and_then(Value::as_array).is_some_and(|tools|
+            tools.iter().any(|tool| tool.get("type").and_then(Value::as_str) != Some("function"))) {
+        return Err(GatewayError::InvalidRequest("Stateful Responses, background execution and hosted tools are not supported; send explicit conversation items and function tools".into()));
     }
-    let input = body
-        .get("input")
-        .ok_or_else(|| GatewayError::InvalidRequest("Responses request missing input".into()))?;
-    messages.extend(response_input_to_messages(input));
-    if messages.is_empty() {
-        return Err(GatewayError::InvalidRequest(
-            "Responses request input produced no messages".into(),
-        ));
-    }
-
-    Ok(ChatCompletionRequest {
-        model: model.to_string(),
-        messages,
-        temperature: body.get("temperature").and_then(Value::as_f64),
-        top_p: body.get("top_p").and_then(Value::as_f64),
-        n: None,
-        stream: body.get("stream").and_then(Value::as_bool),
-        stop: parse_stop(body.get("stop")),
-        max_tokens: body
-            .get("max_output_tokens")
-            .or_else(|| body.get("max_tokens"))
-            .and_then(Value::as_u64)
-            .map(|value| value as u32),
-        presence_penalty: None,
-        frequency_penalty: None,
-        user: body.get("user").and_then(Value::as_str).map(str::to_string),
-        request_id: None,
-        agent_name: None,
-        extra: serde_json::Map::new(),
-    })
+    let req = llm_bridge_core::model::TransformRequest {
+        headers: std::collections::HashMap::new(),
+        path: "/v1/responses".into(),
+        body: bytes::Bytes::from(serde_json::to_vec(&body).map_err(|_| GatewayError::InvalidRequest("Invalid Responses body".into()))?),
+    };
+    let translated = llm_bridge_core::transform::responses_to_openai(&req)
+        .map_err(|e| GatewayError::InvalidRequest(format!("Responses conversion failed: {e}")))?;
+    serde_json::from_slice(&translated.body)
+        .map_err(|e| GatewayError::InvalidRequest(format!("Invalid translated Responses request: {e}")))
 }
 
 fn completions_to_chat_request(body: Value) -> Result<ChatCompletionRequest, GatewayError> {
@@ -204,46 +182,6 @@ fn completions_to_chat_request(body: Value) -> Result<ChatCompletionRequest, Gat
     })
 }
 
-fn response_input_to_messages(input: &Value) -> Vec<ChatMessage> {
-    match input {
-        Value::String(text) => vec![chat_message("user", Value::String(text.clone()))],
-        Value::Array(items) => items
-            .iter()
-            .map(|item| {
-                let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
-                let content = item
-                    .get("content")
-                    .cloned()
-                    .or_else(|| item.get("text").cloned())
-                    .unwrap_or_else(|| Value::String(item.to_string()));
-                chat_message(role, normalize_response_content(content))
-            })
-            .collect(),
-        other => vec![chat_message("user", Value::String(other.to_string()))],
-    }
-}
-
-fn normalize_response_content(content: Value) -> Value {
-    match content {
-        Value::Array(parts) => Value::Array(
-            parts
-                .into_iter()
-                .map(|part| {
-                    if part.get("type").and_then(Value::as_str) == Some("input_text") {
-                        json!({
-                            "type": "text",
-                            "text": part.get("text").cloned().unwrap_or(Value::String(String::new()))
-                        })
-                    } else {
-                        part
-                    }
-                })
-                .collect(),
-        ),
-        other => other,
-    }
-}
-
 fn chat_message(role: &str, content: Value) -> ChatMessage {
     ChatMessage {
         role: role.to_string(),
@@ -269,24 +207,32 @@ fn parse_stop(value: Option<&Value>) -> Option<StopToken> {
 }
 
 fn chat_to_response_body(chat: &Value) -> Value {
+    let choice = &chat["choices"][0];
+    let message = &choice["message"];
     let text = first_assistant_text(chat);
-    json!({
-        "id": format!("resp-{}", uuid::Uuid::new_v4()),
-        "object": "response",
-        "created_at": chrono::Utc::now().timestamp(),
-        "status": "completed",
-        "model": chat.get("model").cloned().unwrap_or(Value::Null),
-        "output": [{
-            "type": "message",
-            "role": "assistant",
-            "content": [{
-                "type": "output_text",
-                "text": text
-            }]
-        }],
-        "output_text": text,
-        "usage": chat.get("usage").cloned().unwrap_or(Value::Null)
-    })
+    let incomplete = matches!(choice["finish_reason"].as_str(), Some("length" | "content_filter"));
+    let status = if incomplete { "incomplete" } else { "completed" };
+    let mut output = Vec::new();
+    if !text.is_empty() {
+        output.push(json!({"id":format!("msg_{}",uuid::Uuid::new_v4().simple()),"type":"message",
+            "status":status,"role":"assistant","content":[{"type":"output_text","text":text,"annotations":[]}]}));
+    }
+    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for call in calls {
+            output.push(json!({"id":format!("fc_{}",uuid::Uuid::new_v4().simple()),"type":"function_call",
+                "status":status,"call_id":call["id"],"name":call["function"]["name"],
+                "arguments":call["function"]["arguments"]}));
+        }
+    }
+    let usage = chat.get("usage").filter(|u| u.is_object()).map(|u| json!({
+        "input_tokens":u["prompt_tokens"],"output_tokens":u["completion_tokens"],"total_tokens":u["total_tokens"],
+        "input_tokens_details":{"cached_tokens":u.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64).unwrap_or(0)},
+        "output_tokens_details":{"reasoning_tokens":u.pointer("/completion_tokens_details/reasoning_tokens").and_then(Value::as_u64).unwrap_or(0)}
+    })).unwrap_or(Value::Null);
+    json!({"id":format!("resp_{}",uuid::Uuid::new_v4().simple()),"object":"response",
+        "created_at":chrono::Utc::now().timestamp(),"status":status,
+        "incomplete_details":if incomplete { json!({"reason":if choice["finish_reason"]=="length" {"max_output_tokens"} else {"content_filter"}}) } else {Value::Null},
+        "error":null,"model":chat["model"],"output":output,"output_text":text,"usage":usage})
 }
 
 fn chat_to_completion_body(chat: &Value) -> Value {
@@ -326,7 +272,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(request.model, "auto");
-        assert_eq!(request.messages[0].role, "system");
+        assert!(matches!(request.messages[0].role.as_str(), "system" | "developer"));
         assert_eq!(request.messages[1].role, "user");
         assert_eq!(request.messages[1].content, "hello");
         assert_eq!(request.max_tokens, Some(64));
