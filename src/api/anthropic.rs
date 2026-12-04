@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    extract::State,
+    extract::{State, OriginalUri},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -19,24 +19,27 @@ use crate::api::compat::{request_id, json_response};
 /// POST /anthropic/v1/messages
 pub async fn anthropic_messages(
     State(state): State<AppState>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
     let request_id = request_id(&headers);
 
+    let scope = match super::protocol_route::scope(&state, uri.path()) { Ok(v) => v, Err(e) => return e.into_response() };
     // Check if streaming is requested
     let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
 
     if is_stream {
-        anthropic_messages_stream_inner(state, headers, body, request_id).await
+        anthropic_messages_stream_inner(state, scope, headers, body, request_id).await
     } else {
-        anthropic_messages_non_stream_inner(state, headers, body, request_id).await
+        anthropic_messages_non_stream_inner(state, scope, headers, body, request_id).await
     }
 }
 
 /// Internal: non-streaming Anthropic Messages API
 async fn anthropic_messages_non_stream_inner(
     state: AppState,
+    scope: Option<crate::adaptive::AdaptiveScope>,
     headers: HeaderMap,
     body: Value,
     request_id: String,
@@ -74,7 +77,7 @@ async fn anthropic_messages_non_stream_inner(
     oai_req.request_id = Some(request_id.clone());
     oai_req.agent_name = headers.get("x-agent-name").and_then(|v| v.to_str().ok()).map(str::to_owned);
 
-    match state.router.chat_with_fallbacks(&oai_req).await {
+    match super::protocol_route::chat(&state, scope, oai_req).await {
         Ok(response) => {
             // Transform OpenAI response -> Anthropic
             let resp_body = serde_json::to_value(&response.body).unwrap();
@@ -109,6 +112,7 @@ async fn anthropic_messages_non_stream_inner(
 /// Internal: streaming Anthropic Messages API
 async fn anthropic_messages_stream_inner(
     state: AppState,
+    scope: Option<crate::adaptive::AdaptiveScope>,
     headers: HeaderMap,
     body: Value,
     request_id: String,
@@ -146,7 +150,7 @@ async fn anthropic_messages_stream_inner(
     oai_req.agent_name = headers.get("x-agent-name").and_then(|v| v.to_str().ok()).map(str::to_owned);
     oai_req.stream = Some(true);
 
-    match state.router.chat_stream_with_fallbacks(&oai_req).await {
+    match super::protocol_route::stream(&state, scope, oai_req).await {
         Ok(stream) => {
             super::protocol_stream::relay_bridge(stream, &request_id, super::protocol_stream::Target::Anthropic)
         }

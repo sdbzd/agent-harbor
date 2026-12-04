@@ -1,7 +1,7 @@
 use axum::{
     Json,
     body::Body,
-    extract::State,
+    extract::{State, OriginalUri},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -13,16 +13,18 @@ use crate::models::{ChatCompletionRequest, ChatMessage, StopToken};
 
 pub async fn responses(
     State(state): State<AppState>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
     let request_id = request_id(&headers);
+    let scope = match super::protocol_route::scope(&state, uri.path()) { Ok(v) => v, Err(e) => return e.into_response() };
     match responses_to_chat_request(body) {
         Ok(mut request) => {
             request.request_id = Some(request_id.clone());
             request.agent_name = headers.get("x-agent-name").and_then(|v| v.to_str().ok()).map(str::to_owned);
             if request.stream.unwrap_or(false) {
-                return match state.router.chat_stream_with_fallbacks(&request).await {
+                return match super::protocol_route::stream(&state, scope, request).await {
                     Ok(stream) => super::protocol_stream::relay_bridge(stream, &request_id,
                         super::protocol_stream::Target::Responses),
                     Err(error) => error.into_response(),
@@ -31,7 +33,7 @@ pub async fn responses(
             // F7（11-14 复盘）：兼容端点与 /v1/chat/completions 同链——
             // chat_with_fallbacks 让 model_fallbacks 链生效（此前绕过，
             // 主模型 5xx/429 时直接终局，与其他端点行为不一致）。
-            match state.router.chat_with_fallbacks(&request).await {
+            match super::protocol_route::chat(&state, scope, request).await {
                 Ok(response) => json_response(
                     StatusCode::from_u16(response.status).unwrap_or(StatusCode::OK),
                     &request_id,

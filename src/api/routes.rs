@@ -26,7 +26,7 @@ use crate::config::Config;
 /// occupy a slot.
 async fn concurrency_guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
     // Keep management available even when long-running inference saturates the pool.
-    if !request.uri().path().split('/').any(|segment| segment == "v1") {
+    if !request.uri().path().split('/').any(|segment| matches!(segment, "v1" | "v1beta")) {
         return next.run(request).await;
     }
     let permit = match state.request_semaphore.clone().try_acquire_owned() {
@@ -105,6 +105,24 @@ pub fn build(state: AppState, config: &Config) -> Router {
         // ── Anthropic Messages API (native protocol) ─────────────────
         .route("/anthropic/v1/messages", post(anthropic_messages))
         .route("/v1/messages", post(anthropic_messages))
+        .route("/v1beta/models", get(gemini::models))
+        .route("/v1beta/models/{operation}", post(gemini::generate))
+        .route("/auto/v1beta/models", get(gemini::models))
+        .route("/auto/v1beta/models/{operation}", post(gemini::generate))
+        .route("/agents/{agent}/v1beta/models", get(gemini::models))
+        .route("/agents/{agent}/v1beta/models/{operation}", post(gemini::generate))
+        .route("/provider-groups/{group}/v1beta/models", get(gemini::models))
+        .route("/provider-groups/{group}/v1beta/models/{operation}", post(gemini::generate))
+        .route("/{provider}/v1beta/models", get(gemini::models))
+        .route("/{provider}/v1beta/models/{operation}", post(gemini::generate))
+        .route("/auto/v1/responses", post(responses))
+        .route("/auto/v1/messages", post(anthropic_messages))
+        .route("/agents/{agent}/v1/responses", post(responses))
+        .route("/agents/{agent}/v1/messages", post(anthropic_messages))
+        .route("/provider-groups/{group}/v1/responses", post(responses))
+        .route("/provider-groups/{group}/v1/messages", post(anthropic_messages))
+        .route("/{provider}/v1/responses", post(responses))
+        .route("/{provider}/v1/messages", post(anthropic_messages))
         // ── Adaptive routing namespaces ──────────────────────────────
         .route("/auto/v1/chat/completions", post(adaptive_chat_completions))
         .route("/auto/v1/models", get(adaptive_models))

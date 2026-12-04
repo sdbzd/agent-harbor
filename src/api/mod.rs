@@ -23,6 +23,8 @@ pub mod chat;
 pub mod compat;
 pub mod anthropic;
 mod protocol_stream;
+mod protocol_route;
+pub mod gemini;
 pub mod models;
 pub mod routes;
 pub mod mirror;
@@ -127,7 +129,7 @@ pub async fn require_auth(
             // never the management token or a provider credential.
             if guard != Guard::Inference { return None; }
             let header = if path.ends_with("/v1/messages") { "x-api-key" }
-                else if path.starts_with("/v1beta/") { "x-goog-api-key" }
+                else if path.split('/').any(|segment| segment == "v1beta") { "x-goog-api-key" }
                 else { return None; };
             request.headers().get(header).and_then(|v| v.to_str().ok()).map(str::trim)
         });
