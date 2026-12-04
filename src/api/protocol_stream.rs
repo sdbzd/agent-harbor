@@ -25,7 +25,7 @@ fn convert(target: Target, frame: &[u8], st: &mut StreamState) -> Result<Vec<u8>
 }
 
 pub(super) fn relay_bridge(mut upstream: crate::providers::traits::StreamResponse,
-    request_id: &str, target: Target) -> Response {
+    request_id: &str, target: Target, keepalive:u64) -> Response {
     let id = request_id.to_owned();
     let runtime = super::routes::runtime_relay_lease();
     let stream = async_stream::stream! {
@@ -34,7 +34,9 @@ pub(super) fn relay_bridge(mut upstream: crate::providers::traits::StreamRespons
         let started = std::time::Instant::now();
         let mut first = true;
         let mut terminal = false;
-        while let Some(result) = upstream.next().await {
+        loop {
+            let next=match next_or_ping(&mut upstream,keepalive).await{Some(v)=>v,None=>{yield Ok::<Bytes,std::io::Error>(Bytes::from_static(b": ping\n\n"));continue;}};
+            let Some(result)=next else{break;};
             match result {
                 Ok(frame) => {
                     let done = frame.as_ref() == b"data: [DONE]\n\n";
@@ -91,3 +93,10 @@ mod tests {
         assert!(text.contains("hello"));
     }
 }
+
+ // None means a keepalive interval elapsed; Some(None) is actual upstream EOF.
+ // Poll the same pinned stream after each timeout; no detached relay task.
+ pub(super) async fn next_or_ping(upstream:&mut crate::providers::traits::StreamResponse,seconds:u64)->Option<Option<Result<Bytes,crate::error::GatewayError>>>{
+     if seconds==0{return Some(upstream.next().await);}
+     tokio::time::timeout(std::time::Duration::from_secs(seconds),upstream.next()).await.ok()
+ }

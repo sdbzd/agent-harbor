@@ -14,7 +14,10 @@ fn error(status:StatusCode,message:&str)->Response{
     (status,Json(json!({"error":{"code":status.as_u16(),"message":message,"status":label}}))).into_response()
 }
 fn gateway_error(e:GatewayError)->Response{
-    error(StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::BAD_GATEWAY),&crate::error::sanitize_diagnostic(&e.to_string()))
+    let (status,retry,message)=protocol_route::public_error(e);
+    let mut r=error(status,&message);
+    if let Some(v)=retry{r.headers_mut().insert(axum::http::header::RETRY_AFTER,v);}
+    r
 }
 fn parse_operation(value:&str)->Option<(&str,bool)>{
     let (model,op)=value.rsplit_once(':')?;
@@ -36,6 +39,11 @@ fn request(body:Value,model:&str,stream:bool)->Result<ChatCompletionRequest,Gate
     Ok(req)
 }
 pub async fn generate(State(state):State<AppState>,OriginalUri(uri):OriginalUri,Path(params):Path<std::collections::HashMap<String,String>>,headers:HeaderMap,Json(body):Json<Value>)->Response{
+    if let Some(model)=params.get("operation").and_then(|s|s.strip_suffix(":countTokens")) {
+        if let Err(e)=protocol_route::scope(&state,uri.path()){return gateway_error(e);}
+        let body=if let Some(v)=body.get("generateContentRequest"){v.clone()}else{body};
+        return match request(body,model,false){Ok(req)=>{let mut r=json_response(StatusCode::OK,&request_id(&headers),json!({"totalTokens":protocol_route::estimate_input(&req)}));r.headers_mut().insert("x-harbor-token-count",axum::http::HeaderValue::from_static("estimated"));r},Err(e)=>gateway_error(e)};
+    }
     let Some((model,stream))=params.get("operation").and_then(|s|parse_operation(s)) else {return error(StatusCode::NOT_FOUND,"Unknown Gemini operation");};
     if stream && !uri.query().is_some_and(|q|q.split('&').any(|p|p=="alt=sse")){
         return error(StatusCode::BAD_REQUEST,"Use alt=sse for streaming");
@@ -46,7 +54,7 @@ pub async fn generate(State(state):State<AppState>,OriginalUri(uri):OriginalUri,
     req.request_id=Some(id.clone());
     req.agent_name=headers.get("x-agent-name").and_then(|v|v.to_str().ok()).map(str::to_owned);
     if stream{
-        return match protocol_route::stream(&state,scope,req).await{Ok(s)=>relay(s,&id),Err(e)=>gateway_error(e)};
+        return match protocol_route::stream(&state,scope,req).await{Ok(s)=>relay(s,&id,state.config.load().server.sse_keepalive),Err(e)=>gateway_error(e)};
     }
     match protocol_route::chat(&state,scope,req).await{
         Ok(r)=>{
@@ -59,19 +67,23 @@ pub async fn generate(State(state):State<AppState>,OriginalUri(uri):OriginalUri,
 pub async fn models(State(state):State<AppState>,OriginalUri(uri):OriginalUri)->Response{
     let scope=match protocol_route::scope(&state,uri.path()){Ok(v)=>v,Err(e)=>return gateway_error(e)};
     let models=match scope{Some(s)=>match crate::adaptive::scoped_models(&state,&s){Ok(v)=>v,Err(e)=>return gateway_error(e)},None=>super::models::list_models(State(state)).await.0.data};
-    Json(json!({"models":models.into_iter().map(|m|json!({"name":format!("models/{}",m.id),"displayName":m.id,"supportedGenerationMethods":["generateContent","streamGenerateContent"]})).collect::<Vec<_>>()})).into_response()
+    Json(json!({"models":models.into_iter().map(|m|json!({"name":format!("models/{}",m.id),"displayName":m.id,"supportedGenerationMethods":["generateContent","streamGenerateContent","countTokens"]})).collect::<Vec<_>>()})).into_response()
 }
 fn sse(value:&impl serde::Serialize)->Bytes{
     Bytes::from(format!("data: {}\n\n",serde_json::to_string(value).expect("typed Gemini response serializes")))
 }
 fn stream_error()->Bytes {sse(&json!({"error":{"code":502,"status":"INTERNAL","message":"Upstream stream failed or could not be translated"}}))}
-fn relay(mut upstream:StreamResponse,id:&str)->Response{
+fn relay(mut upstream:StreamResponse,id:&str,keepalive:u64)->Response{
     let runtime=super::routes::runtime_relay_lease();
     let id_owned=id.to_owned();
     let body=async_stream::stream!{
         let _runtime=runtime;
         let mut codec=ChatToGeminiStream::new(flow(),StreamLimits::default());
-        while let Some(next)=upstream.next().await{
+        let started=std::time::Instant::now();
+        let mut first=true;
+        loop {
+            let next=match super::protocol_stream::next_or_ping(&mut upstream,keepalive).await{Some(v)=>v,None=>{yield Ok::<Bytes,std::io::Error>(Bytes::from_static(b": ping\n\n"));continue;}};
+            let Some(next)=next else{break;};
             let Ok(frame)=next else{yield Ok::<Bytes,std::io::Error>(stream_error());return;};
             if frame.as_ref()==b"data: [DONE]\n\n"{
                 if codec.push_done().is_err(){yield Ok(stream_error());return;}
@@ -84,7 +96,7 @@ fn relay(mut upstream:StreamResponse,id:&str)->Response{
             let Some(data)=frame.strip_prefix(b"data: ") else{yield Ok(stream_error());return;};
             let Ok(chunk)=serde_json::from_slice::<c::stream::ChatCompletionChunk>(data) else{yield Ok(stream_error());return;};
             match codec.push(chunk){
-                Ok(out)=>for event in out.value{yield Ok(sse(&event));},
+                Ok(out)=>for event in out.value{if first{tracing::info!(request_id=%id_owned,stage="relay_first_event",protocol="gemini",relay_elapsed_ms=started.elapsed().as_millis() as u64,"Protocol SSE event emitted");first=false;}yield Ok(sse(&event));},
                 Err(_)=>{yield Ok(stream_error());return;}
             }
         }
@@ -105,5 +117,15 @@ mod tests{
     #[test]fn tool_conversion(){
         let req=request(json!({"contents":[{"role":"user","parts":[{"text":"hello"}]}],"tools":[{"functionDeclarations":[{"name":"lookup","description":"lookup","parameters":{"type":"OBJECT","properties":{"q":{"type":"STRING"}}}}]}]}),"auto",false).unwrap();
         assert_eq!(req.extra["tools"][0]["function"]["name"],"lookup");
+    }
+}
+
+pub async fn get_model(State(state):State<AppState>,OriginalUri(uri):OriginalUri,Path(params):Path<std::collections::HashMap<String,String>>)->Response{
+    let Some(id)=params.get("operation") else{return error(StatusCode::NOT_FOUND,"Model not found");};
+    let scope=match protocol_route::scope(&state,uri.path()){Ok(v)=>v,Err(e)=>return gateway_error(e)};
+    let models=match scope{Some(s)=>match crate::adaptive::scoped_models(&state,&s){Ok(v)=>v,Err(e)=>return gateway_error(e)},None=>super::models::list_models(State(state)).await.0.data};
+    match models.into_iter().find(|m|m.id==*id){
+        Some(m)=>Json(json!({"name":format!("models/{}",m.id),"displayName":m.id,"supportedGenerationMethods":["generateContent","streamGenerateContent","countTokens"]})).into_response(),
+        None=>error(StatusCode::NOT_FOUND,"Model not found")
     }
 }

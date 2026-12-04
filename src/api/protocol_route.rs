@@ -5,7 +5,7 @@ pub(super) fn scope(state:&AppState,path:&str)->GatewayResult<Option<AdaptiveSco
     let parts:Vec<_>=path.trim_start_matches('/').split('/').collect();
     let invalid=||GatewayError::InvalidRequest("Invalid protocol route scope".into());
     let scope=match parts.as_slice(){
-        ["v1"|"v1beta",..] | ["anthropic","v1","messages"]=>None,
+        ["v1"|"v1beta",..] | ["anthropic","v1","messages",..]=>None,
         ["auto","v1"|"v1beta",..]=>Some(AdaptiveScope::Auto),
         ["agents",agent,"v1"|"v1beta",..]=>{
             if !state.config.load().adaptive_routing.agent_profiles.get(*agent).is_some_and(|p|p.enabled) {
@@ -38,3 +38,22 @@ pub(super) async fn stream(state:&AppState,scope:Option<AdaptiveScope>,mut reque
         None=>state.router.chat_stream_with_fallbacks(&request).await,
     }
 }
+
+ // Reuse the kernel's local estimator; never reserve or bill a count-only request.
+ pub(super) fn estimate_input(req:&ChatCompletionRequest)->u64{
+     let mut input=req.clone();
+     input.max_tokens=None;
+     input.extra.remove("max_completion_tokens");
+     input.extra.remove("max_tokens");
+     crate::models::estimate_chat_reservation(&input)
+ }
+ pub(super) fn public_error(e:GatewayError)->(StatusCode,Option<axum::http::HeaderValue>,String){
+     use axum::response::IntoResponse;
+     let message=match &e {
+         GatewayError::InvalidRequest(m)=>crate::error::sanitize_diagnostic(m),
+         _=>e.category().replace('_'," "),
+     };
+     let r=e.into_response();
+     (r.status(),r.headers().get(axum::http::header::RETRY_AFTER).cloned(),message)
+ }
+ use axum::http::StatusCode;

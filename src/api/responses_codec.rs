@@ -75,7 +75,7 @@ pub(super) async fn handle(state:AppState,path:&str,headers:HeaderMap,body:Value
         let codec=match ChatToResponsesStream::new_with_policy(context,flow(),StreamLimits::default(),TargetIdPolicy::new(Dialect::OpenAi)){
             Ok(v)=>v,Err(_)=>return invalid("Responses stream context cannot be represented").into_response()
         };
-        return match protocol_route::stream(&state,scope,req).await{Ok(s)=>relay(s,&id,codec),Err(e)=>e.into_response()};
+        return match protocol_route::stream(&state,scope,req).await{Ok(s)=>relay(s,&id,codec,state.config.load().server.sse_keepalive),Err(e)=>e.into_response()};
     }
     match protocol_route::chat(&state,scope,req).await{
         Ok(r)=>{
@@ -93,12 +93,15 @@ fn frame(value:&impl serde::Serialize)->Option<Bytes>{
     Some(Bytes::from(format!("event: {name}\ndata: {body}\n\n")))
 }
 fn stream_error()->Bytes{Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"code\":\"upstream_error\",\"message\":\"Responses stream failed or could not be translated\",\"param\":null}\n\n")}
-fn relay(mut upstream:StreamResponse,id:&str,mut codec:ChatToResponsesStream)->Response{
+fn relay(mut upstream:StreamResponse,id:&str,mut codec:ChatToResponsesStream,keepalive:u64)->Response{
     let lease=super::routes::runtime_relay_lease();
     let rid=id.to_owned();
     let body=async_stream::stream!{
         let _lease=lease;
-        while let Some(next)=upstream.next().await{
+        let started=std::time::Instant::now();let mut first=true;
+        loop{
+            let next=match super::protocol_stream::next_or_ping(&mut upstream,keepalive).await{Some(v)=>v,None=>{yield Ok::<Bytes,std::io::Error>(Bytes::from_static(b": ping\n\n"));continue;}};
+            let Some(next)=next else{break;};
             let Ok(bytes)=next else{yield Ok::<Bytes,std::io::Error>(stream_error());return;};
             if bytes.as_ref()==b"data: [DONE]\n\n"{
                 if codec.push_done().is_err(){yield Ok(stream_error());return;}
@@ -112,7 +115,7 @@ fn relay(mut upstream:StreamResponse,id:&str,mut codec:ChatToResponsesStream)->R
             let Some(data)=bytes.strip_prefix(b"data: ") else{yield Ok(stream_error());return;};
             let Ok(chunk)=serde_json::from_slice::<chat::stream::ChatCompletionChunk>(data) else{yield Ok(stream_error());return;};
             match codec.push(chunk){
-                Ok(out)=>for event in out.value{match frame(&event){Some(b)=>yield Ok(b),None=>{yield Ok(stream_error());return;}}},
+                Ok(out)=>for event in out.value{match frame(&event){Some(b)=>{if first{tracing::info!(request_id=%rid,stage="relay_first_event",protocol="responses",relay_elapsed_ms=started.elapsed().as_millis() as u64,"Protocol SSE event emitted");first=false;}yield Ok(b)},None=>{yield Ok(stream_error());return;}}},
                 Err(e)=>{tracing::warn!(request_id=%rid,error_kind=?e.kind(),stage="relay_end",outcome="protocol_error","Responses stream conversion failed");yield Ok(stream_error());return;}
             }
         }

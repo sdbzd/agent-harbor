@@ -25,7 +25,7 @@ pub async fn anthropic_messages(
 ) -> Response {
     let request_id = request_id(&headers);
 
-    let scope = match super::protocol_route::scope(&state, uri.path()) { Ok(v) => v, Err(e) => return e.into_response() };
+    let scope = match super::protocol_route::scope(&state, uri.path()) { Ok(v) => v, Err(e) => return native_error(e) };
     // Check if streaming is requested
     let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
 
@@ -58,19 +58,11 @@ async fn anthropic_messages_non_stream_inner(
         Ok(r) => match serde_json::from_slice::<ChatCompletionRequest>(&r.body) {
             Ok(req) => req,
             Err(e) => {
-                return GatewayError::InvalidRequest(format!(
-                    "Failed to parse translated request: {}",
-                    e
-                ))
-                .into_response()
+                return native_error(GatewayError::InvalidRequest("Invalid Anthropic request".into()))
             }
         },
         Err(e) => {
-            return GatewayError::InvalidRequest(format!(
-                "Anthropic request transform failed: {}",
-                e
-            ))
-            .into_response()
+            return native_error(GatewayError::InvalidRequest("Invalid Anthropic request".into()))
         }
     };
 
@@ -97,15 +89,11 @@ async fn anthropic_messages_non_stream_inner(
                     )
                 }
                 Err(e) => {
-                    GatewayError::UpstreamError(format!(
-                        "Anthropic response transform failed: {}",
-                        e
-                    ))
-                    .into_response()
+                    native_error(GatewayError::UpstreamError("Anthropic response transform failed".into()))
                 }
             }
         }
-        Err(error) => <GatewayError as IntoResponse>::into_response(error),
+        Err(error) => native_error(error),
     }
 }
 
@@ -130,19 +118,11 @@ async fn anthropic_messages_stream_inner(
         Ok(r) => match serde_json::from_slice::<ChatCompletionRequest>(&r.body) {
             Ok(req) => req,
             Err(e) => {
-                return GatewayError::InvalidRequest(format!(
-                    "Failed to parse translated request: {}",
-                    e
-                ))
-                .into_response()
+                return native_error(GatewayError::InvalidRequest("Invalid Anthropic request".into()))
             }
         },
         Err(e) => {
-            return GatewayError::InvalidRequest(format!(
-                "Anthropic request transform failed: {}",
-                e
-            ))
-            .into_response()
+            return native_error(GatewayError::InvalidRequest("Invalid Anthropic request".into()))
         }
     };
 
@@ -152,9 +132,28 @@ async fn anthropic_messages_stream_inner(
 
     match super::protocol_route::stream(&state, scope, oai_req).await {
         Ok(stream) => {
-            super::protocol_stream::relay_bridge(stream, &request_id, super::protocol_stream::Target::Anthropic)
+            super::protocol_stream::relay_bridge(stream, &request_id, super::protocol_stream::Target::Anthropic, state.config.load().server.sse_keepalive)
         }
-        Err(e) => <GatewayError as IntoResponse>::into_response(e),
+        Err(e) => native_error(e),
     }
 }
 
+
+fn native_error(e:GatewayError)->Response{
+    let (status,retry,message)=super::protocol_route::public_error(e);
+    let kind=match status.as_u16(){400=>"invalid_request_error",401=>"authentication_error",403=>"permission_error",404=>"not_found_error",429=>"rate_limit_error",503=>"overloaded_error",_=>"api_error"};
+    let mut r=(status,Json(serde_json::json!({"type":"error","error":{"type":kind,"message":message}}))).into_response();
+    if let Some(v)=retry{r.headers_mut().insert(axum::http::header::RETRY_AFTER,v);}
+    r
+}
+pub async fn count_tokens(State(state):State<AppState>,OriginalUri(uri):OriginalUri,headers:HeaderMap,Json(mut body):Json<Value>)->Response{
+    if let Err(e)=super::protocol_route::scope(&state,uri.path()){return native_error(e);}
+    if !body.is_object() || !body.get("model").is_some_and(Value::is_string){return native_error(GatewayError::InvalidRequest("model is required".into()));}
+    body["max_tokens"]=serde_json::json!(1);
+    let req=TransformRequest{headers:HashMap::new(),path:"/v1/messages".into(),body:Bytes::from(body.to_string())};
+    let translated=match llm_transform::anthropic_to_openai(&req){Ok(v)=>v,Err(_)=>return native_error(GatewayError::InvalidRequest("Invalid token count input".into()))};
+    let req:ChatCompletionRequest=match serde_json::from_slice(&translated.body){Ok(v)=>v,Err(_)=>return native_error(GatewayError::InvalidRequest("Invalid token count input".into()))};
+    let mut r=json_response(StatusCode::OK,&request_id(&headers),serde_json::json!({"input_tokens":super::protocol_route::estimate_input(&req)}));
+    r.headers_mut().insert("x-harbor-token-count",axum::http::HeaderValue::from_static("estimated"));
+    r
+}

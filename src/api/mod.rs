@@ -129,7 +129,7 @@ pub async fn require_auth(
             // Native protocol authentication uses the same inference token,
             // never the management token or a provider credential.
             if guard != Guard::Inference { return None; }
-            let header = if path.ends_with("/v1/messages") { "x-api-key" }
+            let header = if (path.ends_with("/v1/messages") || path.ends_with("/v1/messages/count_tokens")) { "x-api-key" }
                 else if path.split('/').any(|segment| segment == "v1beta") { "x-goog-api-key" }
                 else { return None; };
             request.headers().get(header).and_then(|v| v.to_str().ok()).map(str::trim)
@@ -163,14 +163,18 @@ pub async fn require_auth(
             "This {surface} endpoint requires credentials, but {field} is not configured."
         )
     };
-    let body = serde_json::json!({
+    let body = if path.split('/').any(|s| s == "v1beta") {
+        serde_json::json!({"error":{"code":401,"status":"UNAUTHENTICATED","message":message}})
+    } else if path.ends_with("/v1/messages") || path.ends_with("/v1/messages/count_tokens") {
+        serde_json::json!({"type":"error","error":{"type":"authentication_error","message":message}})
+    } else { serde_json::json!({
         "error": {
             "code": "unauthorized",
             "message": message,
             "type": "unauthorized",
             "param": null,
         }
-    });
+    }) };
     (StatusCode::UNAUTHORIZED, axum::Json(body)).into_response()
 }
 
