@@ -20,3 +20,5 @@ diagnostic field names are logged without request bodies.
 Before release: resolve and commit Cargo.lock, restore strict locked CI checks,
 validate real Gemini CLI/Codex/Claude Code clients, tool history and stream
 termination. Do not merge this experimental branch until those gates pass.
+
+Runtime validation now runs independent protocol, catalogue/routing, startup and reload suites. Explicit custom model aliases are tested without requiring an advertised model list. Catalogue and free-tier assertions remain mandatory. Token-count endpoints are local estimates, marked by x-harbor-token-count: estimated.
