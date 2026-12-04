@@ -24,6 +24,7 @@ pub mod compat;
 pub mod anthropic;
 mod protocol_stream;
 mod protocol_route;
+mod responses_codec;
 pub mod gemini;
 pub mod models;
 pub mod routes;

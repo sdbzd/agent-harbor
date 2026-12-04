@@ -17,33 +17,7 @@ pub async fn responses(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let request_id = request_id(&headers);
-    let scope = match super::protocol_route::scope(&state, uri.path()) { Ok(v) => v, Err(e) => return e.into_response() };
-    match responses_to_chat_request(body) {
-        Ok(mut request) => {
-            request.request_id = Some(request_id.clone());
-            request.agent_name = headers.get("x-agent-name").and_then(|v| v.to_str().ok()).map(str::to_owned);
-            if request.stream.unwrap_or(false) {
-                return match super::protocol_route::stream(&state, scope, request).await {
-                    Ok(stream) => super::protocol_stream::relay_bridge(stream, &request_id,
-                        super::protocol_stream::Target::Responses),
-                    Err(error) => error.into_response(),
-                };
-            }
-            // F7（11-14 复盘）：兼容端点与 /v1/chat/completions 同链——
-            // chat_with_fallbacks 让 model_fallbacks 链生效（此前绕过，
-            // 主模型 5xx/429 时直接终局，与其他端点行为不一致）。
-            match super::protocol_route::chat(&state, scope, request).await {
-                Ok(response) => json_response(
-                    StatusCode::from_u16(response.status).unwrap_or(StatusCode::OK),
-                    &request_id,
-                    chat_to_response_body(&response.body),
-                ),
-                Err(error) => <GatewayError as IntoResponse>::into_response(error),
-            }
-        }
-        Err(error) => <GatewayError as IntoResponse>::into_response(error),
-    }
+    super::responses_codec::handle(state, uri.path(), headers, body).await
 }
 
 pub async fn completions(
@@ -119,26 +93,6 @@ pub fn json_response(status: StatusCode, request_id: &str, body: Value) -> Respo
         .unwrap()
 }
 
-fn responses_to_chat_request(body: Value) -> Result<ChatCompletionRequest, GatewayError> {
-    // This adapter is stateless. Do not silently discard server-side state
-    // or pretend hosted tools are local function tools.
-    if ["previous_response_id", "conversation"].iter().any(|key| body.get(*key).is_some_and(|v| !v.is_null()))
-        || body.get("background").and_then(Value::as_bool) == Some(true)
-        || body.get("tools").and_then(Value::as_array).is_some_and(|tools|
-            tools.iter().any(|tool| tool.get("type").and_then(Value::as_str) != Some("function"))) {
-        return Err(GatewayError::InvalidRequest("Stateful Responses, background execution and hosted tools are not supported; send explicit conversation items and function tools".into()));
-    }
-    let req = llm_bridge_core::model::TransformRequest {
-        headers: std::collections::HashMap::new(),
-        path: "/v1/responses".into(),
-        body: bytes::Bytes::from(serde_json::to_vec(&body).map_err(|_| GatewayError::InvalidRequest("Invalid Responses body".into()))?),
-    };
-    let translated = llm_bridge_core::transform::responses_to_openai(&req)
-        .map_err(|e| GatewayError::InvalidRequest(format!("Responses conversion failed: {e}")))?;
-    serde_json::from_slice(&translated.body)
-        .map_err(|e| GatewayError::InvalidRequest(format!("Invalid translated Responses request: {e}")))
-}
-
 fn completions_to_chat_request(body: Value) -> Result<ChatCompletionRequest, GatewayError> {
     let model = body
         .get("model")
@@ -208,35 +162,6 @@ fn parse_stop(value: Option<&Value>) -> Option<StopToken> {
     }
 }
 
-fn chat_to_response_body(chat: &Value) -> Value {
-    let choice = &chat["choices"][0];
-    let message = &choice["message"];
-    let text = first_assistant_text(chat);
-    let incomplete = matches!(choice["finish_reason"].as_str(), Some("length" | "content_filter"));
-    let status = if incomplete { "incomplete" } else { "completed" };
-    let mut output = Vec::new();
-    if !text.is_empty() {
-        output.push(json!({"id":format!("msg_{}",uuid::Uuid::new_v4().simple()),"type":"message",
-            "status":status,"role":"assistant","content":[{"type":"output_text","text":text,"annotations":[]}]}));
-    }
-    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
-        for call in calls {
-            output.push(json!({"id":format!("fc_{}",uuid::Uuid::new_v4().simple()),"type":"function_call",
-                "status":status,"call_id":call["id"],"name":call["function"]["name"],
-                "arguments":call["function"]["arguments"]}));
-        }
-    }
-    let usage = chat.get("usage").filter(|u| u.is_object()).map(|u| json!({
-        "input_tokens":u["prompt_tokens"],"output_tokens":u["completion_tokens"],"total_tokens":u["total_tokens"],
-        "input_tokens_details":{"cached_tokens":u.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64).unwrap_or(0)},
-        "output_tokens_details":{"reasoning_tokens":u.pointer("/completion_tokens_details/reasoning_tokens").and_then(Value::as_u64).unwrap_or(0)}
-    })).unwrap_or(Value::Null);
-    json!({"id":format!("resp_{}",uuid::Uuid::new_v4().simple()),"object":"response",
-        "created_at":chrono::Utc::now().timestamp(),"status":status,
-        "incomplete_details":if incomplete { json!({"reason":if choice["finish_reason"]=="length" {"max_output_tokens"} else {"content_filter"}}) } else {Value::Null},
-        "error":null,"model":chat["model"],"output":output,"output_text":text,"usage":usage})
-}
-
 fn chat_to_completion_body(chat: &Value) -> Value {
     let text = first_assistant_text(chat);
     json!({
@@ -264,23 +189,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn responses_input_string_maps_to_chat_request() {
-        let request = responses_to_chat_request(json!({
-            "model": "auto",
-            "instructions": "be concise",
-            "input": "hello",
-            "max_output_tokens": 64
-        }))
-        .unwrap();
-
-        assert_eq!(request.model, "auto");
-        assert!(matches!(request.messages[0].role.as_str(), "system" | "developer"));
-        assert_eq!(request.messages[1].role, "user");
-        assert_eq!(request.messages[1].content, "hello");
-        assert_eq!(request.max_tokens, Some(64));
-    }
-
-    #[test]
     fn completions_prompt_maps_to_chat_request() {
         let request = completions_to_chat_request(json!({
             "model": "text-model",
@@ -294,16 +202,4 @@ mod tests {
         assert_eq!(request.max_tokens, Some(12));
     }
 
-    #[test]
-    fn chat_response_maps_to_responses_shape() {
-        let body = chat_to_response_body(&json!({
-            "model": "m",
-            "choices": [{"message": {"role": "assistant", "content": "done"}}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
-        }));
-
-        assert_eq!(body["object"], "response");
-        assert_eq!(body["output_text"], "done");
-        assert_eq!(body["output"][0]["content"][0]["type"], "output_text");
-    }
 }
