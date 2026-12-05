@@ -22,6 +22,10 @@ pub mod admin_html;
 pub mod chat;
 pub mod compat;
 pub mod anthropic;
+mod protocol_stream;
+mod protocol_route;
+mod responses_codec;
+pub mod gemini;
 pub mod models;
 pub mod routes;
 pub mod mirror;
@@ -120,7 +124,16 @@ pub async fn require_auth(
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .map(str::trim);
+        .map(str::trim)
+        .or_else(|| {
+            // Native protocol authentication uses the same inference token,
+            // never the management token or a provider credential.
+            if guard != Guard::Inference { return None; }
+            let header = if (path.ends_with("/v1/messages") || path.ends_with("/v1/messages/count_tokens")) { "x-api-key" }
+                else if path.split('/').any(|segment| segment == "v1beta") { "x-goog-api-key" }
+                else { return None; };
+            request.headers().get(header).and_then(|v| v.to_str().ok()).map(str::trim)
+        });
 
     if let (Some(expected), Some(supplied)) = (expected, supplied)
         && tokens_match(expected, supplied)
@@ -150,14 +163,18 @@ pub async fn require_auth(
             "This {surface} endpoint requires credentials, but {field} is not configured."
         )
     };
-    let body = serde_json::json!({
+    let body = if path.split('/').any(|s| s == "v1beta") {
+        serde_json::json!({"error":{"code":401,"status":"UNAUTHENTICATED","message":message}})
+    } else if path.ends_with("/v1/messages") || path.ends_with("/v1/messages/count_tokens") {
+        serde_json::json!({"type":"error","error":{"type":"authentication_error","message":message}})
+    } else { serde_json::json!({
         "error": {
             "code": "unauthorized",
             "message": message,
             "type": "unauthorized",
             "param": null,
         }
-    });
+    }) };
     (StatusCode::UNAUTHORIZED, axum::Json(body)).into_response()
 }
 
@@ -208,6 +225,7 @@ pub const SECURITY_REDACT_HEADERS: &[&str] = &[
     "api-key",
     "apikey",
     "x-api-key",
+    "x-goog-api-key",
     "token",
     "x-token",
 ];

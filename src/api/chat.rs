@@ -47,6 +47,7 @@ pub async fn chat_completions(
         request_id = %request_id,
         model = %request.model,
         agent = ?request.agent_name.as_deref().unwrap_or("default"),
+        stage = "request_start", route = "standard",
         stream = request.stream.unwrap_or(false),
         "Chat completion request"
     );
@@ -86,7 +87,8 @@ pub async fn chat_completions(
         Ok(response) => {
             tracing::info!(
                 request_id = %request_id,
-                stage = "request_complete",
+                stage = if is_stream { "request_accepted" } else { "request_complete" },
+                route = "standard",
                 outcome = if is_stream { "stream_accepted" } else { "nonstream_success" },
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 stream = is_stream,
@@ -102,7 +104,7 @@ pub async fn chat_completions(
         Err(e) => {
             tracing::error!(
                 request_id = %request_id,
-                stage = "request_complete",
+                stage = "request_complete", route = "standard", outcome = "error",
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 stream = is_stream,
                 error_category = e.category(),
@@ -203,6 +205,11 @@ pub(crate) fn relay_sse(
                     if !matches!(tokio::time::timeout(send_timeout, tx.send(Ok(bytes))).await, Ok(Ok(()))) {
                         tracing::info!(request_id = %req_id, stage = "relay_end", outcome = "downstream_unavailable", chunks = total_chunks, elapsed_ms = relay_started.elapsed().as_millis() as u64, "Stream relay ended");
                         return;
+                    }
+                    if total_chunks == 1 {
+                        tracing::info!(request_id = %req_id, stage = "relay_first_event",
+                            relay_elapsed_ms = relay_started.elapsed().as_millis() as u64,
+                            "First SSE event queued to HTTP response; client receipt not measured");
                     }
                 }
                 Some(Err(e)) => {

@@ -245,7 +245,7 @@ impl crate::Router {
                 .resolve_model_for_provider(provider_name, &route.model)
             {
                 Some(name) => name,
-                None if attempt_index == 0 => route.model.clone(),
+                None if attempt_index == 0 && self.keyhub.providers_listing_model(&route.model).is_empty() => route.model.clone(),
                 None => {
                     tracing::debug!(
                         provider = %provider_name,
@@ -282,14 +282,9 @@ impl crate::Router {
                     keys.push(key);
                 }
             }
-            if keys.is_empty() && allow_rate_limited_keys {
-                // 跨模型 fallback：主模型的 429 冷却了这些 key，但冷却证据针对
-                // 主模型——备选模型允许复用（reserve 走放宽闸，Disabled 仍排除）。
-                keys.extend(
-                    self.keyhub
-                        .rate_limited_keys_for_model(provider_name),
-                );
-            }
+            self.keyhub.retain_capacity(provider_name, &mut keys, crate::models::estimate_chat_reservation(request));
+            // Cooldown is enforced at reservation even for model fallbacks.
+            // Do not enqueue candidates already known to be rate limited.
             if keys.is_empty() {
                 // F2（11-14 复盘）：渠道在本跳无可用 key——落哨兵账本行，
                 // 否则断链在账本里不可见（D2'② / P6）。
@@ -661,10 +656,11 @@ impl crate::Router {
             return GatewayError::PaidModel(route.model.clone());
         }
 
-        tracing::warn!(
+        tracing::debug!(
             request_model = %route.model,
             resolved_provider = %route.provider_name,
             listing_providers = ?listing,
+            directory_mismatch = !listing.contains(&route.provider_name),
             key_status = %self.keyhub.provider_key_status_summary(&route.provider_name),
             "Model known to inventory but no selectable free key available"
         );
@@ -750,7 +746,7 @@ impl crate::Router {
                 .resolve_model_for_provider(provider_name, &route.model)
             {
                 Some(name) => name,
-                None if attempt_index == 0 => route.model.clone(),
+                None if attempt_index == 0 && self.keyhub.providers_listing_model(&route.model).is_empty() => route.model.clone(),
                 None => {
                     tracing::debug!(
                         provider = %provider_name,
@@ -771,11 +767,9 @@ impl crate::Router {
                     keys.push(key);
                 }
             }
-            if keys.is_empty() && allow_rate_limited_keys {
-                // 跨模型 fallback：主模型的 429 冷却了这些 key，但冷却证据针对
-                // 主模型——备选模型允许复用（reserve 走放宽闸，Disabled 仍排除）。
-                keys.extend(self.keyhub.rate_limited_keys_for_model(provider_name));
-            }
+            self.keyhub.retain_capacity(provider_name, &mut keys, crate::models::estimate_chat_reservation(request));
+            // Cooldown is enforced at reservation even for model fallbacks.
+            // Do not enqueue candidates already known to be rate limited.
             if keys.is_empty() {
                 // F2（11-14 复盘）：流式路径同语义补哨兵账本行（D2'② / P6）。
                 record_candidate_dropped(
@@ -964,7 +958,8 @@ impl crate::Router {
                             }
                             Err(error) => {
                                 tracing::info!(request_id = %request_id, provider = %provider_name, model = %route_model,
-                                    key_id = %crate::keyhub::key_fingerprint(&api_key), stage = "attempt_end", outcome = "error",
+                                    key_id = %crate::keyhub::key_fingerprint(&api_key), attempt_index,
+                                    stage = "attempt_end", route = "standard", phase = "stream_body", outcome = "error",
                                     elapsed_ms = attempt_started.elapsed().as_millis() as u64, error_kind = error.category(),
                                     "Upstream stream ended with error");
                                 // Explicit error handling owns settlement from here.
@@ -1061,7 +1056,7 @@ impl crate::Router {
                         .map(|tokens| f64::from(tokens) / elapsed.as_secs_f64());
                     tracing::info!(request_id = %request_id, provider = %provider_name, model = %route_model,
                         key_id = %crate::keyhub::key_fingerprint(&api_key), attempt_index,
-                        stage = "attempt_end", outcome = "success",
+                        stage = "attempt_end", route = "standard", phase = "stream_body", outcome = "success",
                         elapsed_ms = elapsed.as_millis() as u64, prompt_tokens = ?usage_final.0,
                         completion_tokens = ?usage_final.1, tokens_reported = last_usage.0.is_some() && last_usage.1.is_some(),
                         completion_tokens_source = if last_usage.1.is_some() { "reported" } else { "estimated" },

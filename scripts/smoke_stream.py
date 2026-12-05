@@ -208,9 +208,16 @@ providers:
                     assert "known_request_slots" in candidate and "estimated_completion_ms" in candidate
                     assert {"reliability", "task_fit", "performance", "quota"} <= candidate["breakdown"].keys()
                 assert b"local-only" not in body
-                status, body = request("/admin/metadata/attempts/recent?limit=20")
-                assert status == 200, body
-                traces = json.loads(body)["traces"]
+                # Telemetry is eventually consistent; do not block inference on SQLite.
+                deadline = time.monotonic() + 5
+                while True:
+                    status, body = request("/admin/metadata/attempts/recent?limit=20")
+                    assert status == 200, body
+                    traces = json.loads(body)["traces"]
+                    if traces and any(n["dispatched"] for t in traces for n in t["attempts"]):
+                        break
+                    assert time.monotonic() < deadline, body
+                    time.sleep(.05)
                 assert traces and any(n["dispatched"] for t in traces for n in t["attempts"]), body
                 assert all(isinstance(n["dispatched"], bool) for t in traces for n in t["attempts"])
                 assert b"local-only" not in body
@@ -225,6 +232,16 @@ providers:
                         FROM model_usage WHERE provider = 'local' AND model_id = 'mock-model'
                     """).fetchone()
 
+                # Allow previous fixture events to reach the database before baselining.
+                deadline = time.monotonic() + 5
+                while True:
+                    with contextlib.closing(sqlite3.connect(root / "state.db")) as db:
+                        count = db.execute("SELECT COUNT(*) FROM request_attempts WHERE provider = 'local' AND model_id = 'mock-model' AND success = 1").fetchone()[0]
+                    if count >= 26:
+                        break
+                    assert time.monotonic() < deadline, count
+                    time.sleep(.05)
+                time.sleep(.4)
                 for route in ("/v1/chat/completions", "/auto/v1/chat/completions"):
                     for prompt in ("clean", "truncated"):
                         with contextlib.closing(sqlite3.connect(root / "state.db")) as db:
@@ -247,14 +264,18 @@ providers:
                             assert b'"error"' not in body, body
                         else:
                             assert b"data: [DONE]" not in body and b'"stream_error"' in body, body
-                        with contextlib.closing(sqlite3.connect(root / "state.db")) as db:
-                            rows = db.execute("select success from request_attempts where request_id = ?", (request_id,)).fetchall()
-                            assert rows == [(int(prompt == "clean"),)], (request_id, rows, body)
-                            if route.startswith("/auto/"):
+                        deadline = time.monotonic() + 5
+                        expected = (1, 0, 7, 3) if prompt == "clean" else (0, 1, 0, 0)
+                        while True:
+                            with contextlib.closing(sqlite3.connect(root / "state.db")) as db:
+                                rows = db.execute("select success from request_attempts where request_id = ?", (request_id,)).fetchall()
                                 after = model_usage(db)
-                                delta = tuple(end - start for start, end in zip(before, after))
-                                expected = (1, 0, 7, 3) if prompt == "clean" else (0, 1, 0, 0)
-                                assert delta == expected, (request_id, delta, expected)
+                            delta = tuple(end - start for start, end in zip(before, after))
+                            if rows == [(int(prompt == "clean"),)] and (not route.startswith("/auto/") or delta == expected):
+                                break
+                            assert time.monotonic() < deadline, (request_id, rows, delta, expected, body)
+                            time.sleep(.05)
+                        time.sleep(.4)
                         print(route, prompt, "HTTP, SSE, and SQLite attempt verified")
                 for route in ("/v1/chat/completions", "/auto/v1/chat/completions"):
                     for prompt, phase in [("timeout-headers", "response_headers"),

@@ -45,8 +45,9 @@ impl ModelMetaStore {
         let success_inc = if success { 1 } else { 0 };
         let error_inc = if success { 0 } else { 1 };
 
-        let mut conn = self.request_write_lock()?;
-        let db = conn.transaction()?;
+        let provider = provider.to_owned();
+        let model_id = model_id.to_owned();
+        self.write_telemetry(move |db| {
         {
         let mut stmt = db.prepare_cached(
             "INSERT INTO model_usage (provider, model_id, date, request_count, prompt_tokens,
@@ -159,8 +160,8 @@ impl ModelMetaStore {
         ])?;
 
         }
-        db.commit()?;
         Ok(())
+        })
     }
 
     /// A1（2026-11-16）：流末补记 token（reported 或估算），不新增请求计数。
@@ -190,9 +191,11 @@ impl ModelMetaStore {
         let estimated_prompt = if tokens_reported { 0 } else { prompt };
         let estimated_completion = if tokens_reported { 0 } else { completion };
 
-        let result = (|| -> GatewayResult<()> {
-        let mut conn = self.request_write_lock()?;
-        let db = conn.transaction()?;
+        let provider_owned = provider.to_owned();
+        let model_owned = model_id.to_owned();
+        let result = self.write_telemetry(move |db| {
+        let provider = provider_owned.as_str();
+        let model_id = model_owned.as_str();
         {
 
         // daily + hourly：SET 用 ?1..?7 累加列，WHERE 用 ?8=provider ?9=model_id ?10=date/hour
@@ -267,9 +270,8 @@ impl ModelMetaStore {
                 token_reported,
             ])?;
         }
-        db.commit()?;
         Ok(())
-        })();
+        });
         if let Err(e) = result {
             tracing::warn!(provider, model_id, error = %e, stage = "sqlite_write_failed", "Atomic late usage update failed");
         }
@@ -279,7 +281,7 @@ impl ModelMetaStore {
     ///
     /// `days <= 0` returns all known history.
     pub fn get_usage_summary(&self, days: i64) -> GatewayResult<Vec<UsageSummaryRow>> {
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let sql = if days > 0 {
             "SELECT provider, model_id,
                     SUM(request_count) as total_requests,
@@ -364,7 +366,7 @@ impl ModelMetaStore {
             .date_naive();
         let cutoff = start_date.format("%Y-%m-%d").to_string();
 
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT date,
                     SUM(request_count) as total_requests,
@@ -442,7 +444,7 @@ impl ModelMetaStore {
             .format("%Y-%m-%d %H:00:00")
             .to_string();
 
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT hour,
                     SUM(request_count) as total_requests,
@@ -516,7 +518,7 @@ impl ModelMetaStore {
 
     /// Get all-time aggregate usage totals.
     pub fn get_usage_lifetime(&self) -> GatewayResult<UsageLifetimeRow> {
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT request_count, prompt_tokens, completion_tokens,
                     token_reported_requests, success_count, error_count,
@@ -617,7 +619,7 @@ impl ModelMetaStore {
             .format("%Y-%m-%d")
             .to_string();
 
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT provider, model_id, agent, task_kind,
                     SUM(request_count) as request_count,
@@ -669,7 +671,7 @@ impl ModelMetaStore {
             .format("%Y-%m-%d")
             .to_string();
 
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT provider, model_id, agent, task_kind,
                     SUM(request_count) as request_count,
@@ -736,7 +738,7 @@ impl ModelMetaStore {
             .format("%Y-%m-%d")
             .to_string();
 
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT provider, model_id,
                     SUM(request_count), SUM(success_count),
@@ -793,7 +795,7 @@ impl ModelMetaStore {
         capability: &str,
         outcome: &str,
     ) -> GatewayResult<i64> {
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         Ok(db.query_row(
             "SELECT COALESCE(SUM(count), 0)
              FROM model_capability_observations
@@ -807,7 +809,7 @@ impl ModelMetaStore {
     pub fn get_capability_observation_summary(
         &self,
     ) -> GatewayResult<Vec<CapabilityObservationRow>> {
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT provider, model_id, capability, outcome,
                     SUM(count) as count,

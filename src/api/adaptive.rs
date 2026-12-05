@@ -124,24 +124,44 @@ async fn adaptive_chat_response(
         .clone()
         .unwrap_or_else(|| "adaptive".to_string());
 
-    if request.stream.unwrap_or(false) {
-        return match adaptive::chat_stream(state, scope, request).await {
-            Ok(stream) => crate::api::chat::relay_sse(state, stream.stream, &request_id),
-            Err(error) => error.into_response(),
-        };
-    }
-
-    let deadline = std::time::Duration::from_secs(state.config.load().server.request_timeout);
-    match tokio::time::timeout(deadline, adaptive::chat(state, scope, request)).await {
-        Err(_) => crate::error::GatewayError::Timeout("Gateway adaptive request deadline exceeded".into()).into_response(),
-        Ok(Ok(response)) => Response::builder()
-            .status(StatusCode::from_u16(response.status).unwrap_or(StatusCode::OK))
-            .header("Content-Type", "application/json")
-            .body(Body::from(
-                serde_json::to_string(&response.body).unwrap_or_default(),
-            ))
-            .unwrap(),
-        Ok(Err(error)) => error.into_response(),
+    let started = std::time::Instant::now();
+    let is_stream = request.stream.unwrap_or(false);
+    tracing::info!(request_id = %request_id, model = %request.model, scope = ?scope,
+        stage = "request_start", route = "adaptive", stream = is_stream, "Adaptive chat completion request");
+    let result = if is_stream {
+        adaptive::chat_stream(state, scope, request).await.map(|stream|
+            crate::api::chat::relay_sse(state, stream.stream, &request_id))
+    } else {
+        let deadline = std::time::Duration::from_secs(state.config.load().server.request_timeout);
+        match tokio::time::timeout(deadline, adaptive::chat(state, scope, request)).await {
+            Err(_) => Err(crate::error::GatewayError::Timeout("Gateway adaptive request deadline exceeded".into())),
+            Ok(Ok(response)) => Ok(Response::builder()
+                .status(StatusCode::from_u16(response.status).unwrap_or(StatusCode::OK))
+                .header("Content-Type", "application/json")
+                .header("X-Request-Id", request_id.as_str())
+                .body(Body::from(serde_json::to_string(&response.body).unwrap_or_default()))
+                .unwrap()),
+            Ok(Err(error)) => Err(error),
+        }
+    };
+    match result {
+        Ok(response) => {
+            tracing::info!(request_id = %request_id, route = "adaptive", stream = is_stream,
+                stage = if is_stream { "request_accepted" } else { "request_complete" },
+                outcome = if is_stream { "stream_accepted" } else { "nonstream_success" },
+                elapsed_ms = started.elapsed().as_millis() as u64, "Adaptive chat request accepted");
+            response
+        }
+        Err(error) => {
+            tracing::info!(request_id = %request_id, route = "adaptive", stream = is_stream,
+                stage = "request_complete", outcome = "error", error_category = error.category(),
+                elapsed_ms = started.elapsed().as_millis() as u64, "Adaptive chat request failed");
+            let mut response = error.into_response();
+            if let Ok(value) = axum::http::HeaderValue::from_str(&request_id) {
+                response.headers_mut().insert("x-request-id", value);
+            }
+            response
+        }
     }
 }
 

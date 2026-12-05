@@ -26,6 +26,7 @@ use free_agent_gateway::{
 
 /// Gateway version, embedded at compile time.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const BUILD_ID: &str = env!("HARBOR_BUILD_ID");
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -33,7 +34,7 @@ async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [flag] if flag == "--version" || flag == "-V" => {
-            println!("Agent Harbor {VERSION}");
+            println!("Agent Harbor {VERSION} ({BUILD_ID})");
             return Ok(());
         }
         [flag] if flag == "--help" || flag == "-h" => {
@@ -63,7 +64,8 @@ async fn main() -> anyhow::Result<()> {
     );
     start_log_cleanup_task(config.logging.clone());
 
-    tracing::info!("🦀 Agent Harbor v{}", VERSION);
+    tracing::info!(stage = "gateway_start", version = VERSION, build_id = BUILD_ID,
+        log_schema = 2, "🦀 Agent Harbor v{}", VERSION);
     tracing::info!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 
     // ─── Initialize state ──────────────────────────────────────────
@@ -266,7 +268,10 @@ async fn main() -> anyhow::Result<()> {
 
     // ─── Initialize metadata database ───────────────────────────────
     let model_meta = match ModelMetaStore::open(&meta_db_path) {
-        Ok(store) => {
+        Ok(mut store) => {
+            if let Err(error) = store.enable_telemetry_batching() {
+                tracing::warn!(%error, "Could not start telemetry batch worker; using synchronous writes");
+            }
             tracing::info!("📚 Model metadata DB opened: {meta_db_path}");
             Some(store)
         }
@@ -347,6 +352,34 @@ async fn main() -> anyhow::Result<()> {
             )),
             _sync_handle: Arc::new(parking_lot::Mutex::new(None)),
         };
+
+    // Auto history is refreshed off the request path; live feedback remains
+    // in the existing RuntimeLearning and KeyHub. One task, no idle polling of requests.
+    if let Some(meta) = model_meta.clone() {
+        let live = live_config.clone();
+        let days = live.load().adaptive_routing.learning_window_days.clamp(1,30);
+        let initial = meta.clone();
+        match tokio::task::spawn_blocking(move || initial.refresh_routing_history(days)).await {
+            Ok(Ok(())) => {},
+            Ok(Err(error)) => tracing::warn!(%error, "Initial routing history unavailable"),
+            Err(error) => tracing::warn!(%error, "Initial routing history worker failed"),
+        }
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                let cfg = live.load();
+                if !cfg.adaptive_routing.enabled { continue; }
+                let days = cfg.adaptive_routing.learning_window_days.clamp(1,30);
+                drop(cfg);
+                let store = meta.clone();
+                match tokio::task::spawn_blocking(move || store.refresh_routing_history(days)).await {
+                    Ok(Ok(())) => {},
+                    Ok(Err(error)) => tracing::warn!(%error, "Routing history refresh failed; retaining previous snapshot"),
+                    Err(error) => tracing::warn!(%error, "Routing history worker failed"),
+                }
+            }
+        });
+    }
 
     // ─── Start metadata sync scheduler ───────────────────────────────
     if let Some(ref meta_store) = model_meta {
@@ -670,6 +703,13 @@ tokio::spawn(async move {
     .with_graceful_shutdown(shutdown_signal())
         .await?;
 
+    if let Some(meta) = shutdown_state.model_meta.clone() {
+        match tokio::task::spawn_blocking(move || meta.flush_telemetry()).await {
+            Ok(Ok(())) => {},
+            Ok(Err(error)) => tracing::warn!(%error, "Telemetry shutdown flush failed"),
+            Err(error) => tracing::warn!(%error, "Telemetry shutdown worker failed"),
+        }
+    }
     free_agent_gateway::api::admin::state::persist_state(&shutdown_state).map_err(anyhow::Error::msg)?;
     tracing::info!("Gateway shutdown complete");
     Ok(())

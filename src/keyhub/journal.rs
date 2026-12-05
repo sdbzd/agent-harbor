@@ -63,11 +63,21 @@ impl QuotaJournal {
             minute_hold: k.recovered_tpm_hold, day_hold: k.recovered_tpd_hold, pending,
         };
         let json = serde_json::to_string(&cp).map_err(|e| GatewayError::StateError(e.to_string()))?;
-        self.lock()?.execute(
+        let db=self.lock()?;
+        let result=db.execute(
             "INSERT INTO quota_checkpoints(provider,key_id,checkpoint_json) VALUES(?1,?2,?3)
-             ON CONFLICT(provider,key_id) DO UPDATE SET checkpoint_json=excluded.checkpoint_json",
+             ON CONFLICT(provider,key_id) DO UPDATE SET checkpoint_json=excluded.checkpoint_json
+             WHERE quota_checkpoints.checkpoint_json <> excluded.checkpoint_json",
             params![provider, super::key_fingerprint(&k.key), json],
-        )?;
+        );
+        // The checkpoint is an absolute snapshot, not an increment. Retry
+        // only explicit SQLite BUSY/LOCKED; keep admission fail-closed.
+        match result {
+            Err(rusqlite::Error::SqliteFailure(ref e,_)) if matches!(e.code,rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                db.execute("INSERT INTO quota_checkpoints(provider,key_id,checkpoint_json) VALUES(?1,?2,?3) ON CONFLICT(provider,key_id) DO UPDATE SET checkpoint_json=excluded.checkpoint_json WHERE quota_checkpoints.checkpoint_json <> excluded.checkpoint_json",params![provider,super::key_fingerprint(&k.key),json])?;
+            }
+            other => { other?; }
+        }
         Ok(())
     }
 

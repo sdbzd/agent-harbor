@@ -352,13 +352,13 @@ pub async fn chat_stream(
         let provider_cb = state.circuit_breaker_registry.get_or_create(&provider_cb_key);
         let key_cb = state.circuit_breaker_registry.get_or_create(&key_cb_key);
         let Some(provider_probe) = provider_cb.acquire() else {
-            let recovery = provider_cb.cooldown_remaining_secs().max(key_cb.cooldown_remaining_secs());
+            let recovery = provider_cb.cooldown_remaining_secs().max(key_cb.cooldown_remaining_secs()).max(state.keyhub.key_recovery_secs(&selection.provider,&selection.api_key).unwrap_or(0));
             plan.defer(&selection, recovery);
             last_error = Some(GatewayError::CircuitOpen { circuit: provider_cb_key, retry_after_seconds: recovery });
             continue;
         };
         let Some(key_probe) = key_cb.acquire() else {
-            let recovery = key_cb.cooldown_remaining_secs();
+            let recovery = key_cb.cooldown_remaining_secs().max(provider_cb.cooldown_remaining_secs()).max(state.keyhub.key_recovery_secs(&selection.provider,&selection.api_key).unwrap_or(0));
             plan.defer(&selection, recovery);
             last_error = Some(GatewayError::CircuitOpen { circuit: key_cb_key, retry_after_seconds: recovery });
             continue;
@@ -405,6 +405,8 @@ pub async fn chat_stream(
         let started = std::time::Instant::now();
 
         tracing::info!(
+            request_id = %request_id, attempt_index = dispatch_id,
+            key_id = %key_fingerprint(&selection.api_key), route = "adaptive", stream = true,
             provider = %selection.provider,
             model = %selection.model,
             score = selection.score,
@@ -415,7 +417,12 @@ pub async fn chat_stream(
             "Adaptive route selected streaming candidate"
         );
 
-        let first_event_deadline = deadline.min(tokio::time::Instant::now() + ADAPTIVE_FIRST_CHUNK_TIMEOUT);
+        let first_timeout=state.scoring.adaptive_learning.estimate(&selection.provider,&selection.model,&profile).stream_open_timeout(ADAPTIVE_FIRST_CHUNK_TIMEOUT);
+        let first_event_deadline = deadline.min(tokio::time::Instant::now() + first_timeout);
+        tracing::info!(request_id = %request_id, attempt_index = dispatch_id,
+            provider = %selection.provider, model = %selection.model,
+            key_id = %key_fingerprint(&selection.api_key), stage = "attempt_start", route = "adaptive", stream = true,
+            "Dispatch adaptive upstream stream");
         in_flight_guard.mark_dispatched();
         let opened = match tokio::time::timeout_at(
             first_event_deadline, provider.chat_stream(&selection.api_key, attempt_request),
@@ -437,14 +444,18 @@ pub async fn chat_stream(
             Err(_) => Err(GatewayError::Timeout("adaptive stream open timed out".into())),
         };
         let headers_elapsed = started.elapsed();
+        let first_answer = std::sync::Arc::new(std::sync::OnceLock::new());
         let mut stream = match opened {
-            Ok(stream) => crate::providers::sse::normalize_with_policy(
+            Ok(stream) => crate::providers::sse::normalize_observed(
                 stream,
                 crate::providers::sse::request_end_policy(
                     stream_end_policies.get(&selection.provider).copied().unwrap_or_default(),
                     &request,
                 ),
                 request.n.unwrap_or(1),
+                Some(crate::providers::sse::StreamTrace::new(&request_id, dispatch_id,
+                    &selection.provider, &selection.model, &selection.api_key, "adaptive",
+                    started, headers_elapsed).with_first_answer(first_answer.clone())),
             ),
             Err(error) => {
                 in_flight_guard.mark_if_rejected(&error);
@@ -562,7 +573,7 @@ pub async fn chat_stream(
                     replaceable = Some(if buffered.is_empty() {
                         GatewayError::Timeout(format!(
                             "first stream chunk not received within {}s",
-                            ADAPTIVE_FIRST_CHUNK_TIMEOUT.as_secs()
+                            first_timeout.as_secs()
                         ))
                     } else {
                         GatewayError::Timeout(format!(
@@ -692,18 +703,17 @@ pub async fn chat_stream(
             }
         }
 
-        // Commit point only selects the response; success is booked after validated EOF.
-        if let Some(first_event) = first_event_elapsed {
-            tracing::info!(request_id = %request_id, provider = %selection.provider, model = %selection.model,
-                attempt_index = dispatch_id, stage = "stream_commit", route = "adaptive",
-                response_headers_ms = headers_elapsed.as_millis() as u64,
-                first_event_ms = first_event.as_millis() as u64,
-                first_event_wait_ms = first_event.saturating_sub(headers_elapsed).as_millis() as u64,
-                quality_buffer_ms = started.elapsed().saturating_sub(first_event).as_millis() as u64,
-                "Adaptive stream ready to relay");
-        }
-        let latency_ms = started.elapsed().as_millis() as u64;
+        // One commit event per selected attempt. The normalized first frame
+        // may be a previously buffered role event, not the true first SSE event.
         let first_usable = started.elapsed();
+        tracing::info!(request_id = %request_id, provider = %selection.provider, model = %selection.model,
+            key_id = %key_fingerprint(&selection.api_key), attempt_index = dispatch_id,
+            stage = "stream_commit", route = "adaptive",
+            response_headers_ms = headers_elapsed.as_millis() as u64,
+            normalized_ready_ms = ?first_event_elapsed.map(|t| t.as_millis() as u64),
+            quality_buffer_ms = ?first_event_elapsed.map(|t| first_usable.saturating_sub(t).as_millis() as u64),
+            commit_ms = first_usable.as_millis() as u64,
+            "Adaptive stream selected; not a completed request");
         let outcome_state = AppState::clone(state);
         let outcome_scope = scope.clone();
         let outcome_profile = profile.clone();
@@ -720,9 +730,6 @@ pub async fn chat_stream(
         let provider_cb_key = format!("{provider_name}::{route_model}");
         let key_cb_key = format!("{provider_name}::{route_model}::{}", crate::keyhub::key_fingerprint(&api_key));
         let stream_request_id = request_id.clone();
-        tracing::info!(request_id = %request_id, provider = %provider_name, model = %route_model,
-            key_id = %crate::keyhub::key_fingerprint(&api_key), stage = "stream_commit",
-            first_usable_buffer_ms = latency_ms, route = "adaptive", "Adaptive stream committed");
         // A1（2026-11-16）：prompt 估算——上游流没回 usage 时补账用。
         let prompt_token_estimate = crate::models::estimate_message_tokens(&request.messages);
         // ⑤ 流中停滞判定窗口（config 可配，缺省 90s，中文注释见 RoutingConfig）
@@ -771,7 +778,7 @@ pub async fn chat_stream(
                     let completion_elapsed = started.elapsed();
                     super::outcome::record_success(&outcome_state, &outcome_scope, &outcome_profile,
                         &outcome_selection, &stream_request_id, dispatch_id, 200,
-                        completion_elapsed, Some(first_usable), (final_prompt, final_completion), reported);
+                        completion_elapsed, first_answer.get().copied(), (final_prompt, final_completion), reported);
                     probe_permits.0.success();
                     probe_permits.1.success();
                     let elapsed = started.elapsed();
@@ -779,7 +786,8 @@ pub async fn chat_stream(
                         .filter(|_| elapsed.as_millis() > 0)
                         .map(|tokens| f64::from(tokens) / elapsed.as_secs_f64());
                     tracing::info!(request_id = %stream_request_id, provider = %provider_name, model = %route_model,
-                        key_id = %crate::keyhub::key_fingerprint(&api_key), stage = "attempt_end", outcome = "success",
+                        key_id = %crate::keyhub::key_fingerprint(&api_key), attempt_index = dispatch_id,
+                        stage = "attempt_end", phase = "stream_body", outcome = "success",
                         elapsed_ms = elapsed.as_millis() as u64, prompt_tokens = ?final_prompt,
                         completion_tokens = ?final_completion, tokens_reported = reported, route = "adaptive",
                         completion_tokens_source = if last_usage.1.is_some() { "reported" } else { "estimated" },
@@ -804,6 +812,11 @@ pub async fn chat_stream(
                         yield Ok(bytes)
                     }
                     Err(error) => {
+                        tracing::info!(request_id = %stream_request_id, provider = %provider_name, model = %route_model,
+                            key_id = %crate::keyhub::key_fingerprint(&api_key), attempt_index = dispatch_id,
+                            stage = "attempt_end", phase = "stream_body", route = "adaptive", outcome = "error",
+                            elapsed_ms = started.elapsed().as_millis() as u64, error_kind = error.category(),
+                            "Adaptive upstream stream ended with error");
                         cancellation.settle_partial();
                         record_request_attempt(
                             &model_meta, &stream_request_id, dispatch_id,

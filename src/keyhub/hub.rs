@@ -775,18 +775,15 @@ impl KeyHub {
         let now = chrono::Utc::now().timestamp() as u64;
         let mut keys = pool.keys.write();
         pool.recover_expired(&mut keys);
-        let mut candidates: Vec<u64> = keys
-            .iter()
-            .filter_map(|k| k.cooldown_until)
-            .filter(|until| *until > now)
-            .collect();
         let pcb = pool.provider_cooldown_until.load(Ordering::Relaxed);
-        if pcb > now {
-            candidates.push(pcb);
-        }
-        candidates
-            .iter()
-            .map(|until| (until - now).clamp(1, 3600))
+        // A key cannot recover before BOTH cooldowns have elapsed.
+        // Paid/disabled credentials must never determine free capacity.
+        keys.iter()
+            .filter(|k| k.tier == KeyTier::Free && k.status != KeyStatus::Disabled)
+            .filter_map(|k| {
+                let until = k.cooldown_until.unwrap_or(0).max(pcb);
+                (until > now).then(|| until - now)
+            })
             .min()
     }
 
@@ -953,6 +950,17 @@ impl KeyHub {
                 state.models_last_error = error.to_string();
             }
         }
+    }
+
+    /// Snapshot preflight only: the actual reservation remains authoritative.
+    /// Unknown limits are not interpreted as exhausted.
+    pub(crate) fn retain_capacity(&self, provider:&str, candidates:&mut Vec<String>, tokens:u64) {
+        let Some(pool)=self.pools.get(provider) else { candidates.clear(); return; };
+        let now=chrono::Utc::now().timestamp() as u64;
+        let keys=pool.keys.read();
+        candidates.retain(|candidate| keys.iter().find(|k| &k.key==candidate)
+            .is_some_and(|k| quota_snapshot(k,provider,now,
+                pool.pending_tokens_for_key_id(&key_fingerprint(&k.key))).request_slots(tokens)!=Some(0)));
     }
 
     pub fn free_candidates(

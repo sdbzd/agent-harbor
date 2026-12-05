@@ -29,7 +29,7 @@ pub fn routing_diagnostics(
     if concrete_model.is_none() {
         let limit = constraints
             .candidate_limit
-            .unwrap_or_else(|| state.config.load().adaptive_routing.candidate_limit);
+            .unwrap_or(usize::MAX);
         scored = dedupe_by_model(scored, limit, |item| {
             (item.candidate.provider.clone(), item.candidate.model.clone())
         });

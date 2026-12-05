@@ -168,7 +168,10 @@ fn score_breakdown(profile: &TaskProfile, candidate: &AdaptiveCandidate) -> Scor
     let quota_headroom = quota_headroom_points(candidate.quota_headroom);
     // Convert each known limit to equivalent requests of this size, then
     // use the binding constraint. Unknown is neutral; do not sum RPM/TPM.
-    let quota = quota_headroom + candidate.quota.value_points(profile.reservation_tokens);
+    // Headroom and request slots measure overlapping constraints. Bound the
+    // entire quota contribution rather than rewarding the same capacity twice.
+    let quota = (quota_headroom - 5).clamp(-2, 2)
+        + candidate.quota.value_points(profile.reservation_tokens);
     let provider_priority = 5 - candidate.provider_priority.clamp(0, 5);
     let cost = candidate
         .prompt_price
@@ -225,7 +228,8 @@ fn task_model_bonus(profile: &TaskProfile, model: &str) -> i32 {
         "nemotron",
     ];
     if CODING_HINTS.iter().any(|needle| name.contains(needle)) {
-        20
+        // A family-name heuristic is weak evidence, not a benchmark.
+        4
     } else {
         0
     }

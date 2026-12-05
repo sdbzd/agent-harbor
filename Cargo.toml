@@ -60,6 +60,8 @@ regex = "1"
 rusqlite = { version = "0.31", features = ["bundled"] }
 httpdate = "1.0.3"
 llm-bridge-core = "0.5"
+# Pinned upstream MIT protocol codec, no GProxy gateway/runtime.
+gproxy-protocol = { git = "https://github.com/LeenHawk/gproxy", rev = "18ab4e2aafa47cc8da42193faee69edbc3babca7", default-features = false }
 
 [dev-dependencies]
 mockito = "1"

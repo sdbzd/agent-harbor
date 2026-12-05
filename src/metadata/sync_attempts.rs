@@ -49,7 +49,7 @@ impl ModelMetaStore {
 
     /// Get sync status for all sources.
     pub fn get_sync_status(&self) -> GatewayResult<Vec<SyncStatusRow>> {
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT source_name, last_sync_at, items_found, items_updated, error_message
              FROM sync_state ORDER BY source_name",
@@ -91,14 +91,18 @@ impl ModelMetaStore {
         let now = unix_timestamp();
         let success_int = if success { 1 } else { 0 };
         let fallback_int = if fallback { 1 } else { 0 };
-        let error_category = if success { None } else { Some(error_category) };
+        let error_category = if success { None } else { Some(error_category.to_owned()) };
         let cooldown_until = cooldown_seconds
             .filter(|seconds| *seconds > 0)
             .map(|seconds| now + seconds);
         let http_status = http_status.map(i64::from);
 
-        let mut conn = self.request_write_lock()?;
-        let db = conn.transaction()?;
+        let request_id = request_id.to_owned();
+        let provider = provider.to_owned();
+        let model_id = model_id.to_owned();
+        let key_id = key_id.to_owned();
+        let error_message = error_message.map(str::to_owned);
+        self.write_telemetry(move |db| {
         db.execute(
             "INSERT INTO request_attempts (
                 request_id, attempt_index, provider, model_id, key_id, success,
@@ -124,8 +128,7 @@ impl ModelMetaStore {
 
         // These records describe local admission or cancellation, not a
         // failed deployment. Keep the trace but don't poison routing evidence.
-        if matches!(error_category, Some("no_available_key" | "gateway_deadline" | "stream_dropped" | "client_disconnect" | "circuit_open")) {
-            db.commit()?;
+        if matches!(error_category.as_deref(), Some("no_available_key" | "gateway_deadline" | "stream_dropped" | "client_disconnect" | "circuit_open")) {
             return Ok(());
         }
         if success {
@@ -175,8 +178,8 @@ impl ModelMetaStore {
             )?;
         }
 
-        db.commit()?;
         Ok(())
+        })
     }
 
     /// Return newest routing attempts first.
@@ -234,7 +237,7 @@ impl ModelMetaStore {
         // ⚠️ 时间窗：只取最近 30 分钟内的 attempt。解决脏 created_at 把新近失败挤出 LIMIT N 的问题。
         // 同时 fallback to rowid DESC 保证即使时间戳全错也能拿到最新记录。
         let min_ts = now_secs - 30 * 60;
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT id, request_id, attempt_index, provider, model_id, key_id,
                     success, error_category, http_status, error_message,
@@ -272,7 +275,7 @@ impl ModelMetaStore {
 
     /// Return all known provider/model/key deployment states, newest first.
     pub fn get_deployment_states(&self) -> GatewayResult<Vec<DeploymentStateRow>> {
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT provider, model_id, key_id, success_count, error_count,
                     consecutive_failures, last_success_at, last_error_at,
@@ -307,7 +310,7 @@ impl ModelMetaStore {
 
     /// Get summary statistics for the dashboard.
     pub fn get_stats(&self) -> GatewayResult<MetaStats> {
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let total_models: i64 = db
             .query_row("SELECT COUNT(*) FROM model_meta", [], |row| row.get(0))
             .unwrap_or(0);

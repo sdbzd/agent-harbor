@@ -93,9 +93,8 @@ pub(super) fn select_model_candidates_with_profile(
     //
     // 锁定模型（exact_model 为 Some）时不截断、不交错：候选池就是「所有提供该
     // 模型的渠道 × 每把 key」，数量天然有界（渠道数 × key 数），全部试完才叫榨干。
-    if let Some(limit) = constraints.candidate_limit
-        && exact_model.is_none()
-    {
+    if exact_model.is_none() {
+        let limit = constraints.candidate_limit.unwrap_or(usize::MAX);
         selections = dedupe_by_model(selections, limit, |selection| {
             (selection.provider.clone(), selection.model.clone())
         });
@@ -345,42 +344,10 @@ pub(super) fn collect_candidates(
     // 判定为禁用的模型在 /auto 里照样会被选中。这里补上读取，与 /v1 的
     // `visible_models` 用同一份数据（provider -> {model}）。
     let disabled = state.disabled_models.read().clone();
-    let deployment_states = state
-        .model_meta
-        .as_ref()
-        .and_then(|store| store.get_deployment_states().ok())
-        .unwrap_or_default();
-    let deployment_states = deployment_states
-        .into_iter()
-        .map(|state| {
-            (
-                (
-                    state.provider.clone(),
-                    state.model_id.clone(),
-                    state.key_id.clone(),
-                ),
-                state,
-            )
-        })
-        .collect::<std::collections::HashMap<_, _>>();
+    // Historical telemetry is a soft snapshot, never a per-request report query.
+    // Live KeyHub/circuit admission remains authoritative.
+    let history = state.model_meta.as_ref().and_then(|store| store.routing_history());
     let now = chrono::Utc::now().timestamp();
-    // Model history and credential-specific transient evidence are distinct.
-    // The seven-day aggregate is historical usage, not task completion.
-    let mut model_history: std::collections::HashMap<(String, String), (i64, i64)> =
-        std::collections::HashMap::new();
-    let usage_window_days = state.config.load().adaptive_routing.learning_window_days.clamp(1, 30);
-    let usage_rows = state
-        .model_meta
-        .as_ref()
-        .and_then(|store| store.get_usage_summary(usage_window_days).ok())
-        .unwrap_or_default();
-    for row in usage_rows {
-        let entry = model_history
-            .entry((row.provider.clone(), row.model_id.clone()))
-            .or_insert((0, 0));
-        entry.0 = row.total_success.max(0);
-        entry.1 = row.total_errors.max(0);
-    }
     // 自动路由排除名单（用户 2026-11-10 裁定）：只保留一份放行清单
     // （provider_gates），自动模式在它之上再减一层。默认空 = 放行清单内全部
     // 参与；条目写 `model` 或 `provider/model` 均可。用减法而不是加法：
@@ -460,7 +427,7 @@ pub(super) fn collect_candidates(
                 }
                 let key_id = key_fingerprint(&key.key);
                 let deployment_state =
-                    deployment_states.get(&(provider.clone(), model.clone(), key_id.clone()));
+                    history.as_ref().and_then(|h| h.deployments.get(&(provider.clone(), model.clone(), key_id.clone())));
                 if deployment_state
                     .and_then(|state| state.cooldown_until)
                     .is_some_and(|cooldown_until| cooldown_until > now)
@@ -493,8 +460,8 @@ pub(super) fn collect_candidates(
                     );
                     continue;
                 }
-                let (model_successes, model_errors) = model_history
-                    .get(&(provider.clone(), model.clone()))
+                let (model_successes, model_errors) = history.as_ref()
+                    .and_then(|h| h.models.get(&(provider.clone(), model.clone())))
                     .copied()
                     .unwrap_or((0, 0));
                 let (model_429s, model_timeouts) = deployment_state

@@ -1,7 +1,7 @@
 use axum::{
     Json,
     body::Body,
-    extract::State,
+    extract::{State, OriginalUri},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -13,31 +13,11 @@ use crate::models::{ChatCompletionRequest, ChatMessage, StopToken};
 
 pub async fn responses(
     State(state): State<AppState>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let request_id = request_id(&headers);
-    match responses_to_chat_request(body) {
-        Ok(request) if request.stream.unwrap_or(false) => {
-            GatewayError::InvalidRequest("Responses streaming is not implemented yet".into())
-                .into_response()
-        }
-        Ok(mut request) => {
-            request.request_id = Some(request_id.clone());
-            // F7（11-14 复盘）：兼容端点与 /v1/chat/completions 同链——
-            // chat_with_fallbacks 让 model_fallbacks 链生效（此前绕过，
-            // 主模型 5xx/429 时直接终局，与其他端点行为不一致）。
-            match state.router.chat_with_fallbacks(&request).await {
-                Ok(response) => json_response(
-                    StatusCode::from_u16(response.status).unwrap_or(StatusCode::OK),
-                    &request_id,
-                    chat_to_response_body(&response.body),
-                ),
-                Err(error) => <GatewayError as IntoResponse>::into_response(error),
-            }
-        }
-        Err(error) => <GatewayError as IntoResponse>::into_response(error),
-    }
+    super::responses_codec::handle(state, uri.path(), headers, body).await
 }
 
 pub async fn completions(
@@ -113,52 +93,6 @@ pub fn json_response(status: StatusCode, request_id: &str, body: Value) -> Respo
         .unwrap()
 }
 
-fn responses_to_chat_request(body: Value) -> Result<ChatCompletionRequest, GatewayError> {
-    let model = body
-        .get("model")
-        .and_then(|value| value.as_str())
-        .ok_or_else(|| GatewayError::InvalidRequest("Responses request missing model".into()))?;
-    let mut messages = Vec::new();
-    if let Some(instructions) = body.get("instructions").and_then(|value| value.as_str())
-        && !instructions.trim().is_empty()
-    {
-        messages.push(chat_message(
-            "system",
-            Value::String(instructions.to_string()),
-        ));
-    }
-    let input = body
-        .get("input")
-        .ok_or_else(|| GatewayError::InvalidRequest("Responses request missing input".into()))?;
-    messages.extend(response_input_to_messages(input));
-    if messages.is_empty() {
-        return Err(GatewayError::InvalidRequest(
-            "Responses request input produced no messages".into(),
-        ));
-    }
-
-    Ok(ChatCompletionRequest {
-        model: model.to_string(),
-        messages,
-        temperature: body.get("temperature").and_then(Value::as_f64),
-        top_p: body.get("top_p").and_then(Value::as_f64),
-        n: None,
-        stream: body.get("stream").and_then(Value::as_bool),
-        stop: parse_stop(body.get("stop")),
-        max_tokens: body
-            .get("max_output_tokens")
-            .or_else(|| body.get("max_tokens"))
-            .and_then(Value::as_u64)
-            .map(|value| value as u32),
-        presence_penalty: None,
-        frequency_penalty: None,
-        user: body.get("user").and_then(Value::as_str).map(str::to_string),
-        request_id: None,
-        agent_name: None,
-        extra: serde_json::Map::new(),
-    })
-}
-
 fn completions_to_chat_request(body: Value) -> Result<ChatCompletionRequest, GatewayError> {
     let model = body
         .get("model")
@@ -204,46 +138,6 @@ fn completions_to_chat_request(body: Value) -> Result<ChatCompletionRequest, Gat
     })
 }
 
-fn response_input_to_messages(input: &Value) -> Vec<ChatMessage> {
-    match input {
-        Value::String(text) => vec![chat_message("user", Value::String(text.clone()))],
-        Value::Array(items) => items
-            .iter()
-            .map(|item| {
-                let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
-                let content = item
-                    .get("content")
-                    .cloned()
-                    .or_else(|| item.get("text").cloned())
-                    .unwrap_or_else(|| Value::String(item.to_string()));
-                chat_message(role, normalize_response_content(content))
-            })
-            .collect(),
-        other => vec![chat_message("user", Value::String(other.to_string()))],
-    }
-}
-
-fn normalize_response_content(content: Value) -> Value {
-    match content {
-        Value::Array(parts) => Value::Array(
-            parts
-                .into_iter()
-                .map(|part| {
-                    if part.get("type").and_then(Value::as_str) == Some("input_text") {
-                        json!({
-                            "type": "text",
-                            "text": part.get("text").cloned().unwrap_or(Value::String(String::new()))
-                        })
-                    } else {
-                        part
-                    }
-                })
-                .collect(),
-        ),
-        other => other,
-    }
-}
-
 fn chat_message(role: &str, content: Value) -> ChatMessage {
     ChatMessage {
         role: role.to_string(),
@@ -266,27 +160,6 @@ fn parse_stop(value: Option<&Value>) -> Option<StopToken> {
         )),
         _ => None,
     }
-}
-
-fn chat_to_response_body(chat: &Value) -> Value {
-    let text = first_assistant_text(chat);
-    json!({
-        "id": format!("resp-{}", uuid::Uuid::new_v4()),
-        "object": "response",
-        "created_at": chrono::Utc::now().timestamp(),
-        "status": "completed",
-        "model": chat.get("model").cloned().unwrap_or(Value::Null),
-        "output": [{
-            "type": "message",
-            "role": "assistant",
-            "content": [{
-                "type": "output_text",
-                "text": text
-            }]
-        }],
-        "output_text": text,
-        "usage": chat.get("usage").cloned().unwrap_or(Value::Null)
-    })
 }
 
 fn chat_to_completion_body(chat: &Value) -> Value {
@@ -316,23 +189,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn responses_input_string_maps_to_chat_request() {
-        let request = responses_to_chat_request(json!({
-            "model": "auto",
-            "instructions": "be concise",
-            "input": "hello",
-            "max_output_tokens": 64
-        }))
-        .unwrap();
-
-        assert_eq!(request.model, "auto");
-        assert_eq!(request.messages[0].role, "system");
-        assert_eq!(request.messages[1].role, "user");
-        assert_eq!(request.messages[1].content, "hello");
-        assert_eq!(request.max_tokens, Some(64));
-    }
-
-    #[test]
     fn completions_prompt_maps_to_chat_request() {
         let request = completions_to_chat_request(json!({
             "model": "text-model",
@@ -346,16 +202,4 @@ mod tests {
         assert_eq!(request.max_tokens, Some(12));
     }
 
-    #[test]
-    fn chat_response_maps_to_responses_shape() {
-        let body = chat_to_response_body(&json!({
-            "model": "m",
-            "choices": [{"message": {"role": "assistant", "content": "done"}}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
-        }));
-
-        assert_eq!(body["object"], "response");
-        assert_eq!(body["output_text"], "done");
-        assert_eq!(body["output"][0]["content"][0]["type"], "output_text");
-    }
 }

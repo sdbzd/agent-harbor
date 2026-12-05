@@ -1,6 +1,7 @@
 //! ModelMetaStore：SQLite 连接、建表迁移（自 mod.rs 迁出，2026-11-23 拆分）
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use rusqlite::Connection;
 use crate::error::GatewayResult;
@@ -11,29 +12,136 @@ pub struct ModelMetaStore {
     // 可见性还原：拆分前字段在 metadata 模块私有（模块+后代可见）；
     // impl 现分散在 metadata 的兄弟子模块，pub(in crate::metadata) 精确保持原语义。
     pub(in crate::metadata) db: Arc<Mutex<Connection>>,
+    // Reports and admission pricing never acquire the telemetry writer mutex.
+    report_db: Arc<Mutex<Connection>>,
+    pricing_db: Arc<Mutex<Connection>>,
+    telemetry: Option<mpsc::SyncSender<TelemetryMessage>>,
+    routing_history: Arc<parking_lot::RwLock<Option<Arc<RoutingHistory>>>>,
+}
+
+/// Soft historical evidence, refreshed outside the request path.
+#[derive(Default)]
+pub(crate) struct RoutingHistory {
+    pub(crate) models: std::collections::HashMap<(String,String), (i64,i64)>,
+    pub(crate) deployments: std::collections::HashMap<(String,String,String), super::DeploymentStateRow>,
 }
 
 impl ModelMetaStore {
+    /// Refresh the scoring snapshot. Keep the last good snapshot on read failure.
+    pub fn refresh_routing_history(&self, days: i64) -> GatewayResult<()> {
+        let cutoff = super::unix_timestamp().saturating_sub(days.clamp(1,30)*86400);
+        let models = {
+            let db = self.report_read_lock();
+            // Only real dispatches with attributable execution outcomes. Generic
+            // HTTP 4xx, auth, quota, policy and local failures are not model evidence.
+            let mut stmt = db.prepare_cached(
+                "SELECT provider, model_id, SUM(CASE WHEN success=1 THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN success=0 THEN 1 ELSE 0 END)
+                 FROM request_attempts WHERE created_at >= ?1 AND attempt_index > 0
+                 AND (success=1 OR error_category IN ('timeout','empty_response','malformed_stream',
+                    'empty_content','reasoning_only','repetition_loop','quality_rejected')
+                    OR (http_status >= 500 AND http_status < 600 AND error_category IN ('upstream_error','upstream_http_error')))
+                 GROUP BY provider, model_id")?;
+            let rows = stmt.query_map([cutoff], |r| Ok(((r.get::<_,String>(0)?,r.get::<_,String>(1)?),
+                (r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))))?;
+            rows.collect::<rusqlite::Result<std::collections::HashMap<_,_>>>()?
+        };
+        let deployments = self.get_deployment_states()?.into_iter().map(|d|
+            ((d.provider.clone(),d.model_id.clone(),d.key_id.clone()),d)).collect();
+        *self.routing_history.write() = Some(Arc::new(RoutingHistory { models, deployments }));
+        Ok(())
+    }
+
+    pub(crate) fn routing_history(&self) -> Option<Arc<RoutingHistory>> {
+        self.routing_history.read().clone()
+    }
+
     /// F6（11-14 复盘）：暴露内部连接给 admin 报表模块（waste_stats 7 天废率）。
     /// 仅限同 crate 的报表读取使用；写路径仍必须走 ModelMetaStore 的方法。
     pub(crate) fn inner_db(&self) -> &Arc<Mutex<Connection>> {
-        &self.db
+        &self.report_db
     }
     /// Open (or create) the database at the given path and run migrations.
     pub fn open(path: impl AsRef<Path>) -> GatewayResult<Self> {
+        let path = path.as_ref();
         let db = Connection::open(path)?;
         // Bound contention with external SQLite writers. Keep DB failure
         // visible instead of allowing seconds of hidden request-path waiting.
         db.busy_timeout(std::time::Duration::from_millis(250))?;
         // ㉔ WAL:高并发下写不阻塞读(账本写入与报表查询解耦)
-        db.pragma_update(None, "journal_mode", "WAL")
-            .ok();
-        db.pragma_update(None, "synchronous", "NORMAL").ok();
-        let store = Self {
-            db: Arc::new(Mutex::new(db)),
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "NORMAL")?;
+        let writer = Arc::new(Mutex::new(db));
+        // In-memory databases are private to their connection. Preserve that
+        // behavior for unit tests and callers using SQLite temporary databases.
+        let mut store = Self {
+            db: writer.clone(),
+            report_db: writer.clone(),
+            pricing_db: writer,
+            telemetry: None,
+            routing_history: Arc::new(parking_lot::RwLock::new(None)),
         };
         store.migrate()?;
+        if path != Path::new(":memory:") && !path.as_os_str().is_empty() {
+            let open_reader = || -> GatewayResult<Arc<Mutex<Connection>>> {
+                let reader = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                reader.busy_timeout(std::time::Duration::from_millis(250))?;
+                Ok(Arc::new(Mutex::new(reader)))
+            };
+            store.report_db = open_reader()?;
+            store.pricing_db = open_reader()?;
+        }
         Ok(store)
+    }
+
+    /// Enable only for the long-lived gateway. Direct store callers retain synchronous
+    /// semantics (including migration/rollback tests). One bounded worker owns batch execution.
+    pub fn enable_telemetry_batching(&mut self) -> GatewayResult<()> {
+        if self.telemetry.is_some() { return Ok(()); }
+        let (sender, receiver) = mpsc::sync_channel(8192);
+        let db = self.db.clone();
+        std::thread::Builder::new().name("harbor-telemetry".into())
+            .spawn(move || telemetry_worker(db, receiver))
+            .map_err(|e| crate::error::GatewayError::StateError(e.to_string()))?;
+        self.telemetry = Some(sender);
+        Ok(())
+    }
+
+    pub(super) fn write_telemetry(
+        &self, job: impl FnOnce(&Connection) -> GatewayResult<()> + Send + 'static,
+    ) -> GatewayResult<()> {
+        if let Some(sender) = &self.telemetry {
+            sender.try_send(TelemetryMessage::Write(Box::new(job)))
+                .map_err(|e| crate::error::GatewayError::StateError(match e {
+                    mpsc::TrySendError::Full(_) => "SQLite telemetry queue full".into(),
+                    mpsc::TrySendError::Disconnected(_) => "SQLite telemetry worker unavailable".into(),
+                }))
+        } else {
+            let mut conn = self.request_write_lock()?;
+            let tx = conn.transaction()?;
+            job(&tx)?;
+            tx.commit()?;
+            Ok(())
+        }
+    }
+
+    /// FIFO barrier: all events accepted before this call are committed or logged
+    /// as failed before the acknowledgement. Call off the async executor.
+    pub fn flush_telemetry(&self) -> GatewayResult<()> {
+        let Some(sender) = &self.telemetry else { return Ok(()); };
+        let (ack, wait) = mpsc::channel();
+        sender.send(TelemetryMessage::Flush(ack))
+            .map_err(|_| crate::error::GatewayError::StateError("SQLite telemetry worker unavailable".into()))?;
+        wait.recv().map_err(|_| crate::error::GatewayError::StateError("SQLite telemetry flush interrupted".into()))?
+    }
+
+    pub(super) fn report_read_lock(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        self.report_db.lock()
+    }
+
+    pub(super) fn pricing_read_lock(&self) -> GatewayResult<parking_lot::MutexGuard<'_, Connection>> {
+        self.pricing_db.try_lock_for(std::time::Duration::from_millis(100))
+            .ok_or_else(|| crate::error::GatewayError::StateError("SQLite pricing read lock busy".into()))
     }
 
     /// Bounded wait for request-path telemetry writes. The primary route and
@@ -46,7 +154,7 @@ impl ModelMetaStore {
     /// Store aggregate compression counts; no input/output text is retained.
     pub fn record_rtk_totals(&self, attempted: usize, replaced: usize, before: usize, after: usize, elapsed_ms: u64) -> GatewayResult<()> {
         if attempted == 0 { return Ok(()); }
-        let db = self.request_write_lock()?;
+        self.write_telemetry(move |db| {
         db.execute(
             "INSERT INTO rtk_totals (id,requests,attempted,replaced,before_chars,after_chars,elapsed_ms)
              VALUES (1,1,?1,?2,?3,?4,?5)
@@ -57,10 +165,11 @@ impl ModelMetaStore {
             rusqlite::params![attempted as i64,replaced as i64,before as i64,after as i64,elapsed_ms.min(i64::MAX as u64) as i64],
         )?;
         Ok(())
+        })
     }
 
     pub fn rtk_totals_json(&self) -> GatewayResult<serde_json::Value> {
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let (requests,attempted,replaced,before,after,elapsed): (i64,i64,i64,i64,i64,i64) = db.query_row(
             "SELECT COALESCE(sum(requests),0),COALESCE(sum(attempted),0),COALESCE(sum(replaced),0),
              COALESCE(sum(before_chars),0),COALESCE(sum(after_chars),0),COALESCE(sum(elapsed_ms),0) FROM rtk_totals",
@@ -379,5 +488,179 @@ mod rtk_aggregate_tests {
         assert_eq!(totals["replaced"], 1);
         assert_eq!(totals["saved_chars"], 60);
         assert_eq!(totals["elapsed_ms"], 12);
+    }
+}
+
+#[cfg(test)]
+mod reader_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn report_and_pricing_reads_do_not_hold_telemetry_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelMetaStore::open(dir.path().join("meta.db")).unwrap();
+        let report = store.report_read_lock();
+        // Hold a genuine SQLite reader snapshot while writing.
+        report.execute_batch("BEGIN").unwrap();
+        let _: i64 = report.query_row("SELECT COUNT(*) FROM model_usage", [], |r| r.get(0)).unwrap();
+        store.record_usage("test", "model", true, Some(1), Some(1), true, 1).unwrap();
+        assert!(!store.model_has_positive_price("test", "model").unwrap());
+        report.execute_batch("ROLLBACK").unwrap();
+        drop(report);
+        let writer = store.db.lock();
+        assert!(!store.model_has_positive_price("test", "model").unwrap());
+        assert!(store.get_usage_lifetime().is_ok());
+        drop(writer);
+    }
+}
+
+type TelemetryJob = Box<dyn FnOnce(&Connection) -> GatewayResult<()> + Send>;
+enum TelemetryMessage {
+    Write(TelemetryJob),
+    Flush(mpsc::Sender<GatewayResult<()>>),
+}
+
+fn telemetry_worker(db: Arc<Mutex<Connection>>, receiver: mpsc::Receiver<TelemetryMessage>) {
+    let mut failed = false;
+    while let Ok(first) = receiver.recv() {
+        let mut jobs = Vec::with_capacity(128);
+        let mut barrier = None;
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let mut next = Some(first);
+        while let Some(message) = next.take() {
+            match message {
+                TelemetryMessage::Write(job) => jobs.push(job),
+                TelemetryMessage::Flush(ack) => { barrier = Some(ack); break; }
+            }
+            if jobs.len() >= 128 { break; }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { break; }
+            next = receiver.recv_timeout(remaining).ok();
+        }
+        if !jobs.is_empty() {
+            let count = jobs.len();
+            let mut begin_retries = 0;
+            let mut phase = "begin";
+            let result = loop {
+                let result = (|| -> GatewayResult<()> {
+                let mut conn = db.lock();
+                // Acquire the SQLite write lock once, before executing any job.
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                phase = "execute";
+                for job in jobs.drain(..) {
+                    // A malformed individual event must not roll back unrelated events.
+                    tx.execute_batch("SAVEPOINT telemetry_event")?;
+                    match job(&tx) {
+                        Ok(()) => tx.execute_batch("RELEASE telemetry_event")?,
+                        Err(error) => {
+                            failed = true;
+                            tracing::warn!(%error, stage = "sqlite_write_failed", "Telemetry event rolled back");
+                            tx.execute_batch("ROLLBACK TO telemetry_event; RELEASE telemetry_event")?;
+                        }
+                    }
+                }
+                phase = "commit";
+                tx.commit()?;
+                Ok(())
+                })();
+                // Only retry before any FnOnce job was consumed. No replay of an
+                // ambiguous commit or partially executed transaction.
+                if phase == "begin" && begin_retries < 3 && result.as_ref().is_err_and(|e| {
+                    let message=e.to_string().to_ascii_lowercase();
+                    message.contains("database is locked") || message.contains("database is busy")
+                }) {
+                    begin_retries += 1;
+                    std::thread::sleep(Duration::from_millis(25 * begin_retries));
+                    continue;
+                }
+                break result;
+            };
+            if let Err(error) = result {
+                failed = true;
+                tracing::warn!(%error, count, phase, begin_retries, stage = "sqlite_write_failed", "Telemetry batch failed; no automatic replay after execution");
+            } else if begin_retries > 0 {
+                tracing::debug!(count, begin_retries, stage="sqlite_write_recovered", "Telemetry batch recovered before execution");
+            }
+        }
+        if let Some(ack) = barrier {
+            let result = if failed {
+                Err(crate::error::GatewayError::StateError("One or more telemetry writes failed since last flush".into()))
+            } else { Ok(()) };
+            let _ = ack.send(result);
+            failed = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod telemetry_batch_tests {
+    use super::*;
+    #[test]
+    fn batch_preserves_usage_and_late_token_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ModelMetaStore::open(dir.path().join("meta.db")).unwrap();
+        store.enable_telemetry_batching().unwrap();
+        for _ in 0..20 {
+            store.record_usage("p", "m", true, None, None, false, 1).unwrap();
+            store.update_usage_tokens("p", "m", Some(3), Some(2), true);
+            store.record_rtk_totals(1, 1, 10, 2, 1).unwrap();
+        }
+        store.flush_telemetry().unwrap();
+        let db = store.report_read_lock();
+        let row: (i64,i64,i64) = db.query_row("SELECT SUM(request_count),SUM(prompt_tokens),SUM(completion_tokens) FROM model_usage", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(row, (20,60,40));
+        drop(db);
+        assert_eq!(store.rtk_totals_json().unwrap()["requests"], 20);
+    }
+
+    #[test]
+    fn busy_begin_retries_without_losing_or_replaying_events() {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("meta.db");
+        let mut store=ModelMetaStore::open(&path).unwrap();
+        store.enable_telemetry_batching().unwrap();
+        let mut external=Connection::open(&path).unwrap();
+        let tx=external.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        store.record_rtk_totals(1,1,10,2,1).unwrap();
+        // Hold longer than the first busy timeout plus the batch window.
+        std::thread::sleep(Duration::from_millis(520));
+        tx.commit().unwrap();
+        store.flush_telemetry().unwrap();
+        assert_eq!(store.rtk_totals_json().unwrap()["requests"],1);
+    }
+
+    #[test]
+    fn failed_event_does_not_rollback_neighboring_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ModelMetaStore::open(dir.path().join("meta.db")).unwrap();
+        store.enable_telemetry_batching().unwrap();
+        store.record_rtk_totals(1, 1, 10, 2, 1).unwrap();
+        store.write_telemetry(|db| {
+            db.execute_batch("UPDATE rtk_totals SET requests=999; INSERT INTO nonexistent_table VALUES (1)")?;
+            Ok(())
+        }).unwrap();
+        store.record_rtk_totals(1, 1, 10, 2, 1).unwrap();
+        assert!(store.flush_telemetry().is_err());
+        assert_eq!(store.rtk_totals_json().unwrap()["requests"], 2);
+    }
+}
+
+#[cfg(test)]
+mod routing_history_tests {
+    use super::*;
+    #[test]
+    fn historical_reliability_excludes_quota_auth_and_local_rejections() {
+        let store = ModelMetaStore::open(":memory:").unwrap();
+        for (i, ok, category, status) in [
+            (1,true,"success",200), (2,false,"rate_limited",429),
+            (3,false,"auth_failed",401), (4,false,"upstream_http_error",422),
+            (5,false,"timeout",504), (6,false,"empty_content",200),
+            (-1,false,"no_available_key",503), (7,false,"gateway_deadline",504),
+        ] {
+            store.record_request_attempt("test",i,"p","m","key",ok,category,Some(status),None,None,false).unwrap();
+        }
+        store.refresh_routing_history(7).unwrap();
+        let snapshot = store.routing_history().unwrap();
+        assert_eq!(snapshot.models.get(&("p".into(),"m".into())),Some(&(1,2)));
     }
 }

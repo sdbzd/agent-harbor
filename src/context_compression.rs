@@ -26,6 +26,11 @@ static TOTAL_MS: AtomicU64 = AtomicU64::new(0);
 static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static BUSY_SKIPS: AtomicU64 = AtomicU64::new(0);
 static PROCESS_STARTS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+static OUTPUT_LIMIT: AtomicU64 = AtomicU64::new(0);
+static EXIT_FAILURES: AtomicU64 = AtomicU64::new(0);
+static IO_FAILURES: AtomicU64 = AtomicU64::new(0);
+static OVERSIZE_SKIPS: AtomicU64 = AtomicU64::new(0);
 static RTK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 // Opt-in, process-local, exact input matching. Count both original and result
@@ -83,6 +88,11 @@ pub fn metrics_snapshot() -> serde_json::Value {
         "cache_hits": CACHE_HITS.load(Ordering::Relaxed),
         "rtk_process_starts": PROCESS_STARTS.load(Ordering::Relaxed),
         "busy_skips": BUSY_SKIPS.load(Ordering::Relaxed),
+        "timeouts": TIMEOUTS.load(Ordering::Relaxed),
+        "output_limit": OUTPUT_LIMIT.load(Ordering::Relaxed),
+        "exit_failures": EXIT_FAILURES.load(Ordering::Relaxed),
+        "io_failures": IO_FAILURES.load(Ordering::Relaxed),
+        "oversize_skips": OVERSIZE_SKIPS.load(Ordering::Relaxed),
         "compressed_blocks": COMPRESSED.load(Ordering::Relaxed),
         "original_chars_compressed_blocks": original,
         "saved_chars": saved,
@@ -203,15 +213,25 @@ pub async fn compress_text(command: &str, text: &str, timeout_secs: u64) -> Stri
     let output = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
         let mut bytes = Vec::new();
         stdout.take(limit).read_to_end(&mut bytes).await?;
-        if bytes.len() as u64 >= limit { return Ok::<_, std::io::Error>(None); }
+        if bytes.len() as u64 >= limit { return Ok::<_, std::io::Error>(Err("output_limit")); }
         let status = child.wait().await?;
-        Ok(status.success().then_some(bytes))
+        Ok(if status.success() { Ok(bytes) } else { Err("exit_failure") })
     }).await;
     let bytes = match output {
-        Ok(Ok(Some(bytes))) => bytes,
-        _ => {
+        Ok(Ok(Ok(bytes))) => bytes,
+        failed => {
+            let (reason,counter) = match failed {
+                Err(_) => ("timeout",&TIMEOUTS),
+                Ok(Err(_)) => ("io_failure",&IO_FAILURES),
+                Ok(Ok(Err("output_limit"))) => ("output_limit",&OUTPUT_LIMIT),
+                _ => ("exit_failure",&EXIT_FAILURES),
+            };
+            let count = counter.fetch_add(1, Ordering::Relaxed)+1;
             let _ = child.kill().await;
-            tracing::warn!(stage = "rtk_passthrough", "RTK failed, timed out or exceeded output bound");
+            // Report the first occurrence and powers of two; keep exact counters.
+            if count.is_power_of_two() {
+                tracing::warn!(stage="rtk_passthrough",reason,count,"RTK returned original text");
+            }
             return text.to_string();
         }
     };
@@ -263,9 +283,10 @@ pub async fn compress_request_with_cache(
     let mut attempted = 0usize;
     let mut before_total = 0usize;
     let mut after_total = 0usize;
+    let request_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
 
     for msg in msgs.iter_mut() {
-        if attempted >= MAX_COMPRESS_PER_REQUEST {
+        if attempted >= MAX_COMPRESS_PER_REQUEST || tokio::time::Instant::now() >= request_deadline {
             break;
         }
         if msg.role != "tool" {
@@ -273,6 +294,7 @@ pub async fn compress_request_with_cache(
         }
         // 只处理纯文本 content（string 形态）；数组/多模态 content 不碰
         let Some(text) = msg.content.as_str() else { continue };
+        if text.len() > CACHE_ITEM_BYTES { OVERSIZE_SKIPS.fetch_add(1,Ordering::Relaxed); continue; }
         if est_tokens(text) < min_tokens || is_anchor_like(text) || classify(text) == ContentKind::Json {
             continue;
         }
@@ -285,7 +307,10 @@ pub async fn compress_request_with_cache(
             CACHE_HITS.fetch_add(1, Ordering::Relaxed);
             hit
         } else {
-            let result = compress_text(cfg_command, text, timeout_secs).await;
+            let result = match tokio::time::timeout_at(request_deadline, compress_text(cfg_command, text, timeout_secs)).await {
+                Ok(result) => result,
+                Err(_) => { TIMEOUTS.fetch_add(1,Ordering::Relaxed); text.to_owned() }
+            };
             if cache_enabled { cache_put(cfg_command, text, &result); }
             result
         };
