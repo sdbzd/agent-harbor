@@ -133,6 +133,15 @@ impl RuntimeEstimate {
         let p = self.performance;
         (p.first_samples >= MIN_PERF_SAMPLES).then(|| (p.first_ms/p.first_samples).round() as u64)
     }
+    /// First-answer latency is an upper-bound proxy for first-event latency.
+    /// Extend only with adequate evidence; never shorten the cold-start default
+    /// based on successful samples alone (timeouts are censored observations).
+    pub(crate) fn stream_open_timeout(self, default:Duration)->Duration {
+        if self.performance.first_samples < 8.0 { return default; }
+        let Some(ms)=self.first_usable_ms() else { return default; };
+        default.max(Duration::from_millis(ms.saturating_mul(2).saturating_add(5000)))
+            .min(default.max(Duration::from_secs(60)))
+    }
     pub(crate) fn effective_tps(self) -> Option<f64> {
         let p = self.performance;
         (p.token_samples >= MIN_PERF_SAMPLES && p.token_elapsed_ms > 0.0)
@@ -235,6 +244,16 @@ mod tests {
         assert_eq!(e.completion_ms(),Some(20000)); assert_eq!(e.first_usable_ms(),Some(2000));
         assert_eq!(e.effective_tps(),Some(5.0)); assert_eq!(l.estimate_at("p","m",&q,now).completion_ms(),None);
         assert_eq!(l.estimate_at("p","m",&p,now+Duration::from_secs(1800)).completion_ms(),None);
+    }
+    #[test]
+    fn open_timeout_requires_evidence_and_is_bounded() {
+        let l=RuntimeLearning::default(); let p=profile(true,"coding");let now=Instant::now();
+        let base=Duration::from_secs(30);
+        assert_eq!(l.estimate_at("p","m",&p,now).stream_open_timeout(base),base);
+        l.update("p","m",now,|s|for _ in 0..9 {
+            s.performance[performance_bucket(&p)].observe(Duration::from_secs(80),Some(Duration::from_secs(35)),Some(100));
+        });
+        assert_eq!(l.estimate_at("p","m",&p,now).stream_open_timeout(base),Duration::from_secs(60));
     }
     #[test]
     fn absent_first_answer_is_neutral_even_for_fast_completion() {

@@ -352,13 +352,13 @@ pub async fn chat_stream(
         let provider_cb = state.circuit_breaker_registry.get_or_create(&provider_cb_key);
         let key_cb = state.circuit_breaker_registry.get_or_create(&key_cb_key);
         let Some(provider_probe) = provider_cb.acquire() else {
-            let recovery = provider_cb.cooldown_remaining_secs().max(key_cb.cooldown_remaining_secs());
+            let recovery = provider_cb.cooldown_remaining_secs().max(key_cb.cooldown_remaining_secs()).max(state.keyhub.key_recovery_secs(&selection.provider,&selection.api_key).unwrap_or(0));
             plan.defer(&selection, recovery);
             last_error = Some(GatewayError::CircuitOpen { circuit: provider_cb_key, retry_after_seconds: recovery });
             continue;
         };
         let Some(key_probe) = key_cb.acquire() else {
-            let recovery = key_cb.cooldown_remaining_secs();
+            let recovery = key_cb.cooldown_remaining_secs().max(provider_cb.cooldown_remaining_secs()).max(state.keyhub.key_recovery_secs(&selection.provider,&selection.api_key).unwrap_or(0));
             plan.defer(&selection, recovery);
             last_error = Some(GatewayError::CircuitOpen { circuit: key_cb_key, retry_after_seconds: recovery });
             continue;
@@ -417,7 +417,8 @@ pub async fn chat_stream(
             "Adaptive route selected streaming candidate"
         );
 
-        let first_event_deadline = deadline.min(tokio::time::Instant::now() + ADAPTIVE_FIRST_CHUNK_TIMEOUT);
+        let first_timeout=state.scoring.adaptive_learning.estimate(&selection.provider,&selection.model,&profile).stream_open_timeout(ADAPTIVE_FIRST_CHUNK_TIMEOUT);
+        let first_event_deadline = deadline.min(tokio::time::Instant::now() + first_timeout);
         tracing::info!(request_id = %request_id, attempt_index = dispatch_id,
             provider = %selection.provider, model = %selection.model,
             key_id = %key_fingerprint(&selection.api_key), stage = "attempt_start", route = "adaptive", stream = true,
@@ -572,7 +573,7 @@ pub async fn chat_stream(
                     replaceable = Some(if buffered.is_empty() {
                         GatewayError::Timeout(format!(
                             "first stream chunk not received within {}s",
-                            ADAPTIVE_FIRST_CHUNK_TIMEOUT.as_secs()
+                            first_timeout.as_secs()
                         ))
                     } else {
                         GatewayError::Timeout(format!(

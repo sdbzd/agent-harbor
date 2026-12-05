@@ -102,10 +102,17 @@ pub(super) async fn open_failover_stream(
         // Re-check circuit breakers at attempt time.
         let provider_cb = cb_registry.get_or_create(&candidate.provider_cb_key);
         let key_cb = cb_registry.get_or_create(&candidate.key_cb_key);
-        let Some(provider_probe) = provider_cb.acquire() else { continue; };
-        let Some(key_probe) = key_cb.acquire() else { continue; };
+        let recovery=||provider_cb.cooldown_remaining_secs().max(key_cb.cooldown_remaining_secs())
+            .max(keyhub.key_recovery_secs(&candidate.provider_name,&candidate.api_key).unwrap_or(0));
+        let Some(provider_probe) = provider_cb.acquire() else {
+            last_error=Some(GatewayError::CircuitOpen{circuit:candidate.provider_cb_key.clone(),retry_after_seconds:recovery()});continue;
+        };
+        let Some(key_probe) = key_cb.acquire() else {
+            last_error=Some(GatewayError::CircuitOpen{circuit:candidate.key_cb_key.clone(),retry_after_seconds:recovery()});continue;
+        };
 
         let Some(mut in_flight_guard) = keyhub.reserve_key_with_tokens(&candidate.provider_name, &candidate.api_key, crate::models::estimate_chat_reservation(request)) else {
+            last_error=Some(GatewayError::NoAvailableKeys{provider:candidate.provider_name.clone(),retry_after_seconds:keyhub.key_recovery_secs(&candidate.provider_name,&candidate.api_key)});
             continue;
         };
 

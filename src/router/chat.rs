@@ -282,6 +282,7 @@ impl crate::Router {
                     keys.push(key);
                 }
             }
+            self.keyhub.retain_capacity(provider_name, &mut keys, crate::models::estimate_chat_reservation(request));
             // Cooldown is enforced at reservation even for model fallbacks.
             // Do not enqueue candidates already known to be rate limited.
             if keys.is_empty() {
@@ -766,6 +767,7 @@ impl crate::Router {
                     keys.push(key);
                 }
             }
+            self.keyhub.retain_capacity(provider_name, &mut keys, crate::models::estimate_chat_reservation(request));
             // Cooldown is enforced at reservation even for model fallbacks.
             // Do not enqueue candidates already known to be rate limited.
             if keys.is_empty() {
