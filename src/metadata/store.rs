@@ -539,11 +539,15 @@ fn telemetry_worker(db: Arc<Mutex<Connection>>, receiver: mpsc::Receiver<Telemet
         }
         if !jobs.is_empty() {
             let count = jobs.len();
-            let result = (|| -> GatewayResult<()> {
+            let mut begin_retries = 0;
+            let mut phase = "begin";
+            let result = loop {
+                let result = (|| -> GatewayResult<()> {
                 let mut conn = db.lock();
                 // Acquire the SQLite write lock once, before executing any job.
                 let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                for job in jobs {
+                phase = "execute";
+                for job in jobs.drain(..) {
                     // A malformed individual event must not roll back unrelated events.
                     tx.execute_batch("SAVEPOINT telemetry_event")?;
                     match job(&tx) {
@@ -555,12 +559,27 @@ fn telemetry_worker(db: Arc<Mutex<Connection>>, receiver: mpsc::Receiver<Telemet
                         }
                     }
                 }
+                phase = "commit";
                 tx.commit()?;
                 Ok(())
-            })();
+                })();
+                // Only retry before any FnOnce job was consumed. No replay of an
+                // ambiguous commit or partially executed transaction.
+                if phase == "begin" && begin_retries < 3 && result.as_ref().is_err_and(|e| {
+                    let message=e.to_string().to_ascii_lowercase();
+                    message.contains("database is locked") || message.contains("database is busy")
+                }) {
+                    begin_retries += 1;
+                    std::thread::sleep(Duration::from_millis(25 * begin_retries));
+                    continue;
+                }
+                break result;
+            };
             if let Err(error) = result {
                 failed = true;
-                tracing::warn!(%error, count, stage = "sqlite_write_failed", "Telemetry batch failed; no automatic replay of ambiguous commit");
+                tracing::warn!(%error, count, phase, begin_retries, stage = "sqlite_write_failed", "Telemetry batch failed; no automatic replay after execution");
+            } else if begin_retries > 0 {
+                tracing::debug!(count, begin_retries, stage="sqlite_write_recovered", "Telemetry batch recovered before execution");
             }
         }
         if let Some(ack) = barrier {
@@ -592,6 +611,22 @@ mod telemetry_batch_tests {
         assert_eq!(row, (20,60,40));
         drop(db);
         assert_eq!(store.rtk_totals_json().unwrap()["requests"], 20);
+    }
+
+    #[test]
+    fn busy_begin_retries_without_losing_or_replaying_events() {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("meta.db");
+        let mut store=ModelMetaStore::open(&path).unwrap();
+        store.enable_telemetry_batching().unwrap();
+        let mut external=Connection::open(&path).unwrap();
+        let tx=external.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        store.record_rtk_totals(1,1,10,2,1).unwrap();
+        // Hold longer than the first busy timeout plus the batch window.
+        std::thread::sleep(Duration::from_millis(520));
+        tx.commit().unwrap();
+        store.flush_telemetry().unwrap();
+        assert_eq!(store.rtk_totals_json().unwrap()["requests"],1);
     }
 
     #[test]

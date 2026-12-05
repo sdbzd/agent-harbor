@@ -775,18 +775,15 @@ impl KeyHub {
         let now = chrono::Utc::now().timestamp() as u64;
         let mut keys = pool.keys.write();
         pool.recover_expired(&mut keys);
-        let mut candidates: Vec<u64> = keys
-            .iter()
-            .filter_map(|k| k.cooldown_until)
-            .filter(|until| *until > now)
-            .collect();
         let pcb = pool.provider_cooldown_until.load(Ordering::Relaxed);
-        if pcb > now {
-            candidates.push(pcb);
-        }
-        candidates
-            .iter()
-            .map(|until| (until - now).clamp(1, 3600))
+        // A key cannot recover before BOTH cooldowns have elapsed.
+        // Paid/disabled credentials must never determine free capacity.
+        keys.iter()
+            .filter(|k| k.tier == KeyTier::Free && k.status != KeyStatus::Disabled)
+            .filter_map(|k| {
+                let until = k.cooldown_until.unwrap_or(0).max(pcb);
+                (until > now).then(|| until - now)
+            })
             .min()
     }
 
