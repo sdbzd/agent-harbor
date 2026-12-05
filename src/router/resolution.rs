@@ -147,7 +147,13 @@ impl crate::Router {
             // (provider 前缀+聚合多段名、有密钥池的显式点名渠道)保持原拆分语义。
             let dead_end_vendor_prefix = !model_name.contains('/')
                 && !self.keyhub.provider_has_registered_keys(provider);
-            if self.providers.contains_key(provider) && !dead_end_vendor_prefix {
+            // A vendor prefix can also be a configured provider. The full pricing
+            // variant belongs to the catalogue that actually publishes it, not
+            // to a same-named provider with a populated but unrelated inventory.
+            let full_published_elsewhere = !lists_full && !lists_bare
+                && self.keyhub.providers_listing_model(model).iter().any(|p| p != provider);
+            if self.providers.contains_key(provider) && !dead_end_vendor_prefix
+                && !full_published_elsewhere {
                 // Some providers (e.g. nvidia) list a model under the FULL
                 // `provider/model` id in their discovered inventory, while
                 // others (openrouter) list the bare id. Keep the full name
