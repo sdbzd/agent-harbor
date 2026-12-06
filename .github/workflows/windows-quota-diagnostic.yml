@@ -29,12 +29,13 @@ jobs:
         run: |
           test "$(git rev-parse HEAD:src/keyhub/journal.rs)" = "207f7c51fd7362aca188ee89488f5f36bb86dcf1"
           test "$(git rev-parse HEAD:Cargo.lock)" = "5638976eda60db572855080c2f9dc70e0a139255"
+          test "$(git rev-parse HEAD:src/keyhub/pool.rs)" = "d7d1c1cf56d85b9b9b770718c324a1a636b21d79"
           git apply --check scripts/diagnostics/quota-window/journal-window-probe.patch
           git apply scripts/diagnostics/quota-window/journal-window-probe.patch
-          test "$(git diff --name-only)" = "src/keyhub/journal.rs"
+          test "$(git diff --name-only)" = "$(printf '%s\n' src/keyhub/journal.rs src/keyhub/pool.rs)"
       - name: Run isolated quota journal controls
         run: "cargo test --locked --release --lib keyhub::journal::tests::"
       - name: Build temporary diagnostic executable
         run: cargo build --locked --release
-      - name: Compare independent clean loopback runs with diagnostics off and on
-        run: python scripts/diagnostics/quota-window/compare.py target/release/free-agent-gateway.exe
+      - name: Compare independent mixed loopback runs with diagnostics off and on
+        run: python scripts/diagnostics/quota-window/compare.py target/release/free-agent-gateway.exe mixed

@@ -48,7 +48,7 @@
  
  pub(crate) const QUOTA_SCHEMA: &str = "
  CREATE TABLE IF NOT EXISTS quota_checkpoints (
-@@ -53,6 +92,17 @@
+@@ -53,7 +92,23 @@
              .ok_or_else(|| GatewayError::StateError("quota checkpoint lock busy".into()))
      }
  
@@ -63,16 +63,21 @@
 +        result
 +    }
 +
++    #[cfg(test)]
      pub(super) fn save(&self, provider: &str, k: &KeyState, pending: u64, admitting: bool) -> GatewayResult<()> {
++        self.save_at(provider, k, pending, admitting, if admitting {"admit"} else {"settle_test"})
++    }
++
++    pub(super) fn save_at(&self, provider: &str, k: &KeyState, pending: u64, admitting: bool, op: &'static str) -> GatewayResult<()> {
          let cp = Checkpoint {
              minute: k.rpm_window_start, day: k.rpd_window_start, offset: k.daily_reset_offset_secs,
-@@ -63,30 +113,70 @@
+             rpm: k.rpm_count.saturating_add(u32::from(admitting)),
+@@ -63,30 +118,69 @@
              minute_hold: k.recovered_tpm_hold, day_hold: k.recovered_tpd_hold, pending,
          };
          let json = serde_json::to_string(&cp).map_err(|e| GatewayError::StateError(e.to_string()))?;
 -        let db=self.lock()?;
 -        let result=db.execute(
-+        let op = if admitting { "admit" } else { "settle" };
 +        let begin = trace_start();
 +        let db = self.traced_lock(op, begin)?;
 +        let acquired = begin.map(|t| {
@@ -145,7 +150,7 @@
          let Some(json) = json else { return Ok(()); };
          let cp: Checkpoint = serde_json::from_str(&json)
              .map_err(|e| GatewayError::StateError(format!("Invalid quota checkpoint: {e}")))?;
-@@ -115,6 +205,100 @@
+@@ -115,6 +209,100 @@
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -204,8 +209,8 @@
 +            assert!(matches!(journal.save("test-only-provider-identity",&k,17,true),Err(GatewayError::Database(..))));
 +            journal.db.lock().execute_batch(QUOTA_SCHEMA).unwrap();
 +            journal.save("test-only-provider-identity",&k,17,true).unwrap();
-+            journal.save("test-only-provider-identity",&k,0,false).unwrap();
-+            journal.save("test-only-provider-identity",&k,0,false).unwrap();
++            journal.save_at("test-only-provider-identity",&k,0,false,"book_reserved_usage").unwrap();
++            journal.save_at("test-only-provider-identity",&k,0,false,"release_lease").unwrap();
 +            journal.restore("test-only-provider-identity",&mut k,0).unwrap();
 +        });
 +        let raw=String::from_utf8(sink.0.lock().clone()).unwrap();
@@ -224,9 +229,9 @@
 +        assert_eq!(fields[2]["outcome"],"sqlite_other");
 +        assert_eq!(fields[2]["retried"],false);
 +        assert_eq!(fields[3]["op"],"admit");
-+        assert_eq!(fields[4]["op"],"settle");
++        assert_eq!(fields[4]["op"],"book_reserved_usage");
 +        assert_eq!(fields[4]["changed"],1);
-+        assert_eq!(fields[5]["op"],"settle");
++        assert_eq!(fields[5]["op"],"release_lease");
 +        assert_eq!(fields[5]["changed"],0);
 +        assert_eq!(fields[6]["op"],"restore");
 +        for v in &fields[1..] {
@@ -246,3 +251,73 @@
      // Run only when spawned by the parent test. A live reservation remains
      // in memory until the parent force-terminates this test process.
      #[test]
+--- a/src/keyhub/pool.rs
++++ b/src/keyhub/pool.rs
+@@ -104,10 +104,10 @@
+         k.rpm_limit.is_some() || k.rpd_limit.is_some() || k.tpm_limit.is_some() || k.tpd_limit.is_some()
+     }
+ 
+-    fn checkpoint(&self, k: &KeyState, pending: u64, admitting: bool) -> bool {
++    fn checkpoint(&self, k: &KeyState, pending: u64, admitting: bool, source: &'static str) -> bool {
+         if admitting && Self::known_cap(k) && self.recovery_failed.load(Ordering::Relaxed) { return false; }
+         if let Some(journal) = &self.journal {
+-            if let Err(error) = journal.save(&self.provider_name, k, pending, admitting) {
++            if let Err(error) = journal.save_at(&self.provider_name, k, pending, admitting, source) {
+                 tracing::error!(provider = %self.provider_name, key_id = %key_fingerprint(&k.key),
+                     stage = "quota_checkpoint_error", admitting, error = %error, "Quota checkpoint write failed");
+                 return !admitting || !Self::known_cap(k);
+@@ -500,7 +500,7 @@
+                 k.tpm_completion_count = k.tpm_completion_count.saturating_add(c);
+                 k.tpd_completion_count = k.tpd_completion_count.saturating_add(c);
+             }
+-            self.checkpoint(k, self.pending_tokens_for_key_id(&key_fingerprint(key)), false);
++            self.checkpoint(k, self.pending_tokens_for_key_id(&key_fingerprint(key)), false, "book_unreserved_usage");
+         }
+ 
+         // Any success resets provider-level failure tracking
+@@ -527,7 +527,7 @@
+             return false;
+         }
+         let pending = self.pending_tokens_for_key_id(&key_fingerprint(key));
+-        if !self.checkpoint(k, pending, true) { return false; }
++        if !self.checkpoint(k, pending, true, "admit_legacy") { return false; }
+         if k.status == KeyStatus::Probing {
+             k.status = KeyStatus::Cooldown;
+             k.cooldown_until = Some(now.saturating_add(self.routing.transient_key_cooldown_seconds));
+@@ -587,7 +587,7 @@
+             return None;
+         }
+         if outstanding.checked_add(estimate).is_none() { return None; }
+-        if !self.checkpoint(k, projected, true) { return None; }
++        if !self.checkpoint(k, projected, true, "admit") { return None; }
+         pending.fetch_add(estimate, Ordering::AcqRel);
+         reservations.insert(key_id, std::sync::Arc::downgrade(&pending));
+         k.rpm_count = k.rpm_count.saturating_add(1);
+@@ -621,7 +621,8 @@
+                     stage = "uncertain_quota_hold", "Dispatch ended before token settlement");
+             }
+             if let Some(journal) = journal
+-                && let Err(error) = journal.save(&provider, key, pending.load(Ordering::Acquire), false)
++                && let Err(error) = journal.save_at(&provider, key, pending.load(Ordering::Acquire), false,
++                    if uncertain {"release_lease_uncertain"} else {"release_lease"})
+             {
+                 tracing::error!(provider, key_id = %id, stage = "quota_checkpoint_error", error = %error,
+                     "Settlement checkpoint failed; previous durable checkpoint retained");
+@@ -752,7 +753,7 @@
+                 k.tpm_completion_count = k.tpm_completion_count.saturating_add(c);
+                 k.tpd_completion_count = k.tpd_completion_count.saturating_add(c);
+             }
+-            self.checkpoint(k, self.pending_tokens_for_key_id(&key_fingerprint(key)), false);
++            self.checkpoint(k, self.pending_tokens_for_key_id(&key_fingerprint(key)), false, "book_reserved_usage");
+         }
+ 
+         if self.provider_cooldown_until.load(Ordering::Relaxed) <= now {
+@@ -787,7 +788,7 @@
+                 k.tpm_completion_count = k.tpm_completion_count.saturating_add(c);
+                 k.tpd_completion_count = k.tpd_completion_count.saturating_add(c);
+             }
+-            self.checkpoint(k, self.pending_tokens_for_key_id(&key_fingerprint(key)), false);
++            self.checkpoint(k, self.pending_tokens_for_key_id(&key_fingerprint(key)), false, "book_late_usage");
+         }
+     }
+ 

@@ -37,12 +37,15 @@ def summarize_intervals(log):
 
 exe = Path(sys.argv[1]).resolve(strict=True)
 fixture = Path(__file__).with_name("soak_fixture.py")
+load_kind = sys.argv[2] if len(sys.argv)>2 else "clean"
+assert load_kind in ("clean","mixed")
+stream_args = ["--no-truncation"] if load_kind == "clean" else []
 status = []
 for mode in ("off", "on"):
-    print(f"::group::Windows clean four-profile comparison, diagnostic {mode}",flush=True)
+    print(f"::group::Windows {load_kind} four-profile comparison, diagnostic {mode}",flush=True)
     try:
         p = subprocess.run([sys.executable, str(fixture), str(exe), "--rounds", "120",
-            "--no-truncation"], env={**os.environ,"HARBOR_WINDOW_DIAGNOSTICS":mode},
+            *stream_args], env={**os.environ,"HARBOR_WINDOW_DIAGNOSTICS":mode},
             capture_output=True, timeout=175, encoding="utf-8",errors="replace")
         print(p.stdout[-120_000:],end="")
         print(p.stderr[-180_000:],end="")
