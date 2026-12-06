@@ -20,13 +20,13 @@ from urllib.error import HTTPError, URLError
 delta = b'data: {"choices":[{"index":0,"delta":{"content":"backup response"}}]}\n\n'
 end = b'data: {"choices":[{"index":0,"finish_reason":"stop","delta":{}}]}\n\ndata: [DONE]\n\n'
 
-def case(exe, cap, same_pool_model=False, second_pool=False, rpm_limit=100, adaptive=False, burst=False, rounds=120):
+def case(exe, cap, same_pool_model=False, second_pool=False, rpm_limit=100, adaptive=False, burst=False, rounds=120, inject=True):
     hits, requests = [], []
     assert adaptive and second_pool and cap==2 and burst
     # A deterministic partial stream every fifth batch, one agent only.
     def truncated(name):
         agent, sep, seq = name.partition(":")
-        return agent == "reviewer-c" and bool(sep) and int(seq) % 5 == 0
+        return inject and agent == "reviewer-c" and bool(sep) and int(seq) % 5 == 0
     active = Counter()
     peaks = Counter()
     combined_peak = 0
@@ -216,7 +216,7 @@ providers:
                     assert samples[-1]["Threads"]<=samples[0]["Threads"]+2,samples
                 assert client("follow-up")==("follow-up",200,True)
                 failing=sum(truncated(a) for a,_,_ in hits)
-                assert failing==rounds//5,(failing,rounds)
+                assert failing==(rounds//5 if inject else 0),(failing,rounds)
                 print(json.dumps(dict(rounds=rounds,seconds=elapsed,peak=combined_peak,exact_dispatches=rounds*4,normal=rounds*4-failing,truncated=failing,idle=idle_after,followup=True)),flush=True)
             except BaseException:
                 log.flush()
@@ -235,6 +235,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Isolated four-Agent mock SSE continuity and accounting check")
     parser.add_argument("executable", type=Path)
     parser.add_argument("--rounds", type=int, default=120, choices=(20, 120, 450))
+    parser.add_argument("--no-truncation", action="store_true")
     args = parser.parse_args()
     case(args.executable.resolve(), 2, second_pool=True, adaptive=True, burst=True,
-         rpm_limit=500, rounds=args.rounds)
+         rpm_limit=500, rounds=args.rounds, inject=not args.no_truncation)

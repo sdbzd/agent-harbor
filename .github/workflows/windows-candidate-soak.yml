@@ -10,6 +10,10 @@ jobs:
     if: github.event.pull_request.number == 10 && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: windows-latest
     timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        stream: [clean, mixed]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,8 +49,13 @@ jobs:
         shell: pwsh
         env:
           NO_PROXY: 127.0.0.1
+          SOAK_MODE: ${{ matrix.stream }}
         run: |
           $ErrorActionPreference = "Stop"
           $exe = Join-Path $env:RUNNER_TEMP 'gateway-ci109-windows/target/release/free-agent-gateway.exe'
-          python -u scripts/soak_mock_stream.py $exe --rounds 120
+          if ($env:SOAK_MODE -eq 'clean') {
+              python -u scripts/soak_mock_stream.py $exe --rounds 120 --no-truncation
+          } else {
+              python -u scripts/soak_mock_stream.py $exe --rounds 120
+          }
           if ($LASTEXITCODE -ne 0) { throw "Candidate soak failed" }
