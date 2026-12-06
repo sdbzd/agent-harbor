@@ -14,6 +14,19 @@ use super::{compat::{request_id,json_response},protocol_route};
 
 fn flow()->IdentityFlow { IdentityFlow::new(IdNamespace::with_bytes(*uuid::Uuid::new_v4().as_bytes())) }
 fn invalid(msg:&str)->GatewayError{GatewayError::InvalidRequest(msg.into())}
+/// Adapt the codec's output, not the public Chat schema or incoming Responses wire.
+fn normalize_tool_call_history(chat: &mut Value) {
+    let Some(messages)=chat.get_mut("messages").and_then(Value::as_array_mut) else { return; };
+    for message in messages {
+        let Some(obj)=message.as_object_mut() else { continue; };
+        if obj.get("role").and_then(Value::as_str)==Some("assistant")
+            && !obj.contains_key("content")
+            && obj.get("tool_calls").and_then(Value::as_array).is_some_and(|calls| !calls.is_empty())
+        {
+            obj.insert("content".into(), Value::Null);
+        }
+    }
+}
 fn prepare(mut body:Value,id:&str)->Result<(ChatCompletionRequest,ResponsesResponseContext),GatewayError>{
     let Some(obj)=body.as_object_mut() else{return Err(invalid("Responses body must be an object"));};
     let model=obj.get("model").and_then(Value::as_str).filter(|s|!s.is_empty()).ok_or_else(||invalid("Responses model required"))?.to_owned();
@@ -55,7 +68,11 @@ fn prepare(mut body:Value,id:&str)->Result<(ChatCompletionRequest,ResponsesRespo
     for d in &converted.report.diagnostics {
         tracing::debug!(request_id=%id,kind=?d.kind,"Responses conversion diagnostic");
     }
-    let mut chat:ChatCompletionRequest=serde_json::from_value(serde_json::to_value(converted.value).map_err(|_|invalid("Responses serialization failed"))?)
+    let mut converted_chat=serde_json::to_value(converted.value).map_err(|_|invalid("Responses serialization failed"))?;
+    // GProxy's assistant tool-call history legitimately omits content.
+    // Harbor's ChatMessage requires the field: bridge only this missing field.
+    normalize_tool_call_history(&mut converted_chat);
+    let mut chat:ChatCompletionRequest=serde_json::from_value(converted_chat)
         .map_err(|_|invalid("Invalid converted Chat request"))?;
     chat.extra.remove("store");
     // The provider layer controls stream_options and vendor-specific parameter stripping.
@@ -126,6 +143,57 @@ fn relay(mut upstream:StreamResponse,id:&str,mut codec:ChatToResponsesStream,kee
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn normalize_only_missing_assistant_tool_content() {
+        let call=json!({"id":"call_fixture","type":"function","function":{"name":"lookup","arguments":"{}"}});
+        let mut value=json!({"messages":[
+            {"role":"assistant","tool_calls":[call.clone()]},
+            {"role":"assistant","tool_calls":[call.clone()],"content":""},
+            {"role":"assistant","tool_calls":[call.clone()],"content":null},
+            {"role":"assistant","tool_calls":[call.clone()],"content":[{"type":"text","text":"keep"}]},
+            {"role":"assistant","tool_calls":[]},
+            {"role":"assistant","tool_calls":null},
+            {"role":"assistant","tool_calls":{}},
+            {"role":"assistant"},
+            {"role":"user","tool_calls":[call.clone()]},
+            {"role":"tool","tool_call_id":"call_fixture","content":"result"}
+        ]});
+        let mut expected=value.clone();
+        expected["messages"][0]["content"]=Value::Null;
+        normalize_tool_call_history(&mut value);
+        assert_eq!(value,expected);
+        normalize_tool_call_history(&mut value);
+        assert_eq!(value,expected);
+        // Original Chat deserialization still rejects omitted content.
+        assert!(serde_json::from_value::<crate::models::ChatMessage>(json!({
+            "role":"assistant","tool_calls":[call]
+        })).is_err());
+    }
+    #[test]
+    fn stateless_tool_history_prepares_in_both_modes() {
+        for custom in [false,true] {
+            for stream in [false,true] {
+                let (tool,call,output)=if custom {
+                    (json!({"type":"custom","name":"edit","format":{"type":"text"}}),
+                     json!({"type":"custom_tool_call","call_id":"call_fixture","name":"edit","input":"fixture"}),
+                     json!({"type":"custom_tool_call_output","call_id":"call_fixture","output":"result"}))
+                } else {
+                    (json!({"type":"function","name":"lookup","parameters":{"type":"object","properties":{}},"strict":false}),
+                     json!({"type":"function_call","call_id":"call_fixture","name":"lookup","arguments":"{}"}),
+                     json!({"type":"function_call_output","call_id":"call_fixture","output":"result"}))
+                };
+                let (req,_)=prepare(json!({"model":"test","stream":stream,"store":false,"tools":[tool],
+                    "input":[{"role":"user","content":[{"type":"input_text","text":"fixture"}]},call,output]}),"test").unwrap();
+                assert_eq!(req.stream,Some(stream));
+                assert_eq!(req.messages.iter().map(|m|m.role.as_str()).collect::<Vec<_>>(),vec!["user","assistant","tool"]);
+                assert!(req.messages[1].content.is_null());
+                let calls=req.messages[1].tool_calls.as_ref().unwrap().as_array().unwrap();
+                assert_eq!(calls.len(),1);
+                assert_eq!(calls[0]["id"].as_str(),req.messages[2].tool_call_id.as_deref());
+                assert_eq!(req.messages[2].content,"result");
+            }
+        }
+    }
     #[test]fn codex_custom_tool_is_lowered(){
         let (req,_)=prepare(json!({"model":"test","input":"hello","stream":true,"store":false,"tools":[{"type":"custom","name":"apply_patch","description":"patch","format":{"type":"text"}}]}),"test").unwrap();
         assert_eq!(req.stream,Some(true));

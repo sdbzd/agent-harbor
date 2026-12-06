@@ -27,15 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # Temporary dependency integration step: resolve the new pinned codec.
-      # Upload the resolved lock for review and commit before release.
-      - run: cargo check --all-targets
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: resolved-lock-${{ matrix.os }}
-          path: Cargo.lock
-          if-no-files-found: error
+      - run: cargo check --locked --all-targets
       - run: cargo test --locked --all-targets
       - id: release_build
         run: cargo build --locked --release
@@ -53,7 +45,7 @@ jobs:
           exe=target/release/free-agent-gateway
           if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
           failed=0
-          for suite in smoke.py smoke_protocols.py smoke_stream.py smoke_reload.py; do
+          for suite in smoke.py smoke_protocols.py smoke_responses_stateless.py smoke_stream.py smoke_reload.py; do
             echo "::group::$suite"
             if ! python "scripts/$suite" "$exe"; then failed=1; fi
             echo "::endgroup::"
