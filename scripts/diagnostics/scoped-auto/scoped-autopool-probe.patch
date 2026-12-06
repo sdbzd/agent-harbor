@@ -1,0 +1,178 @@
+--- a/src/keyhub/hub.rs
++++ b/src/keyhub/hub.rs
+@@ -618,12 +618,13 @@
+         &self,
+         allow_paid: bool,
+     ) -> Vec<(String, Vec<RouteKeyCandidate>)> {
+-        self.routing_candidate_infos_inner(allow_paid, false)
++        self.routing_candidate_infos_inner(allow_paid, false, &|_| true)
+     }
+ 
+-    fn routing_candidate_infos_inner(&self, allow_paid: bool, preview: bool) -> Vec<(String, Vec<RouteKeyCandidate>)> {
++    fn routing_candidate_infos_inner(&self, allow_paid: bool, preview: bool, include: &dyn Fn(&str)->bool) -> Vec<(String, Vec<RouteKeyCandidate>)> {
+         self.pools
+             .iter()
++            .filter(|entry| include(entry.key()))
+             .map(|entry| {
+                 let provider_name = entry.key().clone();
+                 let pool = entry.value();
+@@ -691,15 +692,19 @@
+         &self,
+         allow_paid: bool,
+     ) -> Vec<(String, Vec<RouteKeyCandidate>)> {
+-        self.routing_candidate_infos_with_order(allow_paid, false)
++        self.routing_candidate_infos_with_order(allow_paid, false, &|_| true)
+     }
+ 
+-    pub(crate) fn routing_candidate_infos_preview(&self, allow_paid: bool) -> Vec<(String, Vec<RouteKeyCandidate>)> {
+-        self.routing_candidate_infos_with_order(allow_paid, true)
++    /// Apply the already-resolved provider scope before inspecting any pool.
++    /// Keep each included provider's existing inventory, recovery, and sorting behavior.
++    pub(crate) fn routing_candidate_infos_scoped(
++        &self, allow_paid: bool, preview: bool, include: impl Fn(&str) -> bool,
++    ) -> Vec<(String, Vec<RouteKeyCandidate>)> {
++        self.routing_candidate_infos_with_order(allow_paid, preview, &include)
+     }
+ 
+-    fn routing_candidate_infos_with_order(&self, allow_paid: bool, preview: bool) -> Vec<(String, Vec<RouteKeyCandidate>)> {
+-        let mut infos = self.routing_candidate_infos_inner(allow_paid, preview);
++    fn routing_candidate_infos_with_order(&self, allow_paid: bool, preview: bool, include: &dyn Fn(&str)->bool) -> Vec<(String, Vec<RouteKeyCandidate>)> {
++        let mut infos = self.routing_candidate_infos_inner(allow_paid, preview, include);
+         for (provider_name, keys) in infos.iter_mut() {
+             match self.routing.read().strategy {
+                 RoutingStrategy::LeastRate | RoutingStrategy::LoadBalance => {
+@@ -1635,3 +1640,98 @@
+         assert_eq!(state.quota_constraints.tpm.official, Some(300));
+     }
+ }
++
++#[cfg(test)]
++mod scope_probe {
++    use super::*;
++    use std::time::Duration;
++    fn hub() -> KeyHub {
++        let h=KeyHub::new(RoutingConfig{strategy:RoutingStrategy::RoundRobin,..Default::default()});
++        for p in ["a","b"] {
++            let keys = [("0","free"),("1","free"),("paid","paid"),("unknown","unknown")].map(|(id,tier)| {
++                serde_yaml::from_str::<KeyConfig>(&format!("value: {p}-{id}\ntier: {tier}\n")).unwrap()
++            });
++            h.register_provider(p,keys.into());
++        }
++        h
++    }
++
++    #[test]
++    fn provider_scope_skips_excluded_pool_lock_but_not_the_allowed_lock() {
++        #[derive(Clone,Copy,Debug)]
++        enum Policy { StockThenFilter, OnlyA, OnlyB, ExplicitEmpty }
++        for preview in [false,true] {
++            for (policy, waits) in [(Policy::StockThenFilter,true),(Policy::OnlyA,false),(Policy::OnlyB,true),(Policy::ExplicitEmpty,false)] {
++                let h=hub();
++                let unrelated=h.pools.get("b").unwrap().keys.clone();
++                let gate=unrelated.write();
++                let (in_tx,in_rx)=std::sync::mpsc::channel();
++                let (out_tx,out_rx)=std::sync::mpsc::channel();
++                std::thread::scope(|s| {
++                    let worker=s.spawn(|| {
++                        in_tx.send(()).unwrap();
++                        let infos=match policy {
++                            Policy::StockThenFilter=>h.routing_candidate_infos_with_order(false,preview,&|_|true).into_iter()
++                                .filter(|(p,_)|p=="a").collect(),
++                            Policy::OnlyA=>h.routing_candidate_infos_scoped(false,preview,|p|p=="a"),
++                            Policy::OnlyB=>h.routing_candidate_infos_scoped(false,preview,|p|p=="b"),
++                            Policy::ExplicitEmpty=>h.routing_candidate_infos_scoped(false,preview,|_|false),
++                        };
++                        out_tx.send(infos).unwrap();
++                    });
++                    let started=in_rx.recv_timeout(Duration::from_secs(2));
++                    let early=out_rx.recv_timeout(if waits {Duration::from_millis(180)} else {Duration::from_secs(1)});
++                    drop(gate);
++                    let did_wait=early.is_err();
++                    let result=early.or_else(|_|out_rx.recv_timeout(Duration::from_secs(2)));
++                    worker.join().unwrap();
++                    started.unwrap();
++                    let result=result.unwrap();
++                    assert_eq!(did_wait,waits,"{policy:?} preview={preview}");
++                    let names=result.iter().map(|(name,_)| name.as_str()).collect::<Vec<_>>();
++                    assert_eq!(names,match policy {Policy::OnlyB=>vec!["b"], Policy::ExplicitEmpty=>vec![], _=>vec!["a"]});
++                    eprintln!("scope {policy:?} preview={preview} blocked-by-B={did_wait} matching={names:?}");
++                });
++            }
++        }
++    }
++
++    #[test]
++    fn provider_scope_leaves_excluded_cooldown_for_its_next_live_use() {
++        let h=hub();
++        let elapsed=chrono::Utc::now().timestamp() as u64-1;
++        let active=elapsed.saturating_add(120);
++        {
++            let a=h.pools.get("a").unwrap();
++            a.provider_cooldown_until.store(elapsed,Ordering::Relaxed);
++            a.provider_fail_count.store(3,Ordering::Relaxed);
++            let b=h.pools.get("b").unwrap();
++            b.provider_cooldown_until.store(active,Ordering::Relaxed);
++        }
++        let state=||{
++            let a=h.pools.get("a").unwrap();
++            (a.provider_cooldown_until.load(Ordering::Relaxed),a.provider_fail_count.load(Ordering::Relaxed))
++        };
++        assert!(h.routing_candidate_infos_scoped(false,false,|p|p=="b")[0].1.is_empty());
++        assert_eq!(state(),(elapsed,3));
++        assert_eq!(h.routing_candidate_infos_scoped(false,true,|p|p=="a")[0].1.len(),2);
++        assert_eq!(state(),(elapsed,3));
++        assert_eq!(h.routing_candidate_infos_scoped(false,false,|p|p=="a")[0].1.len(),2);
++        assert_eq!(state(),(0,0));
++        assert_eq!(h.pools.get("b").unwrap().provider_cooldown_until.load(Ordering::Relaxed),active);
++    }
++
++    #[test]
++    fn provider_scope_preserves_allowed_round_robin_without_advancing_other_pools() {
++        let h=hub();
++        let head=|provider,preview|h.routing_candidate_infos_scoped(false,preview,|p| p==provider)[0].1[0].key.clone();
++        assert_eq!(head("b",false),"b-0");
++        assert_eq!(head("a",true),"a-0");
++        assert_eq!(head("a",false),"a-0");
++        assert_eq!(head("b",false),"b-1");
++        assert_eq!(head("a",false),"a-1");
++        let all=h.routing_candidate_infos_ordered(false);
++        assert_eq!(all.len(),2);
++        assert!(all.iter().all(|(_,keys)|keys.len()==2 && keys.iter().all(|key|key.tier==KeyTier::Free)));
++    }
++}
+--- a/src/adaptive/selection.rs
++++ b/src/adaptive/selection.rs
+@@ -357,9 +357,9 @@
+     let mut candidates = Vec::new();
+     let mut metadata_cache = std::collections::HashMap::new();
+ 
+-    let key_infos = if diagnostic {
+-        state.keyhub.routing_candidate_infos_preview(constraints.allow_paid)
+-    } else { state.keyhub.routing_candidate_infos_ordered(constraints.allow_paid) };
++    let key_infos = state.keyhub.routing_candidate_infos_scoped(
++        constraints.allow_paid, diagnostic, |provider| provider_allowed(provider, constraints));
++
+     for (provider, keys) in key_infos {
+         if !provider_allowed(&provider, constraints) {
+             continue;
+@@ -704,3 +704,20 @@
+         assert!(!c.group_allows_model("p","n")); assert!(!c.group_allows_model("q","m"));
+     }
+ }
++
++
++#[cfg(test)]
++mod scope_resolution_probe {
++    use super::*;
++    #[test]
++    fn provider_scope_does_not_treat_explicit_empty_as_unrestricted() {
++        let mut s = RouteConstraints::default();
++        assert!(provider_allowed("a",&s) && provider_allowed("b",&s));
++        s.provider_group=Some(Vec::new());
++        assert!(!provider_allowed("a",&s) && !provider_allowed("b",&s));
++        s.provider_group=Some(vec!["a".into()]);
++        assert!(provider_allowed("a",&s) && !provider_allowed("b",&s));
++        s.provider=Some("b".into());
++        assert!(!provider_allowed("a",&s) && !provider_allowed("b",&s));
++    }
++}
