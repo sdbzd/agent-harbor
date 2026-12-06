@@ -1,0 +1,52 @@
+name: Harbor Windows candidate soak
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  artifact-soak:
+    if: github.event.pull_request.number == 10 && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify and extract exact CI candidate
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $artifact = Join-Path $env:RUNNER_TEMP 'gateway-ci109-windows.zip'
+          $directory = Join-Path $env:RUNNER_TEMP 'gateway-ci109-windows'
+          $endpoint = 'https://api.github.com/repos/sdbzd/agent-harbor/actions/artifacts/16000740982/zip'
+          curl.exe -fsSL --proto '=https' --proto-redir '=https' --max-time 90 -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $env:GH_TOKEN" -H "X-GitHub-Api-Version: 2022-11-28" -o $artifact $endpoint
+          if ($LASTEXITCODE -ne 0) { throw "Actions artifact download failed" }
+          if ((Get-FileHash $artifact -Algorithm SHA256).Hash -ne 'D82A9126306A853C6B70D14D52ECC7E83CA5BC744289D5B145C368613AC2E73D') {
+              throw "CI #109 Windows zip digest mismatch"
+          }
+          Expand-Archive -LiteralPath $artifact -DestinationPath $directory
+          $exe = Join-Path $directory 'target/release/free-agent-gateway.exe'
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne '2DAA14F3BAE4ABBDCACFFDEC3AD613C9B1DBE3847EBE7948CDD7D5DD4AA2464B') {
+              throw "CI #109 Windows executable digest mismatch"
+          }
+          $version = & $exe --version
+          if (($LASTEXITCODE -ne 0) -or ($version -notmatch 'd6b4c5afeb10aec28f0eafcc84e5d304c54958bf')) {
+              throw "Unexpected candidate binary version: $version"
+          }
+          $version
+      - name: Run isolated four-Agent mock SSE soak
+        shell: pwsh
+        env:
+          NO_PROXY: 127.0.0.1
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = Join-Path $env:RUNNER_TEMP 'gateway-ci109-windows/target/release/free-agent-gateway.exe'
+          python -u scripts/soak_mock_stream.py $exe --rounds 120
+          if ($LASTEXITCODE -ne 0) { throw "Candidate soak failed" }
