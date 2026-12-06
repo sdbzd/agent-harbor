@@ -1,6 +1,6 @@
 """Live Gateway concurrency tests with loopback upstreams and bounded waits."""
 from concurrent.futures import ThreadPoolExecutor
-from collections import Counter
+from collections import Counter, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import argparse
 import contextlib
@@ -161,7 +161,7 @@ providers:
             with accepted:
                 requests.append(result); accepted.notify_all()
             return result
-        with (root/"gateway.log").open("w+") as log:
+        with (root/"gateway.log").open("w+", encoding="utf-8", errors="replace") as log:
             proc=subprocess.Popen([str(exe)],cwd=root,stdout=log,stderr=subprocess.STDOUT,
                 env={**{k:os.environ[k] for k in ("PATH","SystemRoot","WINDIR","TEMP","TMP") if k in os.environ},
                      "RUST_LOG":"info","NO_PROXY":"127.0.0.1"})
@@ -191,7 +191,11 @@ providers:
                         t=time.monotonic()
                         results=[f.result(timeout=4) for f in [executor.submit(client,f"{a}:{n:03d}") for a in agents]]
                         if any(status != 200 for _,status,_ in results):
-                            print(json.dumps(dict(round=n, failed=results, quota=checkpoint())),flush=True)
+                            try:
+                                quota=checkpoint()
+                            except sqlite3.Error as e:
+                                quota={"checkpoint_error": str(e)}
+                            print(json.dumps(dict(round=n, failed=results, quota=quota, received=hits[-12:], active=dict(active))),flush=True)
                         assert sorted(results)==sorted((f"{a}:{n:03d}",200,True) for a in agents),results
                         assert {a for a,k,_ in hits[-4:]}=={f"{a}:{n:03d}" for a in agents},hits[-5:]
                         assert all(k==("backup" if a.split(":")[0] in ("reviewer-a","reviewer-c") else "alternate") for a,k,_ in hits[-4:]),hits[-4:]
@@ -215,7 +219,11 @@ providers:
                 assert failing==rounds//5,(failing,rounds)
                 print(json.dumps(dict(rounds=rounds,seconds=elapsed,peak=combined_peak,exact_dispatches=rounds*4,normal=rounds*4-failing,truncated=failing,idle=idle_after,followup=True)),flush=True)
             except BaseException:
-                log.flush();log.seek(0);print(log.read(),file=sys.stderr);raise
+                log.flush()
+                log.seek(0)
+                for line in deque(log, maxlen=220):
+                    print(line.rstrip(), file=sys.stderr)
+                raise
             finally:
                 release.set()
                 proc.terminate()
