@@ -151,7 +151,7 @@ providers:
             with accepted:
                 requests.append(result); accepted.notify_all()
             return result
-        with (root/"gateway.log").open("w+") as log:
+        with (root/"gateway.log").open("w+", encoding="utf-8") as log:
             proc=subprocess.Popen([str(exe)],cwd=root,stdout=log,stderr=subprocess.STDOUT,
                 env={**{k:os.environ[k] for k in ("PATH","SystemRoot","WINDIR","TEMP","TMP") if k in os.environ},
                      "RUST_LOG":"info","NO_PROXY":"127.0.0.1"})
