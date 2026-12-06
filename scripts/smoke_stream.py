@@ -16,6 +16,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from smoke_cancel import run as verify_client_cancel
+from smoke_multi_agent import run as verify_multi_agent
 
 exe = Path(sys.argv[1]).resolve()
 
@@ -305,3 +306,4 @@ providers:
                 upstream.shutdown()
 
 verify_client_cancel(exe)
+verify_multi_agent(exe)
