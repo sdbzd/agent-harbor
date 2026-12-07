@@ -15,6 +15,9 @@ use super::types::*;
 /// KeyHub: manages key pools for all providers.
 pub struct KeyHub {
     pools: DashMap<String, KeyPool>,
+    // Durable API switches, separate from YAML and provider health. The map
+    // also retains intent while a configured provider is temporarily offline.
+    operator_switches: parking_lot::RwLock<std::collections::HashMap<String, Vec<String>>>,
     routing: parking_lot::RwLock<RoutingConfig>,
     journal: Option<std::sync::Arc<super::QuotaJournal>>,
 }
@@ -24,6 +27,7 @@ impl KeyHub {
     pub fn new(routing: RoutingConfig) -> Self {
         Self {
             pools: DashMap::new(),
+            operator_switches: Default::default(),
             routing: parking_lot::RwLock::new(routing),
             journal: None,
         }
@@ -48,6 +52,8 @@ impl KeyHub {
         let key_count = keys.len();
         let mut pool = KeyPool::new(provider_name, keys, self.routing.read().clone());
         pool.attach_quota_journal(self.journal.clone());
+        let switches = self.operator_switches.read();
+        apply_operator_switches(&pool, switches.get(provider_name));
         self.pools.insert(provider_name.to_string(), pool);
         tracing::info!(provider = %provider_name, keys_count = key_count, "Registered provider keys");
     }
@@ -93,11 +99,14 @@ impl KeyHub {
     /// Update a provider's keys while preserving state for existing keys.
     /// Used by hot reload when keys change but provider remains.
     pub fn update_provider_keys(&self, provider_name: &str, keys: Vec<KeyConfig>) {
+        let switches = self.operator_switches.read();
         if let Some(pool) = self.pools.get(provider_name) {
             pool.update_keys(keys.clone());
+            apply_operator_switches(&pool, switches.get(provider_name));
             tracing::info!(provider = %provider_name, keys_count = keys.len(), "Updated provider keys (preserved state)");
         } else {
-            // Provider doesn't exist yet, register it
+            // Register takes its own switch read lock; never nest it.
+            drop(switches);
             self.register_provider(provider_name, keys);
         }
     }
@@ -382,7 +391,7 @@ impl KeyHub {
                     .keys
                     .read()
                     .iter()
-                    .filter(|k| k.status == crate::models::KeyStatus::Probing && k.tier == crate::config::KeyTier::Free)
+                    .filter(|k| k.effective_status() == crate::models::KeyStatus::Probing && k.tier == crate::config::KeyTier::Free)
                     .map(|k| k.key.clone())
                     .collect();
                 (entry.key().clone(), keys)
@@ -604,10 +613,18 @@ impl KeyHub {
 
     /// Get a snapshot of all key pools.
     pub fn snapshot(&self) -> Vec<(String, Vec<KeyState>)> {
+        self.snapshot_inner(false)
+    }
+
+    pub(crate) fn health_snapshot(&self) -> Vec<(String, Vec<KeyState>)> {
+        self.snapshot_inner(true)
+    }
+
+    fn snapshot_inner(&self, preserve_health: bool) -> Vec<(String, Vec<KeyState>)> {
         self.pools
             .iter()
             .map(|entry| {
-                let (name, pool) = (entry.key().clone(), entry.value().snapshot());
+                let (name, pool) = (entry.key().clone(), entry.value().masked_snapshot(preserve_health));
                 (name, pool)
             })
             .collect()
@@ -779,7 +796,7 @@ impl KeyHub {
         // A key cannot recover before BOTH cooldowns have elapsed.
         // Paid/disabled credentials must never determine free capacity.
         keys.iter()
-            .filter(|k| k.tier == KeyTier::Free && k.status != KeyStatus::Disabled)
+            .filter(|k| k.tier == KeyTier::Free && k.effective_status() != KeyStatus::Disabled)
             .filter_map(|k| {
                 let until = k.cooldown_until.unwrap_or(0).max(pcb);
                 (until > now).then(|| until - now)
@@ -794,7 +811,7 @@ impl KeyHub {
         let now = chrono::Utc::now().timestamp() as u64;
         let keys = pool.keys.read();
         let key = keys.iter().find(|k| k.key == api_key)?;
-        if key.status == KeyStatus::Disabled { return None; }
+        if key.effective_status() == KeyStatus::Disabled { return None; }
         let until = key.cooldown_until.unwrap_or(0)
             .max(pool.provider_cooldown_until.load(Ordering::Relaxed));
         (until > now).then(|| until - now)
@@ -823,14 +840,14 @@ impl KeyHub {
                 let mut paid_or_unknown = 0usize;
 
                 for key in keys.iter() {
-                    if key.status == KeyStatus::Available && !key.is_rate_limited(now) {
+                    if key.effective_status() == KeyStatus::Available && !key.is_rate_limited(now) {
                         available += 1;
                     }
                     if key.tier != KeyTier::Free {
                         paid_or_unknown += 1;
                         continue;
                     }
-                    match key.status {
+                    match key.effective_status() {
                         KeyStatus::Available if !key.is_rate_limited(now) => free_available += 1,
                         KeyStatus::Available => free_rate_limited += 1,
                         KeyStatus::Probing => free_probing += 1,
@@ -866,7 +883,7 @@ impl KeyHub {
                     key.reset_rate_windows(now);
                 }
                 keys.iter()
-                    .filter(|key| key.status == KeyStatus::Available && !key.is_rate_limited(now))
+                    .filter(|key| key.effective_status() == KeyStatus::Available && !key.is_rate_limited(now))
                     .map(|key| (key.key.clone(), key.tier))
                     .collect()
             })
@@ -885,9 +902,11 @@ impl KeyHub {
                 }
                 keys.iter()
                     .filter(|key| {
-                        (key.status == KeyStatus::Available && !key.is_rate_limited(now))
+                        !key.admission_disabled() && (
+                            (key.status == KeyStatus::Available && !key.is_rate_limited(now))
                             || key.status == KeyStatus::Disabled
                             || key.status == KeyStatus::Probing
+                        )
                     })
                     .map(|key| (key.key.clone(), key.tier))
                     .collect()
@@ -901,7 +920,7 @@ impl KeyHub {
                     .read()
                     .iter()
                     .find(|state| state.key == key)
-                    .map(|state| state.status)
+                    .map(KeyState::effective_status)
             })
         }
 
@@ -1047,7 +1066,7 @@ impl KeyHub {
             .map(|pool| {
                 let keys = pool.keys.read();
                 keys.iter()
-                    .filter(|k| k.tier == KeyTier::Free && k.status == KeyStatus::RateLimited)
+                    .filter(|k| k.tier == KeyTier::Free && k.effective_status() == KeyStatus::RateLimited)
                     .map(|k| k.key.clone())
                     .collect()
             })
@@ -1196,7 +1215,7 @@ impl KeyHub {
             // 把同渠道备选模型连坐挡掉（serving=[] → 备选 404）。
             let serves = keys.iter().any(|key| {
                 key.tier == KeyTier::Free
-                    && key.status != crate::models::KeyStatus::Disabled
+                    && key.effective_status() != crate::models::KeyStatus::Disabled
                     && key.models.iter().any(|m| m == model)
             });
             if serves {
@@ -1303,29 +1322,39 @@ impl KeyHub {
         None
     }
 
-    /// ㉑ 控制台禁用/启用某把 key（按指纹）。改内存 KeyState.status 并返回
-/// 改后状态；持久化由调用方负责（PersistedState.disabled_keys）。
-pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool) -> Option<KeyState> {
-    let pool = self.pools.get(provider)?;
-    let mut keys = pool.keys.write();
-    for k in keys.iter_mut() {
-        // 按注册时烘焙的 key_id（稳定指纹）匹配——pool 内存里的 key 值可能
-        // 已被 snapshot 掩码，直接对掩码求指纹会错位。
-        if k.key_id == fingerprint {
-            if disabled {
-                k.status = KeyStatus::Disabled;
-                k.availability_reason = Some("operator_disabled".to_string());
-            } else if k.status == KeyStatus::Disabled {
-                k.status = KeyStatus::Available;
-                k.availability_reason = None;
-            }
-            return Some(k.clone());
-        }
+    /// Restore before registering any pools on cold start.
+    pub fn load_operator_switches(&self, switches: std::collections::HashMap<String, Vec<String>>) {
+        *self.operator_switches.write() = switches;
     }
-    None
-}
 
-/// Whether any key anywhere has discovered inventory loaded.
+    pub(crate) fn saved_operator_switches(&self) -> std::collections::HashMap<String, Vec<String>> {
+        self.operator_switches.read().clone()
+    }
+
+    /// Set admission under the same pool lock used to reserve a key. Existing
+    /// leases settle normally, including provider health and quota evidence.
+    pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool) -> Option<KeyState> {
+        let mut switches = self.operator_switches.write();
+        let pool = self.pools.get(provider)?;
+        let mut keys = pool.keys.write();
+        let key = keys.iter_mut().find(|key| key.key_id == fingerprint)?;
+        if disabled && !key.disabled_by_config {
+            let ids = switches.entry(provider.to_string()).or_default();
+            if !ids.iter().any(|id| id == fingerprint) {
+                ids.push(fingerprint.to_string());
+            }
+            key.operator_disabled = true;
+        } else if !key.disabled_by_config {
+            if let Some(ids) = switches.get_mut(provider) {
+                ids.retain(|id| id != fingerprint);
+                if ids.is_empty() { switches.remove(provider); }
+            }
+            key.operator_disabled = false;
+        }
+        Some(key.clone())
+    }
+
+    /// Whether any key anywhere has discovered inventory loaded.
     /// Guards diagnostics from claiming model_not_found before discovery ran.
     pub fn any_inventory_loaded(&self) -> bool {
         self.pools.iter().any(|entry| {
@@ -1457,7 +1486,7 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
             keys.iter()
                 .find(|k| {
                     k.tier == KeyTier::Free
-                        && k.status == KeyStatus::Available
+                        && k.effective_status() == KeyStatus::Available
                         && !k.is_rate_limited(now)
                 })
                 .map(|k| k.key.clone())
@@ -1498,7 +1527,7 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
                         allowlist.is_enabled() && allowlist.permits_on(model, provider_name)
                     };
                     k.tier == KeyTier::Paid
-                        && k.status == KeyStatus::Available
+                        && k.effective_status() == KeyStatus::Available
                         && !k.is_rate_limited(now)
                         && (k.models.iter().any(|candidate| candidate == model)
                             || k.models.is_empty()
@@ -1521,7 +1550,7 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
                     .value()
                     .snapshot()
                     .iter()
-                    .filter(|k| k.tier == KeyTier::Free && k.status == KeyStatus::Available)
+                    .filter(|k| k.tier == KeyTier::Free && k.effective_status() == KeyStatus::Available)
                     .map(|k| k.models.len())
                     .sum();
                 (provider, model_count)
@@ -1548,7 +1577,7 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
             }
             for key in keys.iter().filter(|key| {
                 key.tier == KeyTier::Free
-                    && key.status == KeyStatus::Available
+                    && key.effective_status() == KeyStatus::Available
                     && !key.is_rate_limited(now)
             }) {
                 models.extend(
@@ -1578,7 +1607,7 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
         for (provider, keys) in self.snapshot() {
             for key in keys
                 .into_iter()
-                .filter(|key| key.tier == KeyTier::Free && key.status != KeyStatus::Disabled)
+                .filter(|key| key.tier == KeyTier::Free && key.effective_status() != KeyStatus::Disabled)
             {
                 models.extend(
                     key.models
@@ -1593,6 +1622,56 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
     }
 }
 
+
+fn apply_operator_switches(pool: &KeyPool, ids: Option<&Vec<String>>) {
+    for key in pool.keys.write().iter_mut() {
+        key.operator_disabled = ids.is_some_and(|ids| ids.contains(&key.key_id));
+    }
+}
+
+#[cfg(test)]
+mod operator_switch_tests {
+    use super::*;
+
+    #[test]
+    fn late_unauthorized_response_is_preserved_beneath_disable_switch() {
+        let hub = KeyHub::new(RoutingConfig::default());
+        hub.register_provider("local", vec![KeyConfig::from("one"), KeyConfig::from("two")]);
+        let id = key_fingerprint("one");
+        let old = hub.reserve_key_guard("local", "one").unwrap();
+        hub.set_key_disabled("local", &id, true).unwrap();
+        assert!(hub.reserve_key_guard("local", "one").is_none());
+        assert!(hub.reserve_key_guard("local", "two").is_some());
+        assert!(!hub.model_probe_keys("local").iter().any(|(key, _)| key == "one"));
+        assert_eq!(hub.set_key_disabled("local", &id, true).unwrap().in_flight.load(Ordering::Relaxed), 1);
+        hub.report_failure("local", "one", 401);
+        drop(old);
+        let persisted_status = &hub.health_snapshot()[0].1[0];
+        assert_eq!(persisted_status.availability_reason.as_deref(), Some("auth_failed"));
+        hub.set_key_disabled("local", &id, false).unwrap();
+        assert!(hub.reserve_key_guard("local", "one").is_none());
+        assert!(hub.saved_operator_switches().is_empty());
+        assert_eq!(hub.key_status("local", "one"), Some(KeyStatus::Disabled));
+    }
+
+    #[test]
+    fn yaml_hold_is_independent_from_operator_switches_and_reload() {
+        let hub = KeyHub::new(RoutingConfig::default());
+        let id = key_fingerprint("one");
+        let configured: KeyConfig = serde_yaml::from_str("value: one\ndisabled: true").unwrap();
+        hub.register_provider("local", vec![configured]);
+        assert!(hub.set_key_disabled("local", &id, true).unwrap().admission_disabled());
+        assert!(hub.set_key_disabled("local", &id, false).unwrap().disabled_by_config);
+        assert!(hub.saved_operator_switches().is_empty());
+        assert!(hub.reserve_key_guard("local", "one").is_none());
+        hub.update_provider_keys("local", vec![KeyConfig::from("one")]);
+        assert!(hub.reserve_key_guard("local", "one").is_some());
+        hub.set_key_disabled("local", &id, true).unwrap();
+        hub.remove_provider("local");
+        hub.register_provider("local", vec![KeyConfig::from("one")]);
+        assert!(hub.reserve_key_guard("local", "one").is_none());
+    }
+}
 
 #[cfg(test)]
 mod quota_sync_tests {

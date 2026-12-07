@@ -183,31 +183,7 @@ impl HotReloader {
                 }
             }
         }
-        let file_config = new_config;
-        let mut effective = file_config.clone();
-        // Console-disabled keys may be persisted in state.json rather than
-        // config.yaml. Preserve those switches when reconciling key lists.
-        // A change to a YAML-owned switch remains controlled by the YAML.
-        {
-            let applied = self.applied.lock();
-            for (name, keys) in self.keyhub.snapshot() {
-                let Some(next) = effective.providers.get_mut(&name) else { continue; };
-                for key in keys {
-                    let was_disabled_by_file = applied.get(&name).is_some_and(|provider| {
-                        provider.keys.iter().any(|entry| entry.disabled()
-                            && crate::keyhub::key_fingerprint(entry.value()) == key.key_id)
-                    });
-                    if key.availability_reason.as_deref() == Some("operator_disabled")
-                        && !was_disabled_by_file && !next.disabled_keys.contains(&key.key_id)
-                    {
-                        next.disabled_keys.push(key.key_id);
-                    }
-                }
-            }
-        }
-        effective.apply_disabled_keys();
-        let new_config = &effective;
-        let changes = self.diff(file_config);
+        let changes = self.diff(new_config);
         // Prepare every adapter before any mutation. The caller holds the runtime
         // write lease until config, channel adapters and keys have all been published.
         let mut prepared = HashMap::new();
@@ -254,7 +230,7 @@ impl HotReloader {
             *self.keys_path.lock() = new_keys_path.clone();
             *self.last_keys_mtime.lock() = new_keys_path.as_deref().and_then(current_mtime);
         }
-        *self.applied.lock() = file_config.providers.clone();
+        *self.applied.lock() = new_config.providers.clone();
         self.config.store(Arc::new(new_config.clone()));
         self.reload_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
@@ -510,7 +486,8 @@ mod tests {
         assert!(reloader.keyhub.set_key_disabled("alpha", &id, true).is_some());
         reloader.apply_config(&provider_config("https://new.example.com", &["k-1", "k-2"])).await.unwrap();
         assert_eq!(reloader.keyhub.key_status("alpha", "k-1"), Some(crate::models::KeyStatus::Disabled));
-        assert!(live.load().providers["alpha"].disabled_keys.contains(&id));
+        assert!(!live.load().providers["alpha"].disabled_keys.contains(&id));
+        assert!(!reloader.keyhub.model_probe_keys("alpha").iter().any(|(key, _)| key == "k-1"));
     }
 
     #[tokio::test]
