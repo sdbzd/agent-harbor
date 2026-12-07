@@ -843,9 +843,31 @@ pub async fn admin_provider_models_toggle(
     State(state): State<AppState>,
     Path((provider_name, model_id)): Path<(String, String)>,
 ) -> Json<serde_json::Value> {
+    let runtime = super::super::routes::runtime_relay_lease();
+    match tokio::task::spawn_blocking(move || {
+        let _runtime = runtime;
+        toggle_released_model(&state, provider_name, model_id)
+    }).await {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::error!(%error, "Model gate toggle worker did not complete");
+            Json(json!({"success": false, "message": "Toggle result unavailable; refresh before retrying"}))
+        }
+    }
+}
+
+fn toggle_released_model(
+    state: &AppState,
+    provider_name: String,
+    model_id: String,
+) -> Json<serde_json::Value> {
     // 准入闸只有一个：provider_gates（渠道 → 放行名单）。未配置名单 = 该渠道
     // 不放行（fail-closed，用户 2026-11-02 裁定）。这个开关直接改这份名单：
     // 开 = 加入名单，关 = 移出名单。写完立即落盘 state.json，热生效。
+    // Preserve ordering of mutation, persistence and events between toggles.
+    // The generation read lease separately excludes structural changes.
+    static MODEL_TOGGLE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _toggle = MODEL_TOGGLE.lock();
     let mut gates = state.provider_gates.write();
     let list = gates.entry(provider_name.clone()).or_default();
     let was_enabled = list.iter().any(|m| m == &model_id || m == "*");
@@ -862,16 +884,29 @@ pub async fn admin_provider_models_toggle(
             expanded.dedup();
             *list = expanded;
         }
-        list.retain(|m| m != &model_id);
+        // A configured alias for this exact deployment must not keep the
+        // withdrawn model reachable. Aliases on other providers stay intact.
+        let config = state.config.load();
+        let qualified = format!("{provider_name}/{model_id}");
+        list.retain(|m| {
+            m != &model_id && m != &qualified
+                && !config.models.get(m).is_some_and(|alias| {
+                    alias.provider == provider_name && alias.model == model_id
+                })
+        });
         false
     } else {
         list.push(model_id.clone());
         true
     };
     drop(gates);
-    if let Err(e) = crate::api::admin::state::persist_state(&state) {
-        tracing::warn!(error = %e, "Failed to persist provider gates after model toggle");
-    }
+    let persisted = match crate::api::admin::state::persist_state(state) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "Failed to persist provider gates after model toggle");
+            false
+        }
+    };
 
     // Broadcast SSE event
     let _ = state.sse_tx.send(
@@ -901,6 +936,7 @@ pub async fn admin_provider_models_toggle(
         "model": model_id,
         "enabled": now_enabled,
         "released": now_enabled,
+        "persisted": persisted,
     }))
 }
 

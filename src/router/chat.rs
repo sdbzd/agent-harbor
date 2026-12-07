@@ -110,7 +110,12 @@ impl crate::Router {
             match self.chat_inner(&req, allow_relaxed, &mut budget).await {
                 Ok(resp) => return Ok(resp),
                 Err(e) => {
-                    let retryable = e.model_level_retryable();
+                    // A member of a previously authorized fallback chain can
+                    // be withdrawn while another attempt is in progress. Skip
+                    // that member, but do not auto-route a denied direct request.
+                    let withdrawn_fallback = (idx > 0 || request.model.starts_with("auto:"))
+                        && matches!(e, GatewayError::ModelNotAllowed(_));
+                    let retryable = withdrawn_fallback || e.model_level_retryable();
                     tracing::warn!(
                         request_model = %request.model,
                         attempted_model = %model,
@@ -163,7 +168,12 @@ impl crate::Router {
             match self.chat_stream_inner(&req, allow_relaxed, &mut budget).await {
                 Ok(stream) => return Ok(stream),
                 Err(e) => {
-                    let retryable = e.model_level_retryable();
+                    // A member of a previously authorized fallback chain can
+                    // be withdrawn while another attempt is in progress. Skip
+                    // that member, but do not auto-route a denied direct request.
+                    let withdrawn_fallback = (idx > 0 || request.model.starts_with("auto:"))
+                        && matches!(e, GatewayError::ModelNotAllowed(_));
+                    let retryable = withdrawn_fallback || e.model_level_retryable();
                     tracing::warn!(
                         request_model = %request.model,
                         attempted_model = %model,
@@ -325,7 +335,13 @@ impl crate::Router {
                 let Some(_provider_probe) = circuit_breaker.acquire() else { continue; };
                 let Some(_key_probe) = key_circuit_breaker.acquire() else { continue; };
                 // Reserve the key
-                let Some(mut in_flight_guard) = self.keyhub.reserve_key_with_tokens(provider_name, &api_key, crate::models::estimate_chat_reservation(request)) else {
+                let reserved = match super::reserve_released_key(&self.provider_gates, &self.keyhub,
+                    provider_name, &route.model, &api_key, crate::models::estimate_chat_reservation(request),
+                    super::matching_release_alias(&self.config, &request.model, provider_name, &route.model)) {
+                    Ok(reserved) => reserved,
+                    Err(error) => { last_error = Some(error); continue; }
+                };
+                let Some(mut in_flight_guard) = reserved else {
                     // F2（11-14 复盘）：预留失败同样落哨兵行——账本可还原完整候选链。
                     record_candidate_dropped(
                         &self.model_meta,
@@ -853,6 +869,7 @@ impl crate::Router {
             &self.model_meta,
             &self.route_learning,
             &self.disabled_models,
+            &self.provider_gates,
             &candidates[..],
             &request,
             &route.model,
@@ -1121,8 +1138,13 @@ impl crate::Router {
 
             for api_key in keys {
                 if !budget.available() { return Err(last_error.unwrap_or_else(|| budget.error())); }
-                let Some(mut in_flight_guard) = self.keyhub.reserve_key_with_tokens(
-                    &provider_name, &api_key, u64::from(embedding_tokens.unwrap_or(0))) else {
+                let reserved = match super::reserve_released_key(&self.provider_gates, &self.keyhub,
+                    &provider_name, &route.model, &api_key, u64::from(embedding_tokens.unwrap_or(0)),
+                    super::matching_release_alias(&self.config, model, &provider_name, &route.model)) {
+                    Ok(reserved) => reserved,
+                    Err(error) => { last_error = Some(error); continue; }
+                };
+                let Some(mut in_flight_guard) = reserved else {
                     // F2（11-14 复盘）：generic OpenAI 兼容链同样补哨兵行。
                     record_candidate_dropped(
                         &self.model_meta,
