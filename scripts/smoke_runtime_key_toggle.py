@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -40,6 +41,14 @@ class KeyUpstream(Upstream):
         chunk({}, "stop")
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
+
+
+ANSI_SGR = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def read_log(path):
+    # Rust tracing emits UTF-8; GitHub runners can force ANSI even with redirected stdout.
+    return ANSI_SGR.sub("", path.read_text(encoding="utf-8"))
 
 
 def check(binary, legacy=False):
@@ -100,7 +109,8 @@ providers:
             assert out["ok"] and out["disabled"] is disabled and out["persisted"], out
             return out
 
-        with (root / "gateway.log").open("w+") as logs:
+        log_path = root / "gateway.log"
+        with log_path.open("wb") as logs:
             def start():
                 return subprocess.Popen([str(binary)], cwd=root, stdout=logs, stderr=subprocess.STDOUT)
 
@@ -174,8 +184,8 @@ providers:
                 code, raw = attempt(base, auto, ask("auto"))
                 assert code == 200 and active.encode() in raw and raw.count(b"[DONE]") == 1
                 assert up.calls == before + [(active, "say hello")] * 2, up.calls
-                with (root / "gateway.log").open() as evidence:
-                    lines = [line for line in evidence if 'stage="adaptive_candidate_plan"' in line]
+                lines = [line for line in read_log(log_path).splitlines()
+                         if 'stage="adaptive_candidate_plan"' in line]
                 assert lines, "missing virtual Auto candidate audit"
                 raw_plan = next(line for line in reversed(lines) if "planned_entries=1 " in line)
                 plan = json.JSONDecoder().raw_decode(raw_plan.split(" providers=", 1)[1])[0]
@@ -197,11 +207,11 @@ providers:
                 preserved.rename(state)
                 switch(active, True)
                 print(f"key_toggle_ms={elapsed*1000:.1f} old_stream_completed=1 sibling_dispatches=2 "
-                      "disabled_keys_recovered_after_restart=2 reenabled_dispatches=2 auth_protected=1 persistence_failure_reported=1")
+                      "disabled_keys_recovered_after_restart=2 reenabled_dispatches=2 auth_protected=1 "
+                      "persistence_failure_reported=1 provider_plan_verified=1")
             except BaseException:
                 logs.flush()
-                logs.seek(0)
-                print(logs.read(), file=sys.stderr)
+                print(log_path.read_text(encoding="utf-8", errors="replace"), file=sys.stderr)
                 raise
             finally:
                 up.release.set()
