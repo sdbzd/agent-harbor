@@ -215,6 +215,8 @@ async fn main() -> anyhow::Result<()> {
     }
     let persisted_state = Arc::new(parking_lot::RwLock::new(persisted.clone()));
 
+    keyhub.load_operator_switches(persisted.disabled_keys.clone());
+
     // ─── Register providers ────────────────────────────────────────
     for (name, provider_config) in &config.providers {
         if !provider_config.enabled {

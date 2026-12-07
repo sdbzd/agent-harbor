@@ -56,14 +56,7 @@ impl KeyPool {
                     .filter(|account_id| !account_id.is_empty())
                     .map(str::to_string);
                 state.configure_quota_constraints(&key);
-                // ⑯ 控制台停用：直接置 Disabled，`acquire_key` 会跳过它。
-                // 停用是运维动作，不是「失败」——不记 fail_count，不参与冷却。
-                // reason 用 `operator_disabled` 与 401 的 `auth_failed` 区分：
-                // 前者可由控制台开关反向解除，后者必须走显式的 restore。
-                if key.disabled() {
-                    state.status = crate::models::KeyStatus::Disabled;
-                    state.availability_reason = Some("operator_disabled".to_string());
-                }
+                state.disabled_by_config = key.disabled();
                 state
             })
             .collect();
@@ -297,7 +290,6 @@ impl KeyPool {
                 continue;
             };
 
-            let operator_disabled = configured.availability_reason.as_deref() == Some("operator_disabled");
             configured.status = saved.status;
             configured.models = saved.models.clone();
             configured.models_updated_at = saved.models_updated_at;
@@ -358,13 +350,12 @@ impl KeyPool {
             // 鉴权失败是凭据事实（不是临时故障），所以这里按 Disabled 修正。
             // 只认「reason 明确是 auth_failed 且 last_error 是 401/403」这一种组合，
             // 不碰 operator_disabled / 429 / 5xx 等其它原因。
-            if operator_disabled {
-                configured.status = KeyStatus::Disabled;
-                configured.availability_reason = Some("operator_disabled".into());
-                configured.availability_model = None;
-                configured.cooldown_until = None;
-                configured.cooldown_source = None;
-                configured.next_probe_at = None;
+            // Older snapshots used the health status to store the switch.
+            // Operator intent is now restored from disabled_keys, not a stale
+            // snapshot of a YAML switch that may have since changed.
+            if configured.availability_reason.as_deref() == Some("operator_disabled") {
+                configured.status = KeyStatus::Available;
+                configured.availability_reason = None;
             }
             let old_status = configured.status;
             if configured.availability_reason.as_deref() == Some("auth_failed")
@@ -680,21 +671,7 @@ impl KeyPool {
                 updated_key.configure_quota_constraints(new_key_config);
                 // Changing the reset offset should not immediately erase quota history.
                 // New offsets apply at restart; existing in-flight/window state is retained here.
-                // ⑯ 控制台开关：停用 → Disabled；解除 → 从 operator_disabled 回 Available。
-                // 只反转 `operator_disabled`；401 的 `auth_failed` 保持不动（那是凭据
-                // 事实，必须走显式 restore），与上面的恢复语义一致。
-                if new_key_config.disabled() {
-                    updated_key.status = KeyStatus::Disabled;
-                    updated_key.availability_reason = Some("operator_disabled".to_string());
-                    updated_key.next_probe_at = None;
-                } else if updated_key.status == KeyStatus::Disabled
-                    && updated_key.availability_reason.as_deref() == Some("operator_disabled")
-                {
-                    updated_key.status = KeyStatus::Available;
-                    updated_key.fail_count = 0;
-                    updated_key.availability_reason = None;
-                    updated_key.next_probe_at = None;
-                }
+                updated_key.disabled_by_config = new_key_config.disabled();
                 new_key_states.push(updated_key);
             }
             // If key not in new config, it's dropped (not added to new_key_states)
@@ -712,11 +689,7 @@ impl KeyPool {
                     .filter(|account_id| !account_id.is_empty())
                     .map(str::to_string);
                 state.configure_quota_constraints(&key_config);
-                // ⑯ 控制台停用（新 key 首次出现）
-                if key_config.disabled() {
-                    state.status = KeyStatus::Disabled;
-                    state.availability_reason = Some("operator_disabled".to_string());
-                }
+                state.disabled_by_config = key_config.disabled();
                 self.restore_quota_checkpoints(std::slice::from_mut(&mut state));
                 new_key_states.push(state);
             }
@@ -1214,7 +1187,7 @@ impl KeyPool {
             key.reset_rate_windows(now);
         }
         keys.iter()
-            .filter(|k| k.status == KeyStatus::Available && !k.is_rate_limited(now))
+            .filter(|k| is_request_selectable(k, now))
             .count()
     }
 
@@ -1225,6 +1198,10 @@ impl KeyPool {
 
     /// Get a snapshot of all key states (keys are masked).
         pub fn snapshot(&self) -> Vec<KeyState> {
+            self.masked_snapshot(false)
+        }
+
+        pub(super) fn masked_snapshot(&self, preserve_health: bool) -> Vec<KeyState> {
             let keys = self.keys.read();
             keys.iter()
                 .map(|k| KeyState {
@@ -1237,7 +1214,9 @@ impl KeyPool {
                     models: k.models.clone(),
                     models_updated_at: k.models_updated_at,
                     models_last_error: k.models_last_error.clone(),
-                    status: k.status,
+                    status: if preserve_health { k.status } else { k.effective_status() },
+                    operator_disabled: k.operator_disabled,
+                    disabled_by_config: k.disabled_by_config,
                     fail_count: k.fail_count,
                     cooldown_until: k.cooldown_until,
                     cooldown_source: k.cooldown_source.clone(),
@@ -1246,7 +1225,9 @@ impl KeyPool {
                     last_error_status: k.last_error_status,
                     status_updated_at: k.status_updated_at,
                     last_recovered_at: k.last_recovered_at,
-                    availability_reason: k.availability_reason.clone(),
+                    availability_reason: if !preserve_health && k.admission_disabled() {
+                        Some("operator_disabled".into())
+                    } else { k.availability_reason.clone() },
                     availability_model: k.availability_model.clone(),
                     next_probe_at: k.next_probe_at,
                     success_count: k.success_count,
@@ -1318,7 +1299,9 @@ impl KeyPool {
             models: key.models.clone(),
             models_updated_at: key.models_updated_at,
             models_last_error: key.models_last_error.clone(),
-            status: key.status,
+            status: key.effective_status(),
+            operator_disabled: key.operator_disabled,
+            disabled_by_config: key.disabled_by_config,
             fail_count: key.fail_count,
             cooldown_until: key.cooldown_until,
                     cooldown_source: key.cooldown_source.clone(),

@@ -513,8 +513,12 @@ pub struct KeyState {
     pub models_updated_at: Option<i64>,
     #[serde(default)]
     pub models_last_error: String,
-    /// Current status.
+    /// Underlying health, independent from operator/config admission.
     pub status: KeyStatus,
+    #[serde(skip)]
+    pub(crate) operator_disabled: bool,
+    #[serde(skip)]
+    pub(crate) disabled_by_config: bool,
     /// Number of consecutive failures.
     pub fail_count: u32,
     /// Timestamp (epoch seconds) when cooldown expires. None if not in cooldown.
@@ -615,6 +619,14 @@ pub struct KeyState {
 }
 
 impl KeyState {
+    pub(crate) fn admission_disabled(&self) -> bool {
+        self.disabled_by_config || self.operator_disabled
+    }
+
+    pub(crate) fn effective_status(&self) -> KeyStatus {
+        if self.admission_disabled() { KeyStatus::Disabled } else { self.status }
+    }
+
     /// Recompute the existing effective fields used by all route selectors.
     /// Keep a non-authoritative default only when no real constraint exists.
     pub fn refresh_quota_constraints(&mut self) {
@@ -723,6 +735,8 @@ impl Clone for KeyState {
             models_updated_at: self.models_updated_at.clone(),
             models_last_error: self.models_last_error.clone(),
             status: self.status.clone(),
+            operator_disabled: self.operator_disabled,
+            disabled_by_config: self.disabled_by_config,
             fail_count: self.fail_count.clone(),
             cooldown_until: self.cooldown_until.clone(),
             cooldown_source: self.cooldown_source.clone(),
@@ -779,6 +793,8 @@ impl KeyState {
             models_updated_at: None,
             models_last_error: String::new(),
             status: KeyStatus::Available,
+            operator_disabled: false,
+            disabled_by_config: false,
             fail_count: 0,
             cooldown_until: None,
             cooldown_source: None,
