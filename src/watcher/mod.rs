@@ -67,10 +67,8 @@ impl Watcher {
             let mut last_error = String::new();
 
             for (api_key, tier) in self.keyhub.model_probe_keys(&provider_name) {
-                let recovery_probe = matches!(
-                    self.keyhub.key_status(&provider_name, &api_key),
-                    Some(crate::models::KeyStatus::Probing)
-                );
+                let Some(status) = self.keyhub.model_probe_status(&provider_name, &api_key) else { continue; };
+                let recovery_probe = status == crate::models::KeyStatus::Probing;
                 if recovery_probe {
                     // A half-open key must be reserved before probing. This gives
                     // a failed probe a bounded cooldown instead of leaving it

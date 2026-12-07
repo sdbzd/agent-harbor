@@ -60,7 +60,7 @@ def check(binary, legacy=False):
         (root / "config.yaml").write_text(f"""server: {{host: 127.0.0.1, port: {port}}}
 keys_file: ''
 auth: {{management_token: admin-test, inference_token: client-test, allow_loopback_anonymous: false}}
-watcher: {{enabled: false, startup_check: false}}
+watcher: {{enabled: false, startup_check: true}}
 routing:
   max_key_concurrency: 2
   confirmed_free_models: {{local: [mock-model]}}
@@ -166,9 +166,14 @@ providers:
                     assert code != 200 and up.calls == before, (route, code, raw, up.calls)
                 switch(active, False)
                 assert not key_info(active)["operator_disabled"] and key_info(other)["operator_disabled"]
+                code, raw = attempt(base, classic, ask("mock-model"))
+                assert code == 200 and active.encode() in raw and raw.count(b"[DONE]") == 1
+                # Cold startup with both Keys off has no inventory to restore.
+                refresh = read_json("/admin/providers/local/refresh", method="POST")
+                assert refresh["success"], refresh
                 code, raw = attempt(base, auto, ask("mock-model"))
                 assert code == 200 and active.encode() in raw and raw.count(b"[DONE]") == 1
-                assert up.calls == before + [(active, "say hello")], up.calls
+                assert up.calls == before + [(active, "say hello")] * 2, up.calls
                 # Server response must separate live admission from disk durability.
                 state = root / "state.json"
                 preserved = root / "old-state.json"
@@ -181,7 +186,7 @@ providers:
                 preserved.rename(state)
                 switch(active, True)
                 print(f"key_toggle_ms={elapsed*1000:.1f} old_stream_completed=1 sibling_dispatches=2 "
-                      "disabled_keys_recovered_after_restart=2 reenabled_dispatches=1 auth_protected=1 persistence_failure_reported=1")
+                      "disabled_keys_recovered_after_restart=2 reenabled_dispatches=2 auth_protected=1 persistence_failure_reported=1")
             except BaseException:
                 logs.flush()
                 logs.seek(0)

@@ -914,6 +914,15 @@ impl KeyHub {
             .unwrap_or_default()
     }
 
+    /// Recheck admission after collecting probe candidates; an operator stop
+    /// is not a credential-recovery probe.
+    pub(crate) fn model_probe_status(&self, provider_name: &str, key: &str) -> Option<KeyStatus> {
+        let pool = self.pools.get(provider_name)?;
+        let keys = pool.keys.read();
+        keys.iter().find(|state| state.key == key && !state.admission_disabled())
+            .map(|state| state.status)
+    }
+
     pub fn key_status(&self, provider_name: &str, key: &str) -> Option<KeyStatus> {
             self.pools.get(provider_name).and_then(|pool| {
                 pool.keys
@@ -1643,6 +1652,7 @@ mod operator_switch_tests {
         assert!(hub.reserve_key_guard("local", "one").is_none());
         assert!(hub.reserve_key_guard("local", "two").is_some());
         assert!(!hub.model_probe_keys("local").iter().any(|(key, _)| key == "one"));
+        assert_eq!(hub.model_probe_status("local", "one"), None);
         assert_eq!(hub.set_key_disabled("local", &id, true).unwrap().in_flight.load(Ordering::Relaxed), 1);
         hub.report_failure("local", "one", 401);
         drop(old);

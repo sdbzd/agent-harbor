@@ -157,10 +157,8 @@ pub async fn admin_provider_refresh(
     let mut last_error = String::new();
 
     for (api_key, _tier) in state.keyhub.model_probe_keys(&provider_name) {
-        let is_disabled_probe = matches!(
-            state.keyhub.key_status(&provider_name, &api_key),
-            Some(KeyStatus::Disabled)
-        );
+        let Some(status) = state.keyhub.model_probe_status(&provider_name, &api_key) else { continue; };
+        let is_disabled_probe = status == KeyStatus::Disabled;
         let reserved = if is_disabled_probe {
             false
         } else {
