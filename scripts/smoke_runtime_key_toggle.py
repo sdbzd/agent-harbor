@@ -171,9 +171,20 @@ providers:
                 # Cold startup with both Keys off has no inventory to restore.
                 refresh = read_json("/admin/providers/local/refresh", method="POST")
                 assert refresh["success"], refresh
-                code, raw = attempt(base, auto, ask("mock-model"))
+                code, raw = attempt(base, auto, ask("auto"))
                 assert code == 200 and active.encode() in raw and raw.count(b"[DONE]") == 1
                 assert up.calls == before + [(active, "say hello")] * 2, up.calls
+                with (root / "gateway.log").open() as evidence:
+                    lines = [line for line in evidence if 'stage="adaptive_candidate_plan"' in line]
+                assert lines, "missing virtual Auto candidate audit"
+                raw_plan = next(line for line in reversed(lines) if "planned_entries=1 " in line)
+                plan = json.JSONDecoder().raw_decode(raw_plan.split(" providers=", 1)[1])[0]
+                assert len(plan) == 1, plan
+                row = plan[0]
+                assert row["provider"] == "local" and row["planned"] == 1 and row["first_in_plan"] == 1, row
+                assert row["collected"] >= row["ranked"] >= row["planned"], row
+                assert row["score"] == sum(v for k, v in row["breakdown"].items() if k != "penalty") - row["breakdown"]["penalty"], row
+                assert all(value not in raw_plan for value in list(fingerprints) + list(fingerprints.values()))
                 # Server response must separate live admission from disk durability.
                 state = root / "state.json"
                 preserved = root / "old-state.json"
