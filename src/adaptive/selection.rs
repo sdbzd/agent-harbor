@@ -59,15 +59,23 @@ pub(super) fn select_model_candidates_with_profile(
         // A virtual Auto alias is never a missing concrete model.
         // A known concrete model may be temporarily unavailable. Keep 404
         // for genuinely absent models; do not invent a Retry-After time.
-        let known = exact_model.as_ref().is_some_and(|requested| {
-            state.keyhub.known_free_models().iter().any(|(provider, model)| {
-                provider_allowed(provider, &constraints) && model == requested
-            })
-        });
-        return Err(if exact_model.is_none() || known {
+        let Some(requested) = exact_model.as_deref() else {
+            return Err(GatewayError::AllProvidersFailed);
+        };
+        let inventory = state.keyhub.known_free_models();
+        let mut known = inventory.iter().filter(|(provider, model)|
+            provider_allowed(provider, &constraints) && model == requested).peekable();
+        if known.peek().is_none() {
+            return Err(GatewayError::ModelNotFound(request.model.clone()));
+        }
+        let gates = state.provider_gates.read();
+        // A known exact model that has no release in this route's providers
+        // is denied by operator policy, not by an upstream error. Retain the
+        // ordinary 503 if any matching provider still permits the model.
+        return Err(if known.any(|(provider, model)| gate_permits(&gates, provider, model)) {
             GatewayError::AllProvidersFailed
         } else {
-            GatewayError::ModelNotFound(request.model.clone())
+            GatewayError::ModelNotAllowed(request.model.clone())
         });
     }
 
