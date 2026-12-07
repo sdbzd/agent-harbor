@@ -10,7 +10,7 @@ pub(super) fn select_model_candidates(
     let route_task = route_task(state, scope, &request.model);
     let agent = scope_agent(scope).or(request.agent_name.as_deref());
     let profile = build_task_profile(agent, request, route_task.as_deref());
-    select_model_candidates_with_profile(state, scope, request, &profile)
+    select_model_candidates_with_profile(state, scope, request, &profile, None)
 }
 
 pub(super) fn select_model_candidates_with_profile(
@@ -18,6 +18,7 @@ pub(super) fn select_model_candidates_with_profile(
     scope: &AdaptiveScope,
     request: &ChatCompletionRequest,
     profile: &profile::TaskProfile,
+    request_id: Option<&str>,
 ) -> GatewayResult<Vec<AdaptiveSelection>> {
     ensure_enabled(state)?;
     if let AdaptiveScope::Provider(provider) = scope
@@ -31,21 +32,32 @@ pub(super) fn select_model_candidates_with_profile(
     let constraints = constraints_for_scope(state, scope)?;
     let exact_model = concrete_requested_model(state, &request.model);
     let candidates = collect_candidates(state, exact_model.as_deref(), &constraints, false);
-    let scored = rank_candidates(state, profile, candidates, &constraints, exact_model.as_deref());
-    let mut selections = scored
-        .into_iter()
-        .filter_map(|candidate| {
-            let api_key = candidate.candidate.api_key?;
-            Some(AdaptiveSelection {
-                allow_paid: constraints.allow_paid && candidate.candidate.tier == CandidateTier::Paid,
-                provider: candidate.candidate.provider,
-                model: candidate.candidate.model,
-                api_key,
-                score: candidate.score,
-                task_kinds: profile.task_kinds.clone(),
-            })
-        })
-        .collect::<Vec<_>>();
+    let mut audit = request_id
+        .filter(|_| exact_model.is_none() && tracing::enabled!(tracing::Level::INFO))
+        .map(|_| ProviderPlanAudit::from_collected(&candidates));
+    let ranked = rank_candidates(state, profile, candidates, &constraints, exact_model.as_deref());
+    if let Some(audit) = &mut audit {
+        audit.note_ranked(&ranked);
+    }
+    let mut selections = ranked.into_iter().filter_map(|entry| Some(AdaptiveSelection {
+        allow_paid: constraints.allow_paid && entry.candidate.tier == CandidateTier::Paid,
+        provider: entry.candidate.provider,
+        model: entry.candidate.model,
+        api_key: entry.candidate.api_key?,
+        score: entry.score,
+        task_kinds: profile.task_kinds.clone(),
+    })).collect::<Vec<_>>();
+    if exact_model.is_none() {
+        // Bound the plan by distinct (provider, model) deployments, not Keys.
+        // Exact-model requests keep their original complete candidate order.
+        let limit = constraints.candidate_limit.unwrap_or(usize::MAX);
+        selections = dedupe_by_model(selections, limit, |entry| {
+            (entry.provider.clone(), entry.model.clone())
+        });
+    }
+    if let Some((audit, request_id)) = audit.zip(request_id) {
+        audit.log(request_id, &selections, constraints.candidate_limit);
+    }
 
     if selections.is_empty() {
         // A cold start is not a miss: before the first discovery pass no pool
@@ -79,35 +91,84 @@ pub(super) fn select_model_candidates_with_profile(
         });
     }
 
-    // candidate_limit 到此才真正封顶兜底深度（此前只在诊断视图 take 过，真实路径没读）。
-    //
-    // ⚠️ candidate_limit 的语义是「不同模型数」，不是「候选数」。
-    //
-    // ⚠️ 去重键是 (provider, model)，不是 (model)。同一个模型名在不同渠道是
-    // 不同的上游（不同端点、不同 key 池、不同额度），必须保留成独立候选：
-    // 全池现在有 11 个同名跨渠道模型（nvidia + openrouter），按 model 去重会
-    // 把两条独立兜底合并成一条，用户就没法用 nvidia 的额度兜底 openrouter 的。
-    // 渠道前缀在候选里始终保留，调用和区分不受影响。
-    //
-    // 旧实现按候选截断，每个 key 都占一个槽位：openrouter/free 有 6 把 key，
-    // 就占 6 个槽位，candidate_limit=20 的池子里只剩 7 个不同模型。实测
-    // req-3b1a9a3f 连续 6 次打同一个模型，第 7 次才换模型——「换模型」实际
-    // 退化成「换 key 重试同一模型」。
-    //
-    // 现在改为：同一 (provider, model) 只占 1 个 candidate_limit 槽位，该模型
-    // 的所有 key 保留，但按「轮次」交错——第 0 轮试每个模型的最佳 key，第 1 轮
-    // 试每个模型的第二把 key。保证「换模型」优先于「换 key」，同时不丢
-    // 「同一模型换 key 榨干额度」的能力。
-    //
-    // 锁定模型（exact_model 为 Some）时不截断、不交错：候选池就是「所有提供该
-    // 模型的渠道 × 每把 key」，数量天然有界（渠道数 × key 数），全部试完才叫榨干。
-    if exact_model.is_none() {
-        let limit = constraints.candidate_limit.unwrap_or(usize::MAX);
-        selections = dedupe_by_model(selections, limit, |selection| {
-            (selection.provider.clone(), selection.model.clone())
-        });
-    }
     Ok(selections)
+}
+
+/// Log virtual Auto plans, not secrets or request inputs. Counts are
+/// candidate entries (not requests), and rank predates late lease admission.
+#[derive(Default)]
+struct ProviderPlanAudit {
+    providers: std::collections::BTreeMap<String, ProviderRow>,
+}
+
+#[derive(Default)]
+struct ProviderRow {
+    collected: usize,
+    ranked: usize,
+    planned: usize,
+    rank: Option<usize>,
+    first_in_plan: Option<usize>,
+    score: Option<i32>,
+    parts: Option<[i32; 8]>,
+}
+
+impl ProviderPlanAudit {
+    fn from_collected(items: &[AdaptiveCandidate]) -> Self {
+        let mut audit = Self::default();
+        for item in items {
+            audit.providers.entry(item.provider.clone()).or_default().collected += 1;
+        }
+        audit
+    }
+
+    fn note_ranked(&mut self, ranked: &[scoring::ScoredCandidate]) {
+        for (index, item) in ranked.iter().filter(|item| item.candidate.api_key.is_some()).enumerate() {
+            let row = self.providers.entry(item.candidate.provider.clone()).or_default();
+            row.ranked += 1;
+            if row.rank.is_none() {
+                row.rank = Some(index + 1);
+                row.score = Some(item.score);
+                let b = &item.breakdown;
+                row.parts = Some([b.capability_match, b.reliability, b.task_fit, b.performance,
+                    b.quota, b.provider_priority, b.cost, b.penalty]);
+            }
+        }
+    }
+
+    fn summarize(mut self, planned: &[AdaptiveSelection]) -> (usize, Vec<serde_json::Value>) {
+        const MAX_PROVIDERS: usize = 12;
+        for (index, item) in planned.iter().enumerate() {
+            let row = self.providers.entry(item.provider.clone()).or_default();
+            row.planned += 1;
+            row.first_in_plan.get_or_insert(index + 1);
+        }
+        let provider_count = self.providers.len();
+        let mut rows = self.providers.into_iter().collect::<Vec<_>>();
+        rows.sort_by_key(|(_, row)| (row.first_in_plan.unwrap_or(usize::MAX), row.rank.unwrap_or(usize::MAX)));
+        let rows = rows.into_iter().take(MAX_PROVIDERS).map(|(provider, row)| {
+            let breakdown = row.parts.map(|[capability, reliability, task_fit, performance, quota, priority, cost, penalty]| {
+                serde_json::json!({
+                    "capability": capability, "reliability": reliability, "task_fit": task_fit,
+                    "performance": performance, "quota": quota, "priority": priority, "cost": cost,
+                    "penalty": penalty,
+                })
+            });
+            serde_json::json!({
+                "provider": provider.chars().take(64).collect::<String>(), "collected": row.collected,
+                "ranked": row.ranked, "planned": row.planned, "rank": row.rank,
+                "first_in_plan": row.first_in_plan, "score": row.score, "breakdown": breakdown,
+            })
+        }).collect();
+        (provider_count, rows)
+    }
+
+    fn log(self, request_id: &str, planned: &[AdaptiveSelection], candidate_limit: Option<usize>) {
+        let (provider_count, rows) = self.summarize(planned);
+        tracing::info!(request_id, stage = "adaptive_candidate_plan", provider_count,
+            candidate_limit = ?candidate_limit, planned_entries = planned.len(),
+            providers = %serde_json::Value::Array(rows),
+            "Auto provider plan before lease admission");
+    }
 }
 
 /// 按 (provider, model) 去重 + 组内轮次交错。
@@ -710,5 +771,37 @@ mod kernel_scope_tests {
         let c=constraints_from_config(&ar,&AdaptiveScope::Agent("agent".into())).unwrap();
         assert!(c.group_allows_model("p","m")); assert!(c.group_allows_model("q","n"));
         assert!(!c.group_allows_model("p","n")); assert!(!c.group_allows_model("q","m"));
+    }
+}
+
+#[cfg(test)]
+mod provider_plan_audit_tests {
+    use super::*;
+
+    #[test]
+    fn reports_not_ranked_and_cutoff_separately_without_serializing_credentials() {
+        let mut audit = ProviderPlanAudit::default();
+        audit.providers.insert("first".into(), ProviderRow {
+            collected: 3, ranked: 2, rank: Some(1), score: Some(40),
+            parts: Some([20, 5, 5, 5, 5, 5, 0, 5]), ..Default::default()
+        });
+        audit.providers.insert("filtered".into(), ProviderRow { collected: 2, ..Default::default() });
+        audit.providers.insert("cutoff".into(), ProviderRow {
+            collected: 1, ranked: 1, rank: Some(3), score: Some(20), ..Default::default()
+        });
+        let selected = vec![AdaptiveSelection {
+            allow_paid: false, provider: "first".into(), model: "synthetic-internal-model".into(),
+            api_key: "not-to-be-logged-key".into(), score: 40, task_kinds: Vec::new(),
+        }];
+        let (count, rows) = audit.summarize(&selected);
+        assert_eq!(count, 3);
+        assert_eq!(rows[0]["first_in_plan"], 1);
+        assert_eq!(rows[1]["provider"], "cutoff");
+        assert_eq!(rows[1]["planned"], 0);
+        assert_eq!(rows[2]["provider"], "filtered");
+        assert_eq!(rows[2]["ranked"], 0);
+        let data = serde_json::to_string(&rows).unwrap();
+        assert!(!data.contains("not-to-be-logged-key"));
+        assert!(!data.contains("synthetic-internal-model"));
     }
 }

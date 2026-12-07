@@ -225,10 +225,10 @@ pub async fn chat(
     let route_task = route_task(state, &scope, &request.model);
     let agent = scope_agent(&scope).or(request.agent_name.as_deref());
     let profile = build_task_profile(agent, &request, route_task.as_deref());
-    let selections = select_model_candidates_with_profile(state, &scope, &request, &profile)?;
     let mut last_error: Option<GatewayError> = None;
     let generated_id = format!("req-{}", uuid::Uuid::new_v4());
     let request_id = request.request_id.as_deref().unwrap_or(&generated_id);
+    let selections = select_model_candidates_with_profile(state, &scope, &request, &profile, Some(request_id))?;
     // 质量闸门配置：热加载，一次请求只读一次。
     let quality_config = state.config.load().routing.quality_guard;
     let mut plan = decision::CandidatePlan::new(selections);
