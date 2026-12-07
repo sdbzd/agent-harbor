@@ -39,14 +39,17 @@ exe = Path(sys.argv[1]).resolve(strict=True)
 fixture = Path(__file__).with_name("soak_fixture.py")
 load_kind = sys.argv[2] if len(sys.argv)>2 else "clean"
 assert load_kind in ("clean","mixed")
+rounds = int(sys.argv[3]) if len(sys.argv)>3 else 120
+assert rounds in (20,120,450)
+deadline = 590 if rounds==450 else 175
 stream_args = ["--no-truncation"] if load_kind == "clean" else []
 status = []
 for mode in ("off", "on"):
     print(f"::group::Windows {load_kind} four-profile comparison, diagnostic {mode}",flush=True)
     try:
-        p = subprocess.run([sys.executable, str(fixture), str(exe), "--rounds", "120",
+        p = subprocess.run([sys.executable, str(fixture), str(exe), "--rounds", str(rounds),
             *stream_args], env={**os.environ,"HARBOR_WINDOW_DIAGNOSTICS":mode},
-            capture_output=True, timeout=175, encoding="utf-8",errors="replace")
+            capture_output=True, timeout=deadline, encoding="utf-8",errors="replace")
         print(p.stdout[-120_000:],end="")
         print(p.stderr[-180_000:],end="")
         status.append(p.returncode)
