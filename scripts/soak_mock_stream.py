@@ -1,5 +1,5 @@
 """Live Gateway concurrency tests with loopback upstreams and bounded waits."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from collections import Counter, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import argparse
@@ -20,7 +20,7 @@ from urllib.error import HTTPError, URLError
 delta = b'data: {"choices":[{"index":0,"delta":{"content":"backup response"}}]}\n\n'
 end = b'data: {"choices":[{"index":0,"finish_reason":"stop","delta":{}}]}\n\ndata: [DONE]\n\n'
 
-def case(exe, cap, same_pool_model=False, second_pool=False, rpm_limit=100, adaptive=False, burst=False, rounds=120, inject=True):
+def case(exe, cap, same_pool_model=False, second_pool=False, rpm_limit=100, adaptive=False, burst=False, rounds=120, inject=True, trace_deadlines=False):
     hits, requests = [], []
     assert adaptive and second_pool and cap==2 and burst
     # A deterministic partial stream every fifth batch, one agent only.
@@ -34,6 +34,13 @@ def case(exe, cap, same_pool_model=False, second_pool=False, rpm_limit=100, adap
     accepted = Condition()
     release = Event()
     agents = ("reviewer-a","reviewer-b","reviewer-c","reviewer-d") if burst else ("reviewer-a","reviewer-b")
+    phases=deque(maxlen=128)
+
+    def stage(name, phase):
+        if trace_deadlines:
+            with accepted:
+                phases.append((name, phase, time.monotonic_ns()))
+
     target_overlap=len(agents) if (cap>=2 and rpm_limit>1) or second_pool else 1
 
     class Mock(BaseHTTPRequestHandler):
@@ -53,6 +60,7 @@ def case(exe, cap, same_pool_model=False, second_pool=False, rpm_limit=100, adap
             req=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             kind=self.path.split("/")[1]
             agent=req["messages"][-1]["content"]
+            stage(agent, "mock_received")
             with accepted:
                 hits.append((agent,kind,req["model"]))
                 if kind!="primary":
@@ -74,10 +82,13 @@ def case(exe, cap, same_pool_model=False, second_pool=False, rpm_limit=100, adap
                 self.send_header("Content-Type","text/event-stream")
                 self.end_headers()
                 self.wfile.write(delta.replace(b"backup response", ("response-for-"+agent).encode())); self.wfile.flush()
+                stage(agent, "mock_first_flushed")
                 if agent.startswith("reviewer-"):
                     if agent.startswith("reviewer-a:"): time.sleep(.86)
                     else: time.sleep(.10)
+                stage(agent, "mock_hold_elapsed")
                 if not truncated(agent): self.wfile.write(end)
+                stage(agent, "mock_body_written")
             finally:
                 with accepted:
                     active[kind]-=1
@@ -150,7 +161,9 @@ providers:
                 headers={"Content-Type":"application/json","X-Agent-Name":name})
             try:
                 with urlopen(req,timeout=9) as r:
+                    stage(name, "client_headers")
                     data=r.read()
+                    stage(name, "client_body_read")
                     own=("response-for-"+name).encode() in data
                     isolated=all(("response-for-"+other).encode() not in data for other in agents if other!=profile)
                     done=data.count(b"[DONE]")
@@ -189,7 +202,23 @@ providers:
                 with ThreadPoolExecutor(max_workers=len(agents)) as executor:
                     for n in range(1,rounds+1):
                         t=time.monotonic()
-                        results=[f.result(timeout=4) for f in [executor.submit(client,f"{a}:{n:03d}") for a in agents]]
+                        futures=[executor.submit(client,f"{a}:{n:03d}") for a in agents]
+                        try:
+                            results=[f.result(timeout=4) for f in futures]
+                        except TimeoutError:
+                            detected=time.monotonic_ns()
+                            if trace_deadlines:
+                                # Collect late diagnostics, but still fail the original strict deadline.
+                                wait(futures,timeout=6)
+                                origin=int(t*1_000_000_000)
+                                names={f"{a}:{n:03d}" for a in agents}
+                                with accepted:
+                                    phase_ms=[(a,p,round((stamp-origin)/1_000_000,3))
+                                              for a,p,stamp in phases if a in names]
+                                print(json.dumps(dict(round=n, deadline="client_future",
+                                                      detected_ms=round((detected-origin)/1_000_000,3),
+                                                      phases_ms=phase_ms)),flush=True)
+                            raise
                         if any(status != 200 for _,status,_ in results):
                             try:
                                 quota=checkpoint()
@@ -236,6 +265,7 @@ if __name__ == "__main__":
     parser.add_argument("executable", type=Path)
     parser.add_argument("--rounds", type=int, default=120, choices=(20, 120, 450))
     parser.add_argument("--no-truncation", action="store_true")
+    parser.add_argument("--trace-deadlines", action="store_true")
     args = parser.parse_args()
     case(args.executable.resolve(), 2, second_pool=True, adaptive=True, burst=True,
-         rpm_limit=500, rounds=args.rounds, inject=not args.no_truncation)
+         rpm_limit=500, rounds=args.rounds, inject=not args.no_truncation, trace_deadlines=args.trace_deadlines)

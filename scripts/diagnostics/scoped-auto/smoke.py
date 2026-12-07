@@ -12,8 +12,8 @@ statuses=[]
 for label, fixture, opts, deadline in (
     ("protocol and admission", base/"smoke_stream.py", (), 185),
     ("stateless tools", base/"smoke_responses_stateless.py", (), 185),
-    ("450 clean rounds", base/"soak_mock_stream.py", ("--rounds", "450", "--no-truncation"), 590),
-    ("450 mixed rounds", base/"soak_mock_stream.py", ("--rounds", "450"), 590),
+    ("450 clean rounds", base/"soak_mock_stream.py", ("--rounds", "450", "--no-truncation", "--trace-deadlines"), 590),
+    ("450 mixed rounds", base/"soak_mock_stream.py", ("--rounds", "450", "--trace-deadlines"), 590),
 ):
     print(f"::group::{label}",flush=True)
     try:
