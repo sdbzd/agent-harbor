@@ -1,3 +1,4 @@
+from contextlib import closing, contextmanager
 import sqlite3,concurrent.futures,json,os,socket,subprocess,sys,tempfile,time,urllib.request
 from pathlib import Path
 from threading import Thread
@@ -41,11 +42,23 @@ class Up(BaseHTTPRequestHandler):
         d["choices"]=[{"index":0,"delta":{},"finish_reason":"stop"}];d["usage"]=usage
         self.wfile.write(("data: "+json.dumps(d)+"\n\ndata: [DONE]\n\n").encode());self.wfile.flush()
 
+@contextmanager
+def fake_upstream():
+    with ThreadingHTTPServer(("127.0.0.1",0),Up) as server:
+        thread=Thread(target=server.serve_forever,kwargs={"poll_interval":.05},daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+            assert not thread.is_alive()
+
 A="fake-aa-0"; B="fake-aa-1"; Z="fake-zz-0"
 
 def run(exe,case,stream,path,correct,keys=1,alt=False,honor=True,wait=False,restart=False):
-    with ThreadingHTTPServer(("127.0.0.1",0),Up) as up,tempfile.TemporaryDirectory() as tmp:
-        up.calls=[];up.other_posts=[];up.mode=case;Thread(target=up.serve_forever,daemon=True).start()
+    with tempfile.TemporaryDirectory() as tmp, fake_upstream() as up:
+        up.calls=[];up.other_posts=[];up.mode=case
         with socket.socket() as s:s.bind(("127.0.0.1",0));port=s.getsockname()[1]
         addr=f"http://127.0.0.1:{port}"; url=f"http://127.0.0.1:{up.server_port}/v1"; root=Path(tmp)
         gates={"aa":["neutral-model"],**({"zz":["neutral-model"]} if alt else {})}
@@ -94,7 +107,7 @@ providers:
                 assert first[0]==429 and up.calls==[A],(first,up.calls)
                 assert lead["status"]=="rate_limited" and 2<=lead["cooldown_remaining_seconds"]<=4
                 def deployment():
-                    with sqlite3.connect((root/"state.db").as_uri()+"?mode=ro",uri=True,timeout=1) as db:
+                    with closing(sqlite3.connect((root/"state.db").as_uri()+"?mode=ro",uri=True,timeout=1)) as db:
                         r=db.execute("SELECT cooldown_until,last_error_category,error_count FROM deployment_state WHERE provider='aa' AND model_id='neutral-model'").fetchone()
                         a=db.execute("SELECT cooldown_seconds FROM request_attempts WHERE provider='aa' AND attempt_index>0 AND error_category='rate_limited'").fetchall()
                         return r,a
