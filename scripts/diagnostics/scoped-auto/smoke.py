@@ -9,14 +9,15 @@ wanted={"PATH","PATHEXT","SYSTEMROOT","SYSTEMDRIVE","WINDIR","TEMP","TMP"}
 child_env={k:v for k,v in os.environ.items() if k.upper() in wanted}
 child_env.update(NO_PROXY="127.0.0.1",PYTHONUTF8="1")
 statuses=[]
-for fixture,opts in (
-    (base/"smoke_stream.py",()),
-    (base/"smoke_responses_stateless.py",()),
-    (base/"soak_mock_stream.py",("--rounds","120")),
+for label, fixture, opts, deadline in (
+    ("protocol and admission", base/"smoke_stream.py", (), 185),
+    ("stateless tools", base/"smoke_responses_stateless.py", (), 185),
+    ("450 clean rounds", base/"soak_mock_stream.py", ("--rounds", "450", "--no-truncation"), 590),
+    ("450 mixed rounds", base/"soak_mock_stream.py", ("--rounds", "450"), 590),
 ):
-    print(f"::group::{fixture.name}",flush=True)
+    print(f"::group::{label}",flush=True)
     try:
-        p=subprocess.run([sys.executable,str(fixture),str(exe),*opts],env=child_env,timeout=185)
+        p=subprocess.run([sys.executable,str(fixture),str(exe),*opts],env=child_env,timeout=deadline)
         statuses.append(p.returncode)
     except subprocess.TimeoutExpired:
         print("fixture exceeded deadline; not a pass",flush=True)
@@ -24,4 +25,4 @@ for fixture,opts in (
     finally:
         print("::endgroup::",flush=True)
 print("Scoped Auto windows fixture exit codes:",statuses,flush=True)
-raise SystemExit(0 if statuses==[0,0,0] else 1)
+raise SystemExit(0 if statuses==[0,0,0,0] else 1)
