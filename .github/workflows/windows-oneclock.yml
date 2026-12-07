@@ -1,0 +1,55 @@
+name: Windows cooldown admission validation
+on:
+  push:
+    branches: [test/issue-7-pr9-joint-validation]
+    paths:
+      - '.github/workflows/windows-oneclock.yml'
+      - 'scripts/diagnostics/oneclock/**'
+permissions:
+  contents: read
+jobs:
+  windows-one-clock:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: test-fixture
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: exact-base
+          ref: 5c53ea7b60546273d89f1dec7a375830c1600ea7
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify baseline and attach temporary test overlay
+        shell: bash
+        working-directory: exact-base
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '5c53ea7b60546273d89f1dec7a375830c1600ea7'
+          test "$(sha256sum ../test-fixture/scripts/diagnostics/oneclock/one-clock.patch | cut -d' ' -f1)" = 'd24bfa63fdbbb95c000e1a02bd072a279ad6de05d3987cc1588b1a3161bcb9fd'
+          git apply --check ../test-fixture/scripts/diagnostics/oneclock/one-clock.patch
+          git apply ../test-fixture/scripts/diagnostics/oneclock/one-clock.patch
+          git diff --check
+      - name: Rust regression and debug build (no artifact)
+        shell: bash
+        working-directory: exact-base
+        run: |
+          set -euo pipefail
+          cargo test --locked --all-targets
+          cargo build --locked --bin free-agent-gateway
+      - name: Loopback cooldown matrix and existing smoke suites
+        shell: bash
+        working-directory: exact-base
+        run: |
+          set -euo pipefail
+          export NO_PROXY=127.0.0.1,localhost
+          exe=target/debug/free-agent-gateway.exe
+          python ../test-fixture/scripts/diagnostics/oneclock/one-clock.py "$exe"
+          for suite in smoke.py smoke_protocols.py smoke_responses_stateless.py smoke_stream.py smoke_reload.py smoke_runtime_model_toggle.py smoke_runtime_key_toggle.py; do
+            python "scripts/$suite" "$exe"
+          done

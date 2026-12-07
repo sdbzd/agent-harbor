@@ -1,0 +1,217 @@
+--- a/src/adaptive/stream.rs
++++ b/src/adaptive/stream.rs
+@@ -56,6 +56,16 @@
+         if kind == crate::error_classifier::ErrorKind::AuthenticationFailed {
+             state.keyhub.report_gateway_error(&selection.provider, &selection.api_key, error);
+             None
++        } else if kind == crate::error_classifier::ErrorKind::RateLimitTransient
++            && error.is_key_attributable_failure()
++        {
++            // Persist the actual per-key admission cooldown, not only an attempt diagnostic.
++            let retry_after = if honor_retry_after { error.retry_after_seconds() } else { None };
++            state.keyhub.record_model_error(&selection.provider, &selection.api_key, "rate_limit");
++            state.keyhub.report_failure_with_retry_after(
++                &selection.provider, &selection.api_key, status_code, retry_after,
++            );
++            state.keyhub.key_recovery_secs(&selection.provider, &selection.api_key)
+         } else {
+             let cooldown = report_real_model_key_cooldown_with(
+                 &state.keyhub, &selection.provider, &selection.api_key,
+@@ -96,7 +106,7 @@
+     if kind == crate::error_classifier::ErrorKind::ContextWindowExceeded {
+         record_profile_observations(state, &selection.provider, &selection.model, profile, "failure");
+     }
+-    record_request_attempt(
++    crate::router::core::record_request_attempt_with_admission(
+         &state.model_meta,
+         request_id,
+         dispatch_id,
+@@ -116,6 +126,7 @@
+             ) as i64)
+         }),
+         dispatch_id > 1,
++        !crate::router::core::keyhub_owns_short_rate_limit(error),
+     );
+     match state.route_learning.observe_deployment_failure(
+         &selection.provider,
+--- a/src/router/chat.rs
++++ b/src/router/chat.rs
+@@ -455,7 +455,7 @@
+                         // open_failover_stream 补齐，这里补非流式路径。
+                         // attempt_index 用 provider 索引 * 100 + key 索引，
+                         // 否则同一 provider 的多个 key 会记成同一条。
+-                        crate::router::core::record_request_attempt(
++                        crate::router::core::record_request_attempt_with_admission(
+                             &self.model_meta,
+                             &request_id,
+                             dispatch_id,
+@@ -468,6 +468,7 @@
+                             Some(&crate::error::sanitize_diagnostic(&error.to_string())),
+                             crate::router::core::attempt_ledger_cooldown_seconds(&error),
+                             dispatch_id > 1,
++                            !crate::router::core::keyhub_owns_short_rate_limit(&error),
+                         );
+                         // Record the failure on whichever breaker owns it.
+                         let error_kind = classify_error(
+--- a/src/router/core.rs
++++ b/src/router/core.rs
+@@ -300,6 +300,35 @@
+     cooldown_seconds: Option<i64>,
+     fallback: bool,
+ ) {
++    record_request_attempt_with_admission(model_meta, request_id, attempt_index,
++        provider, model, api_key, success, error_category, http_status,
++        error_message, cooldown_seconds, fallback, true);
++}
++
++/// Only use this when the caller actually applies the canonical KeyHub outcome.
++pub(crate) fn keyhub_owns_short_rate_limit(error: &GatewayError) -> bool {
++    error.http_status() == 429
++        && error.is_key_attributable_failure()
++        && crate::error_classifier::classify_error(429, &reqwest::header::HeaderMap::new(), &error.to_string())
++            == crate::error_classifier::ErrorKind::RateLimitTransient
++}
++
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn record_request_attempt_with_admission(
++    model_meta: &Option<ModelMetaStore>,
++    request_id: &str,
++    attempt_index: i64,
++    provider: &str,
++    model: &str,
++    api_key: &str,
++    success: bool,
++    error_category: &str,
++    http_status: Option<u16>,
++    error_message: Option<&str>,
++    cooldown_seconds: Option<i64>,
++    fallback: bool,
++    deadline_from_telemetry: bool,
++) {
+     // Keep the diagnostic event even when the optional SQLite store is down.
+     tracing::info!(
+         request_id, attempt_index, provider, model,
+@@ -311,7 +340,7 @@
+     let Some(meta) = model_meta else {
+         return;
+     };
+-    if let Err(error) = meta.record_request_attempt(
++    if let Err(error) = meta.record_request_attempt_with_admission(
+         request_id,
+         attempt_index,
+         provider,
+@@ -323,6 +352,7 @@
+         error_message,
+         cooldown_seconds,
+         fallback,
++        deadline_from_telemetry,
+     ) {
+         tracing::warn!(
+             request_id,
+--- a/src/router/bookkeeping.rs
++++ b/src/router/bookkeeping.rs
+@@ -85,7 +85,17 @@
+     candidate: &StreamCandidate,
+     error: &GatewayError,
+ ) {
+-    crate::router::core::record_request_attempt(
++    record_attempt_failure_with_keyhub_scope(model_meta, request_id, candidate, error, false);
++}
++
++pub(super) fn record_attempt_failure_with_keyhub_scope(
++    model_meta: &Option<ModelMetaStore>,
++    request_id: &str,
++    candidate: &StreamCandidate,
++    error: &GatewayError,
++    opening_keyhub_handles_failure: bool,
++) {
++    crate::router::core::record_request_attempt_with_admission(
+         model_meta,
+         request_id,
+         candidate.attempt_index,
+@@ -98,6 +108,7 @@
+         Some(&crate::error::sanitize_diagnostic(&error.to_string())),
+         crate::router::core::attempt_ledger_cooldown_seconds(error),
+         candidate.attempt_index > 1,
++        !(opening_keyhub_handles_failure && crate::router::core::keyhub_owns_short_rate_limit(error)),
+     );
+ }
+ 
+--- a/src/router/stream.rs
++++ b/src/router/stream.rs
+@@ -169,7 +169,7 @@
+                 // 连接失败这类错误在 UI 的请求轨迹里完全不可见（用户只看到
+                 // 成功请求，误以为「失败没发生」）。流中途失败走
+                 // record_stream_failure，这里补首块前失败，二者不重复。
+-                record_attempt_failure(model_meta, request_id, candidate, &error);
++                record_attempt_failure_with_keyhub_scope(model_meta, request_id, candidate, &error, true);
+                 // Connection attempt failed.
+                 let error_kind = classify_error(
+                     error.http_status(),
+--- a/src/metadata/sync_attempts.rs
++++ b/src/metadata/sync_attempts.rs
+@@ -88,12 +88,35 @@
+         cooldown_seconds: Option<i64>,
+         fallback: bool,
+     ) -> GatewayResult<()> {
++        self.record_request_attempt_with_admission(
++            request_id, attempt_index, provider, model_id, key_id, success,
++            error_category, http_status, error_message, cooldown_seconds, fallback, true,
++        )
++    }
++
++    // Keep UI diagnostic seconds independent of the routing-state deadline.
++    #[allow(clippy::too_many_arguments)]
++    pub(crate) fn record_request_attempt_with_admission(
++        &self,
++        request_id: &str,
++        attempt_index: i64,
++        provider: &str,
++        model_id: &str,
++        key_id: &str,
++        success: bool,
++        error_category: &str,
++        http_status: Option<u16>,
++        error_message: Option<&str>,
++        cooldown_seconds: Option<i64>,
++        fallback: bool,
++        deadline_from_telemetry: bool,
++    ) -> GatewayResult<()> {
+         let now = unix_timestamp();
+         let success_int = if success { 1 } else { 0 };
+         let fallback_int = if fallback { 1 } else { 0 };
+         let error_category = if success { None } else { Some(error_category.to_owned()) };
+         let cooldown_until = cooldown_seconds
+-            .filter(|seconds| *seconds > 0)
++            .filter(|seconds| deadline_from_telemetry && *seconds > 0)
+             .map(|seconds| now + seconds);
+         let http_status = http_status.map(i64::from);
+ 
+@@ -368,6 +391,27 @@
+ #[cfg(test)]
+ mod attempt_transaction_tests {
+     use super::*;
++
++    #[test]
++    fn key_owned_attempt_keeps_trace_without_creating_or_shortening_deployment_deadline() {
++        let store = ModelMetaStore::open(":memory:").unwrap();
++        store.record_request_attempt_with_admission("r",1,"p","m","k",false,
++            "rate_limited",Some(429),None,Some(60),false,false).unwrap();
++        assert_eq!(store.get_recent_attempts(10).unwrap()[0].cooldown_seconds,Some(60));
++        let fresh=store.get_deployment_states().unwrap();
++        assert_eq!(fresh[0].cooldown_until,None);
++        assert_eq!(fresh[0].error_count,1);
++        store.record_request_attempt("r",2,"p","m","k",false,"quota_exhausted",
++            Some(429),None,Some(900),false).unwrap();
++        let strong=store.get_deployment_states().unwrap()[0].cooldown_until;
++        assert!(strong.is_some());
++        store.record_request_attempt_with_admission("r",3,"p","m","k",false,
++            "rate_limited",Some(429),None,Some(60),false,false).unwrap();
++        let state=store.get_deployment_states().unwrap();
++        assert_eq!(state[0].cooldown_until,strong);
++        assert_eq!(state[0].error_count,3);
++        assert_eq!(store.get_recent_attempts(10).unwrap().len(),3);
++    }
+     #[test]
+     fn deployment_failure_rolls_back_attempt_insert() {
+         let store = ModelMetaStore::open(":memory:").unwrap();
