@@ -59,6 +59,7 @@ pub(super) async fn open_failover_stream(
     model_meta: &Option<ModelMetaStore>,
     route_learning: &Arc<RouteLearning>,
     disabled_models: &Arc<parking_lot::RwLock<std::collections::HashMap<String, std::collections::HashSet<String>>>>,
+    provider_gates: &RwLock<HashMap<String, Vec<String>>>,
     candidates: &[StreamCandidate],
     request: &ChatCompletionRequest,
     _model: &str,
@@ -111,7 +112,13 @@ pub(super) async fn open_failover_stream(
             last_error=Some(GatewayError::CircuitOpen{circuit:candidate.key_cb_key.clone(),retry_after_seconds:recovery()});continue;
         };
 
-        let Some(mut in_flight_guard) = keyhub.reserve_key_with_tokens(&candidate.provider_name, &candidate.api_key, crate::models::estimate_chat_reservation(request)) else {
+        let reserved = match super::reserve_released_key(provider_gates, keyhub, &candidate.provider_name,
+            &candidate.model, &candidate.api_key, crate::models::estimate_chat_reservation(request),
+            super::matching_release_alias(config, &request.model, &candidate.provider_name, &candidate.model)) {
+            Ok(reserved) => reserved,
+            Err(error) => { last_error = Some(error); continue; }
+        };
+        let Some(mut in_flight_guard) = reserved else {
             last_error=Some(GatewayError::NoAvailableKeys{provider:candidate.provider_name.clone(),retry_after_seconds:keyhub.key_recovery_secs(&candidate.provider_name,&candidate.api_key)});
             continue;
         };

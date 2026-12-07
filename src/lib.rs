@@ -181,11 +181,20 @@ pub fn model_permitted_anywhere(state: &AppState, model: &str) -> bool {
     // ⑰修订：存在一个「配置了名单且含该模型」的 enabled 渠道即可
     let cfg = state.config.load();
     let gates = state.provider_gates.read();
-    if model_blocked_by_disabled_group(state, model) {
+    model_permitted_in_snapshot(&cfg, &gates, model)
+}
+
+pub(crate) fn model_permitted_in_snapshot(
+    cfg: &crate::config::Config,
+    gates: &std::collections::HashMap<String, Vec<String>>,
+    model: &str,
+) -> bool {
+    let disabled = cfg.adaptive_routing.routing_groups.values().filter(|g| !g.enabled);
+    if disabled.clone().any(|g| g.matches_model(model)) {
         return false;
     }
     cfg.providers.iter().any(|(name, p)| {
-        if !p.enabled || provider_blocked_by_disabled_group(state, name.as_str()) {
+        if !p.enabled || disabled.clone().any(|g| g.contains_provider(name.as_str())) {
             return false;
         }
         gates

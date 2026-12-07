@@ -38,6 +38,40 @@ static ROUTER_CANDIDATE_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[allow(dead_code)] // Reserved: cross-provider fallback guard
 const ALLOW_UNVERIFIED_CROSS_PROVIDER_FALLBACK: bool = false;
 
+/// Recheck the exact provider/model release at the point of admission. An
+/// already reserved upstream attempt can finish after withdrawal, but a cached
+/// candidate may not reserve another key or dispatch a fallback.
+pub(crate) fn reserve_released_key(
+    gates: &RwLock<HashMap<String, Vec<String>>>,
+    keyhub: &KeyHub,
+    provider: &str,
+    model: &str,
+    key: &str,
+    estimate: u64,
+    explicit_alias: Option<&str>,
+) -> crate::error::GatewayResult<Option<crate::keyhub::InFlightGuard>> {
+    let gates = gates.read();
+    if !gates.get(provider).is_some_and(|models| models.iter().any(|m| m == model || m == "*" || Some(m.as_str()) == explicit_alias)) {
+        return Err(GatewayError::ModelNotAllowed(model.to_string()));
+    }
+    Ok(keyhub.reserve_key_with_tokens(provider, key, estimate))
+}
+
+/// Keep a previously supported release by its exact configured alias, but
+/// never carry that permission to a fallback provider or a different model.
+pub(super) fn matching_release_alias<'a>(
+    config: &crate::config::LiveConfig,
+    requested: &'a str,
+    provider: &str,
+    canonical: &str,
+) -> Option<&'a str> {
+    let config = config.load();
+    if let Some(alias) = config.models.get(requested) {
+        return (alias.provider == provider && alias.model == canonical).then_some(requested);
+    }
+    requested.split_once('/').filter(|(p, m)| *p == provider && *m == canonical).map(|_| requested)
+}
+
 /// The main router.
 pub struct Router {
     config: crate::config::LiveConfig,

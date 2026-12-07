@@ -62,6 +62,12 @@ fn writes_runtime(request: &Request) -> bool {
     let method = request.method();
     let path = request.extensions().get::<axum::extract::MatchedPath>()
         .map(|matched| matched.as_str()).unwrap_or_else(|| request.uri().path());
+    // This one action mutates the independently locked release list, not
+    // providers, credentials or pools. Keep the shared generation lease and
+    // the inner authorization check; only structural writes need exclusivity.
+    if *method == Method::POST && path == "/admin/providers/{name}/models/{model}/toggle" {
+        return false;
+    }
     matches!(*method, Method::POST | Method::PUT | Method::DELETE | Method::PATCH)
         && path.starts_with("/admin/")
         && !matches!(path, "/admin/save" | "/admin/providers/{name}/refresh"

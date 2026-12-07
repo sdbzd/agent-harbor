@@ -82,7 +82,7 @@ adaptive_routing:
   routing_groups:
     allowed: {{enabled: true, providers: [local], models: [mock-model]}}
     restricted: {{enabled: true, providers: [local], models: [other-model]}}
-    stopped: {{enabled: false, providers: [local], models: [mock-model]}}
+    stopped: {{enabled: false, providers: [disabled-only], models: [disabled-only-model]}}
   agent_profiles:
     allowed-agent: {{enabled: true, provider_groups: [allowed]}}
     orphan-agent: {{enabled: true, provider_groups: [missing]}}
