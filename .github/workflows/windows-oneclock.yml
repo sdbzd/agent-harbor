@@ -31,10 +31,12 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = '5c53ea7b60546273d89f1dec7a375830c1600ea7'
-          test "$(sha256sum ../test-fixture/scripts/diagnostics/oneclock/one-clock.patch | cut -d' ' -f1)" = 'd24bfa63fdbbb95c000e1a02bd072a279ad6de05d3987cc1588b1a3161bcb9fd'
-          git apply --check ../test-fixture/scripts/diagnostics/oneclock/one-clock.patch
-          git apply ../test-fixture/scripts/diagnostics/oneclock/one-clock.patch
-          git diff --check
+          git -C ../test-fixture cat-file blob HEAD:scripts/diagnostics/oneclock/one-clock.patch > ../canonical-overlay.patch
+          echo 'd24bfa63fdbbb95c000e1a02bd072a279ad6de05d3987cc1588b1a3161bcb9fd *../canonical-overlay.patch' | sha256sum --check
+          git apply --cached --check ../canonical-overlay.patch
+          git apply --cached ../canonical-overlay.patch
+          git diff --cached --check
+          git checkout-index --all --force
       - name: Rust regression and debug build (no artifact)
         shell: bash
         working-directory: exact-base
