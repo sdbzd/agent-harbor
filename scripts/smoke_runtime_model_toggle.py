@@ -99,6 +99,7 @@ keys_file: ''
 auth: {{management_token: admin-test, inference_token: client-test, allow_loopback_anonymous: false}}
 watcher: {{enabled: false, startup_check: true}}
 routing:
+  max_key_concurrency: 2
   confirmed_free_models:
     local: [mock-model, keep-model]
   quality_guard: {{enabled: false}}
@@ -129,6 +130,10 @@ providers:
                         else: raise AssertionError("no first stream frame")
                     seen=list(up.seen)
                     assert seen == ["mock-model","mock-model"],seen
+                    code,raw=attempt(base,adaptive,ask("mock-model"))
+                    assert code==503 and up.seen==seen,(code,raw)
+                    code,raw=attempt(base,adaptive,ask("unknown-fixture-model"))
+                    assert code==404 and up.seen==seen,(code,raw)
                     assert attempt(base,toggle,auth="client-test",method="POST")[0]==401
                     assert attempt(base,toggle,auth=None,method="POST")[0]==401
                     before=json.loads(attempt(base,"/v1/models")[1])
@@ -145,12 +150,9 @@ providers:
                     assert elapsed<2,elapsed
                     for route in (classic,adaptive):
                         status,body=attempt(base,route,ask("mock-model"))
-                        assert status in (403,404,503) and b"error" in body,(route,status,body)
+                        assert status==403 and json.loads(body)["error"]["code"]=="model_not_allowed",(route,status,body)
                     assert attempt(base,classic,ask("selected-alias"))[0]==403
                     assert up.seen==seen,up.seen
-                    status,b=attempt(base,classic,ask("keep-model"))
-                    assert status==200 and b"[DONE]" in b
-                    assert up.seen==seen+["keep-model"]
                     with ThreadPoolExecutor(max_workers=1) as pool:
                         write=pool.submit(attempt,base,"/admin/hot-reload/reload",None,"admin-test","POST")
                         status,body=write.result(timeout=7)
@@ -158,6 +160,12 @@ providers:
                     up.release.set()
                     for stream in (x,y):
                         assert stream.read().count(b"[DONE]")==1
+                    status,b=attempt(base,classic,ask("keep-model"))
+                    assert status==200 and b"[DONE]" in b
+                    assert up.seen==seen+["keep-model"]
+                    status,body=attempt(base,adaptive,ask("auto"))
+                    assert status==200 and b"[DONE]" in body and up.seen==seen+["keep-model","keep-model"]
+                    print("Auto: occupied 503, unknown 404, withdrawn 403, virtual Auto 200")
                 print(f"toggle_ms={elapsed*1000:.1f} old_streams_completed=2 blocked_without_dispatch=2 sibling_healthy=1 structural_writer_still_protected=1")
                 proc.terminate()
                 proc.wait(timeout=8)
