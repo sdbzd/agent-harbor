@@ -1,0 +1,41 @@
+name: Harbor Windows scoped Auto experiment
+on:
+  push:
+    branches: ['test/issue-7-pr9-joint-validation']
+    paths:
+      - '.github/workflows/windows-scoped-autopool.yml'
+      - 'scripts/diagnostics/scoped-auto/**'
+permissions:
+  contents: read
+jobs:
+  scoped-autopool:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: '0'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Overlay scoped candidate only in the disposable runner
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD:src/keyhub/hub.rs)" = "fbba72be080fdfbeb355c64b58c71d5e16ef7a88"
+          test "$(git rev-parse HEAD:src/adaptive/selection.rs)" = "da6ea0096035f6c7257b3e5c3812ec44b0437f36"
+          test "$(git rev-parse HEAD:Cargo.lock)" = "5638976eda60db572855080c2f9dc70e0a139255"
+          git apply --check scripts/diagnostics/scoped-auto/scoped-autopool-probe.patch
+          git apply scripts/diagnostics/scoped-auto/scoped-autopool-probe.patch
+          test "$(git diff --name-only)" = "$(printf '%s\n' src/adaptive/selection.rs src/keyhub/hub.rs)"
+      - name: Run locked Rust tests on the scoped candidate
+        run: cargo test --locked --release --lib
+      - name: Build an isolated test executable (not uploaded)
+        run: cargo build --locked --release
+      - name: Run independent free-only mock suites
+        run: python scripts/diagnostics/scoped-auto/smoke.py target/release/free-agent-gateway.exe

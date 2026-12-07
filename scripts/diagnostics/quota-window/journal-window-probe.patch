@@ -1,0 +1,323 @@
+--- a/src/keyhub/journal.rs
++++ b/src/keyhub/journal.rs
+@@ -6,7 +6,46 @@
+ use rusqlite::{Connection, OptionalExtension, params};
+ use serde::{Deserialize, Serialize};
+ use std::path::Path;
+-use std::time::Duration;
++use std::time::{Duration, Instant};
++
++const TRACE_TARGET: &str = "harbor::quota_journal";
++const WAIT_OR_HOLD_MIN_US: u64 = 15_000;
++static TRACE_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
++
++fn trace_start() -> Option<Instant> {
++    tracing::enabled!(target: TRACE_TARGET, tracing::Level::DEBUG).then(|| {
++        TRACE_EPOCH.get_or_init(Instant::now);
++        Instant::now()
++    })
++}
++fn us_since(t: Instant) -> u64 {
++    micros(t.elapsed())
++}
++fn micros(d: Duration) -> u64 {
++    d.as_micros().min(u64::MAX as u128) as u64
++}
++fn trace_stamp(t: Instant) -> u64 {
++    TRACE_EPOCH.get().map_or(0, |epoch| micros(t.saturating_duration_since(*epoch)))
++}
++fn is_slow(wait_us: u64, held_us: u64) -> bool {
++    wait_us >= WAIT_OR_HOLD_MIN_US || held_us >= WAIT_OR_HOLD_MIN_US
++}
++fn should_emit(wait_us: u64, held_us: u64, ok: bool) -> bool {
++    cfg!(test) || !ok || is_slow(wait_us, held_us)
++}
++fn sqlite_outcome<T>(result: &rusqlite::Result<T>) -> (&'static str, i32) {
++    match result {
++        Ok(_) => ("ok", 0),
++        Err(rusqlite::Error::SqliteFailure(err, _)) => (
++            match err.code {
++                rusqlite::ErrorCode::DatabaseBusy => "sqlite_busy",
++                rusqlite::ErrorCode::DatabaseLocked => "sqlite_locked",
++                _ => "sqlite_other",
++            }, err.extended_code,
++        ),
++        Err(_) => ("other_db_error", -1),
++    }
++}
+ 
+ pub(crate) const QUOTA_SCHEMA: &str = "
+ CREATE TABLE IF NOT EXISTS quota_checkpoints (
+@@ -53,7 +92,23 @@
+             .ok_or_else(|| GatewayError::StateError("quota checkpoint lock busy".into()))
+     }
+ 
++    fn traced_lock(&self, op: &str, begin: Option<Instant>) -> GatewayResult<parking_lot::MutexGuard<'_, Connection>> {
++        let result = self.lock();
++        if let Some(t) = begin && result.is_err() {
++            let end = Instant::now();
++            tracing::debug!(target: TRACE_TARGET, op, wait_us = micros(end.duration_since(t)),
++                requested_us = trace_stamp(t), timeout_us = trace_stamp(end),
++                outcome = "journal_mutex_timeout", "quota journal operation");
++        }
++        result
++    }
++
++    #[cfg(test)]
+     pub(super) fn save(&self, provider: &str, k: &KeyState, pending: u64, admitting: bool) -> GatewayResult<()> {
++        self.save_at(provider, k, pending, admitting, if admitting {"admit"} else {"settle_test"})
++    }
++
++    pub(super) fn save_at(&self, provider: &str, k: &KeyState, pending: u64, admitting: bool, op: &'static str) -> GatewayResult<()> {
+         let cp = Checkpoint {
+             minute: k.rpm_window_start, day: k.rpd_window_start, offset: k.daily_reset_offset_secs,
+             rpm: k.rpm_count.saturating_add(u32::from(admitting)),
+@@ -63,30 +118,69 @@
+             minute_hold: k.recovered_tpm_hold, day_hold: k.recovered_tpd_hold, pending,
+         };
+         let json = serde_json::to_string(&cp).map_err(|e| GatewayError::StateError(e.to_string()))?;
+-        let db=self.lock()?;
+-        let result=db.execute(
++        let begin = trace_start();
++        let db = self.traced_lock(op, begin)?;
++        let acquired = begin.map(|t| {
++            let now = Instant::now();
++            (micros(now.duration_since(t)), now)
++        });
++        let write = || db.execute(
+             "INSERT INTO quota_checkpoints(provider,key_id,checkpoint_json) VALUES(?1,?2,?3)
+              ON CONFLICT(provider,key_id) DO UPDATE SET checkpoint_json=excluded.checkpoint_json
+              WHERE quota_checkpoints.checkpoint_json <> excluded.checkpoint_json",
+             params![provider, super::key_fingerprint(&k.key), json],
+         );
++        let first = write();
++        let first_info = acquired.map(|(_, t)| (us_since(t), sqlite_outcome(&first)));
+         // The checkpoint is an absolute snapshot, not an increment. Retry
+         // only explicit SQLite BUSY/LOCKED; keep admission fail-closed.
+-        match result {
+-            Err(rusqlite::Error::SqliteFailure(ref e,_)) if matches!(e.code,rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+-                db.execute("INSERT INTO quota_checkpoints(provider,key_id,checkpoint_json) VALUES(?1,?2,?3) ON CONFLICT(provider,key_id) DO UPDATE SET checkpoint_json=excluded.checkpoint_json WHERE quota_checkpoints.checkpoint_json <> excluded.checkpoint_json",params![provider,super::key_fingerprint(&k.key),json])?;
++        let retried = matches!(&first, Err(rusqlite::Error::SqliteFailure(e,_))
++            if matches!(e.code,rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked));
++        let retry_begin = if retried && acquired.is_some() { Some(Instant::now()) } else { None };
++        let final_result = if retried { write() } else { first };
++        let retry_us = retry_begin.map(us_since).unwrap_or(0);
++        let guard_end = acquired.map(|_| Instant::now());
++        drop(db);
++        if let (Some((wait_us, lock_at)), Some(end), Some(requested), Some((first_sql_us, (first_class, first_code)))) =
++            (acquired, guard_end, begin, first_info)
++        {
++            let held_us = micros(end.duration_since(lock_at));
++            if should_emit(wait_us, held_us, final_result.is_ok()) {
++                let (outcome, sqlite_code) = sqlite_outcome(&final_result);
++                let changed = final_result.as_ref().ok().copied().map(|n| n as i64).unwrap_or(-1);
++                tracing::debug!(target: TRACE_TARGET, op, wait_us, held_us, first_sql_us, first_class,
++                    requested_us = trace_stamp(requested), acquired_us = trace_stamp(lock_at), guard_end_sample_us = trace_stamp(end),
++                    first_code, retried, retry_us, outcome, sqlite_code, changed, "quota journal operation");
+             }
+-            other => { other?; }
+         }
++        final_result?;
+         Ok(())
+     }
+ 
+     pub(super) fn restore(&self, provider: &str, k: &mut KeyState, now: u64) -> GatewayResult<()> {
+         let key_id = super::key_fingerprint(&k.key);
+-        let json: Option<String> = self.lock()?.query_row(
++        let begin = trace_start();
++        let db = self.traced_lock("restore", begin)?;
++        let acquired = begin.map(|t| {
++            let now = Instant::now();
++            (micros(now.duration_since(t)), now)
++        });
++        let result = db.query_row(
+             "SELECT checkpoint_json FROM quota_checkpoints WHERE provider=?1 AND key_id=?2",
+             params![provider, key_id], |row| row.get(0),
+-        ).optional()?;
++        ).optional();
++        let guard_end = acquired.map(|_| Instant::now());
++        drop(db);
++        if let (Some((wait_us, lock_at)), Some(end), Some(requested)) = (acquired, guard_end, begin) {
++            let held_us = micros(end.duration_since(lock_at));
++            if should_emit(wait_us, held_us, result.is_ok()) {
++                let (outcome, sqlite_code) = sqlite_outcome(&result);
++                tracing::debug!(target: TRACE_TARGET, op = "restore", wait_us, held_us, outcome, sqlite_code,
++                    requested_us = trace_stamp(requested), acquired_us = trace_stamp(lock_at),
++                    guard_end_sample_us = trace_stamp(end), "quota journal operation");
++            }
++        }
++        let json: Option<String> = result?;
+         let Some(json) = json else { return Ok(()); };
+         let cp: Checkpoint = serde_json::from_str(&json)
+             .map_err(|e| GatewayError::StateError(format!("Invalid quota checkpoint: {e}")))?;
+@@ -115,6 +209,100 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn diagnostic_slow_cutoff_separates_waiting_from_holding() {
++        assert!(!is_slow(14_999, 14_999));
++        assert!(is_slow(15_000, 0));
++        assert!(is_slow(0, 15_000));
++    }
++
++    #[test]
++    fn diagnostic_traces_distinguish_phases_without_revealing_payload_or_key() {
++        let child = std::process::Command::new(std::env::current_exe().unwrap())
++            .args(["--exact", "keyhub::journal::tests::diagnostic_trace_child", "--nocapture"])
++            .env("HARBOR_JOURNAL_DIAGNOSTIC_TEST_CHILD", "1")
++            .output().unwrap();
++        assert!(child.status.success(), "isolated subscriber fixture failed: {} {}",
++            String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
++        assert!(String::from_utf8_lossy(&child.stderr).contains("guard_end_sample_us"),
++            "isolated subscriber produced no timing evidence");
++    }
++
++    #[test]
++    fn diagnostic_trace_child() {
++        // Avoid concurrent tests changing tracing callsite-interest caches during capture.
++        if std::env::var_os("HARBOR_JOURNAL_DIAGNOSTIC_TEST_CHILD").is_none() { return; }
++        use std::{io, sync::Arc};
++        #[derive(Clone)]
++        struct Capture(Arc<Mutex<Vec<u8>>>);
++        impl io::Write for Capture {
++            fn write(&mut self, data:&[u8]) -> io::Result<usize> {
++                self.0.lock().extend_from_slice(data); Ok(data.len())
++            }
++            fn flush(&mut self) -> io::Result<()> {Ok(())}
++        }
++        let sink=Capture(Arc::default());
++        let writer = sink.clone();
++        let sub=tracing_subscriber::fmt().json().with_max_level(tracing::Level::DEBUG)
++            .with_writer(move ||writer.clone()).finish();
++        let d=tempfile::tempdir().unwrap();
++        let db=d.path().join("state.db");
++        let journal=QuotaJournal::open(&db).unwrap();
++        let mut k=KeyState::new("test-only-not-a-credential".into());
++        tracing::subscriber::with_default(sub,||{
++            let held=journal.db.lock();
++            let failure=journal.save("test-only-provider-identity",&k,17,true).unwrap_err();
++            assert!(matches!(failure,GatewayError::StateError(..)));
++            drop(held);
++            let other=Connection::open(&db).unwrap();
++            other.execute_batch("BEGIN IMMEDIATE").unwrap();
++            let failure=journal.save("test-only-provider-identity",&k,17,true).unwrap_err();
++            assert!(matches!(failure,GatewayError::Database(..)));
++            other.execute_batch("ROLLBACK").unwrap();
++            journal.db.lock().execute_batch("DROP TABLE quota_checkpoints").unwrap();
++            assert!(matches!(journal.save("test-only-provider-identity",&k,17,true),Err(GatewayError::Database(..))));
++            journal.db.lock().execute_batch(QUOTA_SCHEMA).unwrap();
++            journal.save("test-only-provider-identity",&k,17,true).unwrap();
++            journal.save_at("test-only-provider-identity",&k,0,false,"book_reserved_usage").unwrap();
++            journal.save_at("test-only-provider-identity",&k,0,false,"release_lease").unwrap();
++            journal.restore("test-only-provider-identity",&mut k,0).unwrap();
++        });
++        let raw=String::from_utf8(sink.0.lock().clone()).unwrap();
++        let fields=raw.lines().filter_map(|line|{
++            let v:serde_json::Value=serde_json::from_str(line).unwrap();
++            (v["target"]==TRACE_TARGET).then(||v["fields"].clone())
++        }).collect::<Vec<_>>();
++        assert_eq!(fields.len(),7);
++        assert_eq!(fields[0]["outcome"],"journal_mutex_timeout");
++        assert!(fields[0]["held_us"].is_null() && fields[0]["sqlite_code"].is_null());
++        assert!(fields[0]["wait_us"].as_u64().unwrap()>=40_000);
++        assert_eq!(fields[1]["outcome"],"sqlite_busy");
++        assert_eq!(fields[1]["retried"],true);
++        assert_eq!(fields[1]["sqlite_code"].as_u64().unwrap() & 255,5);
++        assert!(fields[1]["first_sql_us"].as_u64().unwrap()>=70_000 && fields[1]["retry_us"].as_u64().unwrap()>=70_000);
++        assert_eq!(fields[2]["outcome"],"sqlite_other");
++        assert_eq!(fields[2]["retried"],false);
++        assert_eq!(fields[3]["op"],"admit");
++        assert_eq!(fields[4]["op"],"book_reserved_usage");
++        assert_eq!(fields[4]["changed"],1);
++        assert_eq!(fields[5]["op"],"release_lease");
++        assert_eq!(fields[5]["changed"],0);
++        assert_eq!(fields[6]["op"],"restore");
++        for v in &fields[1..] {
++            let a=v["requested_us"].as_u64().unwrap();
++            let b=v["acquired_us"].as_u64().unwrap();
++            let c=v["guard_end_sample_us"].as_u64().unwrap();
++            assert!(a<=b && b<=c);
++            assert!(b-a<=v["wait_us"].as_u64().unwrap()+1);
++            assert!(c-b<=v["held_us"].as_u64().unwrap()+1);
++        }
++        assert!(fields[0]["timeout_us"].as_u64().unwrap()>=fields[0]["requested_us"].as_u64().unwrap()+40_000);
++        assert!(fields[3..].iter().all(|v|v["outcome"]=="ok"));
++        let diagnostics=serde_json::to_string(&fields).unwrap();
++        assert!(!diagnostics.contains("test-only-") && !diagnostics.contains("checkpoint_json"));
++        eprintln!("{diagnostics}");
++    }
+     // Run only when spawned by the parent test. A live reservation remains
+     // in memory until the parent force-terminates this test process.
+     #[test]
+--- a/src/keyhub/pool.rs
++++ b/src/keyhub/pool.rs
+@@ -104,10 +104,10 @@
+         k.rpm_limit.is_some() || k.rpd_limit.is_some() || k.tpm_limit.is_some() || k.tpd_limit.is_some()
+     }
+ 
+-    fn checkpoint(&self, k: &KeyState, pending: u64, admitting: bool) -> bool {
++    fn checkpoint(&self, k: &KeyState, pending: u64, admitting: bool, source: &'static str) -> bool {
+         if admitting && Self::known_cap(k) && self.recovery_failed.load(Ordering::Relaxed) { return false; }
+         if let Some(journal) = &self.journal {
+-            if let Err(error) = journal.save(&self.provider_name, k, pending, admitting) {
++            if let Err(error) = journal.save_at(&self.provider_name, k, pending, admitting, source) {
+                 tracing::error!(provider = %self.provider_name, key_id = %key_fingerprint(&k.key),
+                     stage = "quota_checkpoint_error", admitting, error = %error, "Quota checkpoint write failed");
+                 return !admitting || !Self::known_cap(k);
+@@ -500,7 +500,7 @@
+                 k.tpm_completion_count = k.tpm_completion_count.saturating_add(c);
+                 k.tpd_completion_count = k.tpd_completion_count.saturating_add(c);
+             }
+-            self.checkpoint(k, self.pending_tokens_for_key_id(&key_fingerprint(key)), false);
++            self.checkpoint(k, self.pending_tokens_for_key_id(&key_fingerprint(key)), false, "book_unreserved_usage");
+         }
+ 
+         // Any success resets provider-level failure tracking
+@@ -527,7 +527,7 @@
+             return false;
+         }
+         let pending = self.pending_tokens_for_key_id(&key_fingerprint(key));
+-        if !self.checkpoint(k, pending, true) { return false; }
++        if !self.checkpoint(k, pending, true, "admit_legacy") { return false; }
+         if k.status == KeyStatus::Probing {
+             k.status = KeyStatus::Cooldown;
+             k.cooldown_until = Some(now.saturating_add(self.routing.transient_key_cooldown_seconds));
+@@ -587,7 +587,7 @@
+             return None;
+         }
+         if outstanding.checked_add(estimate).is_none() { return None; }
+-        if !self.checkpoint(k, projected, true) { return None; }
++        if !self.checkpoint(k, projected, true, "admit") { return None; }
+         pending.fetch_add(estimate, Ordering::AcqRel);
+         reservations.insert(key_id, std::sync::Arc::downgrade(&pending));
+         k.rpm_count = k.rpm_count.saturating_add(1);
+@@ -621,7 +621,8 @@
+                     stage = "uncertain_quota_hold", "Dispatch ended before token settlement");
+             }
+             if let Some(journal) = journal
+-                && let Err(error) = journal.save(&provider, key, pending.load(Ordering::Acquire), false)
++                && let Err(error) = journal.save_at(&provider, key, pending.load(Ordering::Acquire), false,
++                    if uncertain {"release_lease_uncertain"} else {"release_lease"})
+             {
+                 tracing::error!(provider, key_id = %id, stage = "quota_checkpoint_error", error = %error,
+                     "Settlement checkpoint failed; previous durable checkpoint retained");
+@@ -752,7 +753,7 @@
+                 k.tpm_completion_count = k.tpm_completion_count.saturating_add(c);
+                 k.tpd_completion_count = k.tpd_completion_count.saturating_add(c);
+             }
+-            self.checkpoint(k, self.pending_tokens_for_key_id(&key_fingerprint(key)), false);
++            self.checkpoint(k, self.pending_tokens_for_key_id(&key_fingerprint(key)), false, "book_reserved_usage");
+         }
+ 
+         if self.provider_cooldown_until.load(Ordering::Relaxed) <= now {
+@@ -787,7 +788,7 @@
+                 k.tpm_completion_count = k.tpm_completion_count.saturating_add(c);
+                 k.tpd_completion_count = k.tpd_completion_count.saturating_add(c);
+             }
+-            self.checkpoint(k, self.pending_tokens_for_key_id(&key_fingerprint(key)), false);
++            self.checkpoint(k, self.pending_tokens_for_key_id(&key_fingerprint(key)), false, "book_late_usage");
+         }
+     }
+ 
