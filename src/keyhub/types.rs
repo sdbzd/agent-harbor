@@ -5,21 +5,10 @@ use crate::config::KeyTier;
 
 
 
-/// Escalating cooldown durations for 429 rate-limit hits **without** an
-/// upstream-provided recovery time.
-/// R48（用户裁定 2026-11-16，两轮收紧）：429 是上游明确发出的「本 key 当前
-/// 不可用」信号，不存在 30s 内恢复的合理场景——旧链 [30,120,600,1200] 的
-/// 短档只会制造「到期→重试→再 429」的无效探测循环（11-14 实测 er-n/f_MQ
-/// 两把 key 单日 11+ 次 429，全部落在短档重试上）。长档起步：首犯 600s，
-/// 再犯 1200s，三犯起 1h 封顶。fail_count 保留 → 持续限流的 key 自动走到
-/// 1h 档，减少无效尝试。
-///
-/// ⚠️ 优先级（用户裁定「429 响应里有恢复时间就直接按恢复时间」）：
-/// **上游给的恢复时间是权威值，压倒本表** —— report_failure_with_retry_after
-/// 的 429 分支里 `retry_after_seconds.unwrap_or(COOLDOWN_ESCALATION_S[tier])`，
-/// 即：Retry-After 头/响应体里有时间 → 照单执行；没有 → 才用本表。
-/// 本表只在「上游没说多久恢复」时兜底，不再承担「猜恢复时间」的职责。
-pub(super) const COOLDOWN_ESCALATION_S: &[u64] = &[600, 1200, 3600, 3600];
+/// Fallback for ordinary 429 responses with no upstream recovery guidance
+/// and no provider rule. Start at one minute; persistent failures back off
+/// to ten minutes. Explicit retry guidance and quota exhaustion are unchanged.
+pub(super) const COOLDOWN_ESCALATION_S: &[u64] = &[60, 120, 300, 600];
 /// A quota-exhausted key (out of credits / insufficient balance) cannot serve
 /// anything until the account's window resets. A short 30s escalation would
 /// only send the next request straight back to the same dead key, so the key
