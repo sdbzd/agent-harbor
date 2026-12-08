@@ -17,6 +17,16 @@ impl crate::Router {
     /// 4. Try each fallback provider
     /// 5. Strip OpenRouter suffixes (`:free`, `:paid`, `:extended`) and retry
     pub fn resolve(&self, model: &str, agent_name: Option<&str>) -> GatewayResult<ResolvedRoute> {
+        self.resolve_impl(model, agent_name, None)
+    }
+
+    pub(super) fn resolve_chat(&self, model: &str, agent_name: Option<&str>) -> GatewayResult<(ResolvedRoute, Option<String>)> {
+        let mut normalized_raw = None;
+        let route = self.resolve_impl(model, agent_name, Some(&mut normalized_raw))?;
+        Ok((route, normalized_raw))
+    }
+
+    fn resolve_impl(&self, model: &str, agent_name: Option<&str>, normalized_raw: Option<&mut Option<String>>) -> GatewayResult<ResolvedRoute> {
         // Operator authorisation comes before any routing work: a model the
         // operator has not enabled is not served at all, so it must never reach
         // a provider, consume a key, or be reported as a capacity problem.
@@ -80,7 +90,7 @@ impl crate::Router {
         // Try the raw model name first
         // ⑰修订：诊断类错误（ProviderUnreachable 等）不被后缀重试/兜底吞掉，
         // 原样上抛；只有 ModelNotFound 才继续走 strip 重试。
-        match self.resolve_raw(&effective_model, agent_name) {
+        match self.resolve_raw(&effective_model, agent_name, normalized_raw) {
             Ok(route) => return Ok(route),
             Err(e) if !matches!(e, GatewayError::ModelNotFound(_)) => return Err(e),
             Err(_) => {}
@@ -94,7 +104,7 @@ impl crate::Router {
                 stripped = %stripped,
                 "Retrying resolution after stripping OpenRouter suffix"
             );
-            match self.resolve_raw(&stripped, agent_name) {
+            match self.resolve_raw(&stripped, agent_name, None) {
                 Ok(route) => return Ok(route),
                 Err(e) if !matches!(e, GatewayError::ModelNotFound(_)) => return Err(e),
                 Err(_) => {}
@@ -110,7 +120,7 @@ impl crate::Router {
         self.keyhub.provider_lists_model(provider, model)
     }
 
-    fn resolve_raw(&self, model: &str, agent_name: Option<&str>) -> GatewayResult<ResolvedRoute> {
+    fn resolve_raw(&self, model: &str, agent_name: Option<&str>, normalized_raw: Option<&mut Option<String>>) -> GatewayResult<ResolvedRoute> {
         // 1. Check agent default model first (if agent name provided)
         if let Some(agent) = agent_name {
             if let Some(agent_cfg) = self.config.load().agents.get(agent) {
@@ -152,6 +162,47 @@ impl crate::Router {
             // to a same-named provider with a populated but unrelated inventory.
             let full_published_elsewhere = !lists_full && !lists_bare
                 && self.keyhub.providers_listing_model(model).iter().any(|p| p != provider);
+            // An explicit NVIDIA spelling with an OpenRouter-origin ":free"
+            // suffix can be mapped only when a competing literal publication
+            // would otherwise steal it and NVIDIA independently proves the
+            // exact, released, confirmed-free spelling. Leave every other
+            // pricing variant and provider on the existing path.
+            if let Some(normalized_raw) = normalized_raw
+                && full_published_elsewhere && provider == "nvidia"
+                && self.providers.contains_key(provider)
+                && let Some(bare) = model_name.strip_suffix(":free")
+                && !bare.is_empty() && !bare.contains(['/', ':'])
+            {
+                let cfg = self.config.load();
+                let normalized = &model[..model.len() - ":free".len()];
+                let enabled = cfg.providers.get(provider).is_some_and(|p| p.enabled);
+                let groups = &cfg.adaptive_routing.routing_groups;
+                let explicit_gates = self.provider_gates.read().get(provider).cloned();
+                if enabled && crate::model_allowlist::permits_on(model, provider)
+                    && explicit_gates.as_ref()
+                        .is_some_and(|models| models.iter().any(|m| m == model))
+                {
+                    for published in [normalized, bare] {
+                        let group_off = groups.values().any(|g| !g.enabled
+                            && (g.contains_provider(provider) || g.matches_model(model) || g.matches_model(published)));
+                        let released = explicit_gates.as_ref()
+                            .is_some_and(|models| models.iter().any(|m| m == published));
+                        let confirmed = cfg.routing.confirmed_free_models.get(provider)
+                            .is_some_and(|models| models.iter().any(|m| m == published));
+                        if !group_off && released && confirmed
+                            && crate::model_allowlist::permits_on(published, provider)
+                            && self.keyhub.free_providers_listing_model(published)
+                                .iter().any(|p| p == provider)
+                        {
+                            *normalized_raw = Some(model.to_owned());
+                            return Ok(ResolvedRoute {
+                                provider_name: provider.to_string(),
+                                model: published.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
             if self.providers.contains_key(provider) && !dead_end_vendor_prefix
                 && !full_published_elsewhere {
                 // Some providers (e.g. nvidia) list a model under the FULL

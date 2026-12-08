@@ -24,6 +24,7 @@ pub(super) struct StreamCandidate {
     /// Canonical model name (without provider prefix) - used to build
     /// the upstream model name via model_for_resolved_provider.
     pub(super) model: String,
+    pub(super) normalized_raw: Option<String>,
 }
 
 /// Result of opening a failover-aware stream.
@@ -82,14 +83,16 @@ pub(super) async fn open_failover_stream(
         // Send the exact name this provider publishes the model under, taken
         // from its refreshed inventory. The synthesized name is only a
         // last-resort fallback for an inventory that has not been refreshed yet.
-        let model_for_provider = keyhub
+        let model_for_provider = if candidate.normalized_raw.is_some() {
+            candidate.model.clone()
+        } else { keyhub
             .resolve_model_for_provider(&candidate.provider_name, &candidate.model)
             .unwrap_or_else(|| {
                 crate::router::core::model_for_resolved_provider(
                     &candidate.provider_name,
                     &candidate.model,
                 )
-            });
+            }) };
 
         let pricing = {
             let config = config.load();
@@ -112,10 +115,18 @@ pub(super) async fn open_failover_stream(
             last_error=Some(GatewayError::CircuitOpen{circuit:candidate.key_cb_key.clone(),retry_after_seconds:recovery()});continue;
         };
 
-        let reserved = match super::reserve_released_key(provider_gates, keyhub, &candidate.provider_name,
-            &candidate.model, &candidate.api_key, crate::models::estimate_chat_reservation(request),
-            super::matching_release_alias(config, &request.model, &candidate.provider_name, &candidate.model)) {
+        let estimate = crate::models::estimate_chat_reservation(request);
+        let reservation = if let Some(raw) = candidate.normalized_raw.as_deref() {
+            super::reserve_normalized_key(provider_gates, keyhub, &candidate.provider_name,
+                raw, &candidate.model, &candidate.api_key, estimate)
+        } else {
+            super::reserve_released_key(provider_gates, keyhub, &candidate.provider_name,
+                &candidate.model, &candidate.api_key, estimate,
+                super::matching_release_alias(config, &request.model, &candidate.provider_name, &candidate.model))
+        };
+        let reserved = match reservation {
             Ok(reserved) => reserved,
+            Err(error) if candidate.normalized_raw.is_some() => return OpenedStream::Failed(error),
             Err(error) => { last_error = Some(error); continue; }
         };
         let Some(mut in_flight_guard) = reserved else {

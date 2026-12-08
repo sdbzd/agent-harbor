@@ -14,7 +14,6 @@ pub struct KeyPool {
     pub(super) provider_name: String,
     pub(super) keys: std::sync::Arc<RwLock<Vec<KeyState>>>,
     journal: Option<std::sync::Arc<super::QuotaJournal>>,
-    recovery_failed: std::sync::atomic::AtomicBool,
     // Weak references keep only active reservations alive. Access while
     // holding keys.write() for admission, including across window rollover.
     pending_tokens: parking_lot::Mutex<std::collections::HashMap<String, std::sync::Weak<AtomicU64>>>,
@@ -66,7 +65,6 @@ impl KeyPool {
             base_url: None,
             keys: std::sync::Arc::new(RwLock::new(key_states)),
             journal: None,
-            recovery_failed: std::sync::atomic::AtomicBool::new(false),
             pending_tokens: parking_lot::Mutex::new(std::collections::HashMap::new()),
             max_key_concurrency: routing.max_key_concurrency,
             routing,
@@ -85,10 +83,19 @@ impl KeyPool {
         let Some(journal) = &self.journal else { return; };
         let now = chrono::Utc::now().timestamp() as u64;
         for k in keys {
-            if let Err(error) = journal.restore(&self.provider_name, k, now) {
-                self.recovery_failed.store(true, Ordering::Relaxed);
-                tracing::error!(provider = %self.provider_name, key_id = %key_fingerprint(&k.key),
-                    stage = "quota_checkpoint_error", error = %error, "Quota recovery failed; known-limit admission blocked until restart");
+            if k.in_flight.load(Ordering::Acquire) != 0 ||
+                self.pending_tokens_for_key_id(&key_fingerprint(&k.key)) != 0
+            {
+                k.quota_restore_pending = true;
+                continue;
+            }
+            match journal.restore(&self.provider_name, k, now) {
+                Ok(()) => k.quota_restore_pending = false,
+                Err(error) => {
+                    k.quota_restore_pending = true;
+                    tracing::error!(provider = %self.provider_name, key_id = %key_fingerprint(&k.key),
+                        stage = "quota_checkpoint_error", error = %error, "Quota recovery deferred for this credential");
+                }
             }
         }
     }
@@ -98,7 +105,7 @@ impl KeyPool {
     }
 
     fn checkpoint(&self, k: &KeyState, pending: u64, admitting: bool) -> bool {
-        if admitting && Self::known_cap(k) && self.recovery_failed.load(Ordering::Relaxed) { return false; }
+        if k.quota_restore_pending { return false; }
         if let Some(journal) = &self.journal {
             if let Err(error) = journal.save(&self.provider_name, k, pending, admitting) {
                 tracing::error!(provider = %self.provider_name, key_id = %key_fingerprint(&k.key),
@@ -545,11 +552,20 @@ impl KeyPool {
     /// Admit estimated tokens against known caps together with request count
     /// and concurrency. Unknown caps remain unknown, not manufactured limits.
     pub fn reserve_key_with_tokens(&self, key: &str, estimate: u64) -> Option<InFlightGuard> {
+        self.reserve_key_matching(key, estimate, None)
+    }
+
+    pub(super) fn reserve_key_matching(
+        &self, key: &str, estimate: u64, exact_free_model: Option<&str>,
+    ) -> Option<InFlightGuard> {
         let mut keys = self.keys.write();
         let now = chrono::Utc::now().timestamp() as u64;
         if self.provider_cooldown_until.load(Ordering::Relaxed) > now { return None; }
         self.recover_expired(&mut keys);
         let k = keys.iter_mut().find(|k| k.key == key)?;
+        if exact_free_model.is_some_and(|model| k.tier != crate::config::KeyTier::Free || !k.models.iter().any(|m| m == model)) {
+            return None;
+        }
         k.reset_rate_windows(now);
         if !is_request_selectable(k, now) ||
             (self.max_key_concurrency > 0 && k.in_flight.load(Ordering::Relaxed) >= self.max_key_concurrency) {
@@ -672,6 +688,9 @@ impl KeyPool {
                 // Changing the reset offset should not immediately erase quota history.
                 // New offsets apply at restart; existing in-flight/window state is retained here.
                 updated_key.disabled_by_config = new_key_config.disabled();
+                if updated_key.quota_restore_pending && !updated_key.admission_disabled() {
+                    self.restore_quota_checkpoints(std::slice::from_mut(&mut updated_key));
+                }
                 new_key_states.push(updated_key);
             }
             // If key not in new config, it's dropped (not added to new_key_states)
@@ -1248,6 +1267,7 @@ impl KeyPool {
                 tpd_prompt_count: k.tpd_prompt_count,
                 tpd_completion_count: k.tpd_completion_count,
                 recovered_tpm_hold: k.recovered_tpm_hold,
+            quota_restore_pending: k.quota_restore_pending,
                 recovered_tpd_hold: k.recovered_tpd_hold,
                 rpm_window_start: k.rpm_window_start,
                 rpd_window_start: k.rpd_window_start,
@@ -1331,6 +1351,7 @@ impl KeyPool {
             tpd_prompt_count: key.tpd_prompt_count,
             tpd_completion_count: key.tpd_completion_count,
             recovered_tpm_hold: key.recovered_tpm_hold,
+            quota_restore_pending: key.quota_restore_pending,
             recovered_tpd_hold: key.recovered_tpd_hold,
             rpm_window_start: key.rpm_window_start,
             rpd_window_start: key.rpd_window_start,

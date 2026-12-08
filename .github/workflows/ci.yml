@@ -45,7 +45,7 @@ jobs:
           exe=target/release/free-agent-gateway
           if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
           failed=0
-          for suite in smoke.py smoke_protocols.py smoke_responses_stateless.py smoke_stream.py smoke_reload.py smoke_runtime_model_toggle.py smoke_runtime_key_toggle.py; do
+          for suite in smoke.py smoke_protocols.py smoke_responses_stateless.py smoke_stream.py smoke_reload.py smoke_runtime_model_toggle.py smoke_runtime_key_toggle.py smoke_quota_key_isolation.py smoke_normalized_free_route.py; do
             echo "::group::$suite"
             if ! python "scripts/$suite" "$exe"; then failed=1; fi
             echo "::endgroup::"

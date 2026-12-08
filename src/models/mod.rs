@@ -604,6 +604,8 @@ pub struct KeyState {
     /// Unsettled estimates recovered from an interrupted process, not billed tokens.
     #[serde(default)]
     pub recovered_tpm_hold: u32,
+    #[serde(skip)]
+    pub(crate) quota_restore_pending: bool,
     #[serde(default)]
     pub recovered_tpd_hold: u32,
 
@@ -767,6 +769,7 @@ impl Clone for KeyState {
             tpd_prompt_count: self.tpd_prompt_count.clone(),
             tpd_completion_count: self.tpd_completion_count.clone(),
             recovered_tpm_hold: self.recovered_tpm_hold,
+            quota_restore_pending: self.quota_restore_pending,
             recovered_tpd_hold: self.recovered_tpd_hold,
             rpm_window_start: self.rpm_window_start.clone(),
             rpd_window_start: self.rpd_window_start.clone(),
@@ -824,6 +827,7 @@ impl KeyState {
             tpd_prompt_count: 0,
             tpd_completion_count: 0,
             recovered_tpm_hold: 0,
+            quota_restore_pending: false,
             recovered_tpd_hold: 0,
             rpm_window_start: now / 60,
             rpd_window_start: now / 86400,

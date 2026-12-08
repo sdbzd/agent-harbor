@@ -57,6 +57,27 @@ pub(crate) fn reserve_released_key(
     Ok(keyhub.reserve_key_with_tokens(provider, key, estimate))
 }
 
+/// The normalized compatibility route requires both exact names on its own
+/// provider. The existing gates-to-pool lock order makes authorization and
+/// the exact free catalog check part of the same reservation.
+pub(super) fn reserve_normalized_key(
+    gates: &RwLock<HashMap<String, Vec<String>>>,
+    keyhub: &KeyHub,
+    provider: &str,
+    raw: &str,
+    canonical: &str,
+    key: &str,
+    estimate: u64,
+) -> crate::error::GatewayResult<Option<crate::keyhub::InFlightGuard>> {
+    let gates = gates.read();
+    if !gates.get(provider).is_some_and(|models| {
+        models.iter().any(|m| m == raw) && models.iter().any(|m| m == canonical)
+    }) {
+        return Err(GatewayError::ModelNotAllowed(canonical.to_owned()));
+    }
+    Ok(keyhub.reserve_exact_free_key(provider, key, estimate, canonical))
+}
+
 /// Keep a previously supported release by its exact configured alias, but
 /// never carry that permission to a fallback provider or a different model.
 pub(super) fn matching_release_alias<'a>(
@@ -226,6 +247,41 @@ mod tests {
         has_openrouter_suffix, is_openrouter_aggregate_model, model_for_resolved_provider,
         strip_or_suffixes,
     };
+
+    #[test]
+    fn normalized_reservation_requires_both_exact_gates_and_current_free_key_catalog() {
+        use super::*;
+        use crate::config::{KeyConfig, KeyTier, RoutingConfig};
+
+        let hub = KeyHub::new(RoutingConfig::default());
+        let provider = "mock";
+        let raw = "mock/unit-model:free";
+        let canonical = "mock/unit-model";
+        let key = "free-key";
+        let paid = "paid-key";
+        hub.register_provider(provider, vec![
+            KeyConfig::detailed(key, KeyTier::Free),
+            KeyConfig::detailed(paid, KeyTier::Paid),
+        ]);
+        hub.update_models(provider, key, vec![canonical.to_owned()]);
+        hub.update_models(provider, paid, vec![canonical.to_owned()]);
+        let gates = RwLock::new(HashMap::new());
+        let reserve = |key| reserve_normalized_key(&gates, &hub, provider, raw, canonical, key, 1);
+        for model_list in [vec![raw], vec![canonical], vec!["*"]] {
+            gates.write().insert(provider.to_owned(), model_list.into_iter().map(str::to_owned).collect());
+            assert!(matches!(reserve(key), Err(GatewayError::ModelNotAllowed(_))));
+        }
+        gates.write().insert(provider.to_owned(), vec![raw.to_owned(), canonical.to_owned()]);
+        assert!(reserve(paid).unwrap().is_none());
+        hub.update_models(provider, key, vec!["other/unit-model".to_owned()]);
+        assert!(reserve(key).unwrap().is_none());
+        hub.update_models(provider, key, vec![canonical.to_owned()]);
+        let lease = reserve(key).unwrap();
+        assert!(lease.is_some());
+        gates.write().get_mut(provider).unwrap().retain(|name| name != raw);
+        assert!(matches!(reserve(key), Err(GatewayError::ModelNotAllowed(_))));
+        drop(lease);
+    }
 
     #[test]
     fn test_strip_or_suffixes() {
