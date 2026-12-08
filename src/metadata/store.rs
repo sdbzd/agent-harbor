@@ -16,6 +16,7 @@ pub struct ModelMetaStore {
     report_db: Arc<Mutex<Connection>>,
     pricing_db: Arc<Mutex<Connection>>,
     telemetry: Option<mpsc::SyncSender<TelemetryMessage>>,
+    telemetry_rejected: Arc<std::sync::atomic::AtomicU64>,
     routing_history: Arc<parking_lot::RwLock<Option<Arc<RoutingHistory>>>>,
 }
 
@@ -79,6 +80,7 @@ impl ModelMetaStore {
             report_db: writer.clone(),
             pricing_db: writer,
             telemetry: None,
+            telemetry_rejected: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             routing_history: Arc::new(parking_lot::RwLock::new(None)),
         };
         store.migrate()?;
@@ -112,10 +114,17 @@ impl ModelMetaStore {
     ) -> GatewayResult<()> {
         if let Some(sender) = &self.telemetry {
             sender.try_send(TelemetryMessage::Write(Box::new(job)))
-                .map_err(|e| crate::error::GatewayError::StateError(match e {
-                    mpsc::TrySendError::Full(_) => "SQLite telemetry queue full".into(),
-                    mpsc::TrySendError::Disconnected(_) => "SQLite telemetry worker unavailable".into(),
-                }))
+                .map_err(|e| {
+                    let count = self.telemetry_rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    let reason = match e {
+                        mpsc::TrySendError::Full(_) => "SQLite telemetry queue full",
+                        mpsc::TrySendError::Disconnected(_) => "SQLite telemetry worker unavailable",
+                    };
+                    if count == 1 || count.is_power_of_two() {
+                        tracing::warn!(count, reason, stage="telemetry_enqueue_rejected", "Noncritical telemetry dropped");
+                    }
+                    crate::error::GatewayError::StateError(reason.into())
+                })
         } else {
             let mut conn = self.request_write_lock()?;
             let tx = conn.transaction()?;
@@ -123,6 +132,11 @@ impl ModelMetaStore {
             tx.commit()?;
             Ok(())
         }
+    }
+
+    /// Number of noncritical events rejected by the bounded queue since startup.
+    pub fn telemetry_rejected_count(&self) -> u64 {
+        self.telemetry_rejected.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// FIFO barrier: all events accepted before this call are committed or logged
@@ -595,6 +609,37 @@ fn telemetry_worker(db: Arc<Mutex<Connection>>, receiver: mpsc::Receiver<Telemet
 #[cfg(test)]
 mod telemetry_batch_tests {
     use super::*;
+    #[test]
+    fn task_statistics_enqueue_without_waiting_for_writer() {
+        let dir=tempfile::tempdir().unwrap();
+        let mut store=ModelMetaStore::open(dir.path().join("meta.db")).unwrap();
+        store.enable_telemetry_batching().unwrap();
+        let held=store.db.lock();
+        let (sent,received)=mpsc::channel();
+        let worker=store.clone();
+        let thread=std::thread::spawn(move || {
+            sent.send(worker.record_task_usage("p","m",Some("agent"),"coding",true,12,Some(3),Some(2))).unwrap();
+        });
+        let result=received.recv_timeout(Duration::from_millis(500));
+        drop(held);
+        thread.join().unwrap();
+        result.expect("task stats must enqueue without waiting for writer").unwrap();
+        store.flush_telemetry().unwrap();
+        let db=store.report_read_lock();
+        let counts:(i64,i64,i64)=db.query_row("SELECT SUM(request_count),SUM(prompt_tokens),SUM(completion_tokens) FROM model_task_stats",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(counts,(1,3,2));
+    }
+
+    #[test]
+    fn saturated_telemetry_queue_rejects_without_blocking() {
+        let mut store=ModelMetaStore::open(":memory:").unwrap();
+        let (sender,_receiver)=mpsc::sync_channel(1);
+        store.telemetry=Some(sender);
+        store.record_task_usage("p","m",None,"coding",true,1,None,None).unwrap();
+        assert!(store.record_task_usage("p","m",None,"coding",true,1,None,None).is_err());
+        assert_eq!(store.telemetry_rejected_count(),1);
+    }
+
     #[test]
     fn batch_preserves_usage_and_late_token_order() {
         let dir = tempfile::tempdir().unwrap();
