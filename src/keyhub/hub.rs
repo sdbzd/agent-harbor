@@ -39,6 +39,11 @@ impl KeyHub {
         hub
     }
 
+    /// Maintenance only; healthy credentials perform no additional SQL.
+    pub fn retry_pending_quota_restores(&self) -> usize {
+        self.pools.iter().map(|pool| pool.retry_pending_quota_restore()).sum()
+    }
+
     pub(crate) fn update_routing(&self, routing: &RoutingConfig) {
         *self.routing.write() = routing.clone();
         for mut pool in self.pools.iter_mut() {

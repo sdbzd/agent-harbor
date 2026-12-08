@@ -38,6 +38,7 @@ pub struct KeyPool {
     /// 每个池永远停在同一把 key，其余 key 一次都不会被选中。详见
     /// [`KeyPool::next_rotation_shift`]。
     round_robin: AtomicU64,
+    quota_retry_cursor: AtomicU64,
 }
 
 impl KeyPool {
@@ -70,6 +71,7 @@ impl KeyPool {
             routing,
             provider_fail_count: AtomicU64::new(0),
             round_robin: AtomicU64::new(0),
+            quota_retry_cursor: AtomicU64::new(0),
             provider_cooldown_until: AtomicU64::new(0),
         }
     }
@@ -98,6 +100,32 @@ impl KeyPool {
                 }
             }
         }
+    }
+
+    /// Retry only quarantined credentials, outside inference. Never restore
+    /// a live lease. Limit work to one checkpoint per pool per maintenance tick.
+    pub(super) fn retry_pending_quota_restore(&self) -> usize {
+        if self.journal.is_none() { return 0; }
+        // No writer acquisition or disk access for healthy pools.
+        if !self.keys.read().iter().any(|k| k.quota_restore_pending && !k.admission_disabled()) {
+            return 0;
+        }
+        let Some(mut keys) = self.keys.try_write() else { return 0; };
+        let len = keys.len();
+        if len == 0 { return 0; }
+        let start = self.quota_retry_cursor.fetch_add(1, Ordering::Relaxed) as usize % len;
+        for offset in 0..len {
+            let k = &mut keys[(start + offset) % len];
+            if !k.quota_restore_pending || k.admission_disabled() ||
+                k.in_flight.load(Ordering::Acquire) != 0 ||
+                self.pending_tokens_for_key_id(&key_fingerprint(&k.key)) != 0 {
+                continue;
+            }
+            self.restore_quota_checkpoints(std::slice::from_mut(k));
+            self.quota_retry_cursor.store(((start + offset + 1) % len) as u64, Ordering::Relaxed);
+            return usize::from(!k.quota_restore_pending);
+        }
+        0
     }
 
     fn known_cap(k: &KeyState) -> bool {

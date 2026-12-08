@@ -439,9 +439,27 @@ async fn main() -> anyhow::Result<()> {
     });
 }
 
-tokio::spawn(async move {
-        watcher_task.run().await;
-    });
+// Retry local checkpoint reads independently of upstream health checks.
+    // One blocking maintenance round at a time; no disk work on async workers.
+    {
+        let recovery_hub = keyhub.clone();
+        let recovery_config = live_config.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                let hub = recovery_hub.clone();
+                let runtime = recovery_config.runtime_read().await;
+                match tokio::task::spawn_blocking(move || {
+                    let _runtime = runtime;
+                    hub.retry_pending_quota_restores()
+                }).await {
+                    Ok(n) if n > 0 => tracing::info!(recovered=n, "Local quota recovery completed"),
+                    Ok(_) => {},
+                    Err(error) => tracing::warn!(%error, "Local quota maintenance failed"),
+                }
+            }
+        });
+    }
 
     // ─── Hot reload: start polling (created earlier, before AppState) ─────
     hot_reloader.clone().spawn();
@@ -454,6 +472,12 @@ tokio::spawn(async move {
     } else {
         tracing::info!("Initial model discovery skipped by watcher.startup_check=false");
     }
+
+    // The synchronous startup check owns the first scan when enabled.
+    let initial_checked = config.watcher.startup_check;
+    tokio::spawn(async move {
+        watcher_task.run_after_startup(initial_checked).await;
+    });
 
     // ─── Spawn periodic persisted-state sync task ────────────────────
     let save_config = config.clone();
