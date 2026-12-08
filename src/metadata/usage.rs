@@ -573,7 +573,12 @@ impl ModelMetaStore {
             .as_secs() as i64;
         let date = chrono::Local::now().format("%Y-%m-%d").to_string();
 
-        let db = self.db.lock();
+        // Observational data must never hold a request or terminal SSE frame.
+        let provider = provider.to_owned();
+        let model_id = model_id.to_owned();
+        let agent = agent.map(str::to_owned);
+        let task_kind = task_kind.to_owned();
+        self.write_telemetry(move |db| {
         let mut stmt = db.prepare_cached(
             "INSERT INTO model_task_stats (provider, model_id, agent, task_kind, date,
                 request_count, success_count, error_count, total_latency_ms,
@@ -602,6 +607,7 @@ impl ModelMetaStore {
             now,
         ])?;
         Ok(())
+        })
     }
 
     /// Return aggregated adaptive routing stats for one model/task over the recent window.
