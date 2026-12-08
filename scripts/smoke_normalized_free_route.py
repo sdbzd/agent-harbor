@@ -4,7 +4,7 @@ from threading import Thread
 from urllib.request import urlopen, Request
 from urllib.error import HTTPError, URLError
 from pathlib import Path
-from contextlib import ExitStack
+from contextlib import closing, ExitStack
 import tempfile, subprocess, socket, json, sys, time, os
 exe=Path(sys.argv[1]).resolve()
 def probe(tag,target,primary_models,primary_gates,confirmed,other_models,other_gates,other_tier,expected,primary='nvidia',known_paid=False,legacy_or_bound=False):
@@ -55,7 +55,7 @@ def probe(tag,target,primary_models,primary_gates,confirmed,other_models,other_g
    else:raise RuntimeError("not ready")
    if known_paid:
     import sqlite3
-    with sqlite3.connect(root/'state.db') as db:
+    with closing(sqlite3.connect(root/'state.db')) as db, db:
      db.execute("INSERT INTO model_meta(provider,model_id,pricing_prompt,first_seen_at,last_updated_at) VALUES(?,?,0.01,1,1)",(primary,primary_models[0]))
    for stream in (False,True):
     posts.clear()

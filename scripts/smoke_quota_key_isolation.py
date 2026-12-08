@@ -1,4 +1,5 @@
 """Loopback: one unreadable quota checkpoint must not block a healthy sibling."""
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from threading import Thread
 from urllib.request import Request,urlopen
@@ -56,7 +57,7 @@ with ThreadingHTTPServer(("127.0.0.1",0),Mock) as dummy,tempfile.TemporaryDirect
         c,b=call("/admin/hot-reload/reload",method="POST")
         assert c==200 and json.loads(b)["success"],(c,b)
     def a_record(payload):
-        with sqlite3.connect(root/"state.db") as conn:
+        with closing(sqlite3.connect(root/"state.db")) as conn, conn:
             conn.execute("INSERT INTO quota_checkpoints(provider,key_id,checkpoint_json) VALUES(?,?,?) ON CONFLICT(provider,key_id) DO UPDATE SET checkpoint_json=excluded.checkpoint_json",("local",fingerprint("fake-a"),payload))
     try:
         for _ in range(100):
@@ -84,3 +85,4 @@ with ThreadingHTTPServer(("127.0.0.1",0),Mock) as dummy,tempfile.TemporaryDirect
             try: app.wait(timeout=8)
             except subprocess.TimeoutExpired: app.kill(); app.wait()
         log.close()
+        dummy.shutdown()
