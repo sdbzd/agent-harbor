@@ -222,11 +222,14 @@ impl crate::Router {
         let request_id = request.request_id.clone().unwrap_or_else(|| format!("req-{}", uuid::Uuid::new_v4()));
 
         // Resolve the model
-        let route = self.resolve(model, agent_name.as_deref())?;
-        // Let the refreshed inventories decide which providers can serve this
-        // model, so failover actually reaches a provider that publishes it.
-        let provider_chain =
-            self.build_provider_chain_for_model(&route.provider_name, &route.model);
+        let (route, normalized_raw) = self.resolve_chat(model, agent_name.as_deref())?;
+        // A compatibility-only normalization is bound to its exact provider.
+        // Normal routes continue to use the existing cross-provider chain.
+        let provider_chain = if normalized_raw.is_some() {
+            vec![route.provider_name.clone()]
+        } else {
+            self.build_provider_chain_for_model(&route.provider_name, &route.model)
+        };
 
         // Try each provider in the chain
         let mut last_error = None;
@@ -250,10 +253,9 @@ impl crate::Router {
 
             // Resolve the name this provider actually publishes, from its
             // refreshed inventory; a fallback that cannot serve it is skipped.
-            let published_model = match self
-                .keyhub
-                .resolve_model_for_provider(provider_name, &route.model)
-            {
+            let published_model = if normalized_raw.is_some() {
+                route.model.clone()
+            } else { match self.keyhub.resolve_model_for_provider(provider_name, &route.model) {
                 Some(name) => name,
                 None if attempt_index == 0 && self.keyhub.providers_listing_model(&route.model).is_empty() => route.model.clone(),
                 None => {
@@ -264,7 +266,7 @@ impl crate::Router {
                     );
                     continue;
                 }
-            };
+            } };
 
             let pricing = {
                 let config = self.config.load();
@@ -284,7 +286,7 @@ impl crate::Router {
             let mut keys = self
                 .keyhub
                 .free_candidates(provider_name, &published_model, agent_name.as_deref());
-            if keys.is_empty() && attempt_index == 0 {
+            if keys.is_empty() && attempt_index == 0 && normalized_raw.is_none() {
                 // A provider whose inventory has no per-model free key still
                 // has keys; fall back to the provider's free key rather than
                 // skipping the provider entirely.
@@ -335,10 +337,18 @@ impl crate::Router {
                 let Some(_provider_probe) = circuit_breaker.acquire() else { continue; };
                 let Some(_key_probe) = key_circuit_breaker.acquire() else { continue; };
                 // Reserve the key
-                let reserved = match super::reserve_released_key(&self.provider_gates, &self.keyhub,
-                    provider_name, &route.model, &api_key, crate::models::estimate_chat_reservation(request),
-                    super::matching_release_alias(&self.config, &request.model, provider_name, &route.model)) {
+                let estimate = crate::models::estimate_chat_reservation(request);
+                let reservation = if let Some(raw) = normalized_raw.as_deref() {
+                    super::reserve_normalized_key(&self.provider_gates, &self.keyhub, provider_name,
+                        raw, &route.model, &api_key, estimate)
+                } else {
+                    super::reserve_released_key(&self.provider_gates, &self.keyhub, provider_name,
+                        &route.model, &api_key, estimate,
+                        super::matching_release_alias(&self.config, &request.model, provider_name, &route.model))
+                };
+                let reserved = match reservation {
                     Ok(reserved) => reserved,
+                    Err(error) if normalized_raw.is_some() => return Err(error),
                     Err(error) => { last_error = Some(error); continue; }
                 };
                 let Some(mut in_flight_guard) = reserved else {
@@ -727,11 +737,14 @@ impl crate::Router {
             .unwrap_or_else(|| format!("req-{}", Uuid::new_v4()));
 
         // Resolve the model
-        let route = self.resolve(model, agent_name.as_deref())?;
-        // Let the refreshed inventories decide which providers can serve this
-        // model, so failover actually reaches a provider that publishes it.
-        let provider_chain =
-            self.build_provider_chain_for_model(&route.provider_name, &route.model);
+        let (route, normalized_raw) = self.resolve_chat(model, agent_name.as_deref())?;
+        // A compatibility-only normalization is bound to its exact provider.
+        // Normal routes continue to use the existing cross-provider chain.
+        let provider_chain = if normalized_raw.is_some() {
+            vec![route.provider_name.clone()]
+        } else {
+            self.build_provider_chain_for_model(&route.provider_name, &route.model)
+        };
 
         // Build the ordered candidate list (provider + key), filtered by circuit breakers.
         let mut candidates = Vec::new();
@@ -757,10 +770,9 @@ impl crate::Router {
             // refreshed inventory. A fallback that does not publish an
             // equivalent model is skipped instead of being asked for a name it
             // does not know (previously the whole fallback attempt failed).
-            let published_model = match self
-                .keyhub
-                .resolve_model_for_provider(provider_name, &route.model)
-            {
+            let published_model = if normalized_raw.is_some() {
+                route.model.clone()
+            } else { match self.keyhub.resolve_model_for_provider(provider_name, &route.model) {
                 Some(name) => name,
                 None if attempt_index == 0 && self.keyhub.providers_listing_model(&route.model).is_empty() => route.model.clone(),
                 None => {
@@ -771,14 +783,14 @@ impl crate::Router {
                     );
                     continue;
                 }
-            };
+            } };
 
             // Same ordering contract as the non-streaming path: the strategy
             // decides which key goes first, not the order in the config file.
             let mut keys = self
                 .keyhub
                 .free_candidates(provider_name, &published_model, agent_name.as_deref());
-            if keys.is_empty() && attempt_index == 0 {
+            if keys.is_empty() && attempt_index == 0 && normalized_raw.is_none() {
                 if let Some(key) = self.keyhub.any_free_key(provider_name) {
                     keys.push(key);
                 }
@@ -829,6 +841,7 @@ impl crate::Router {
                     provider_cb_key: provider_cb_key.clone(),
                     attempt_index: attempt_index as i64 + key_idx as i64,
                     model: published_model.clone(),
+                    normalized_raw: normalized_raw.clone(),
                 });
             }
         }

@@ -138,7 +138,7 @@ pub(super) fn is_request_selectable(key: &KeyState, now_secs: u64) -> bool {
     // 重新冷却」的重复探测循环。限流 key 的恢复只走 recover_expired 的
     // 到期直通路径；state.json 里遗留的 Probing 态视为不可选（recover_expired
     // 会把它迁回 Available）。
-    key.effective_status() == KeyStatus::Available && !key.is_rate_limited(now_secs)
+    !key.quota_restore_pending && key.effective_status() == KeyStatus::Available && !key.is_rate_limited(now_secs)
 }
 
 pub(super) fn key_usage_sort_key_for_selection(

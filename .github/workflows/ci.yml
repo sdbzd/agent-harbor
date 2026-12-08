@@ -45,7 +45,7 @@ jobs:
           exe=target/release/free-agent-gateway
           if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
           failed=0
-          for suite in smoke.py smoke_protocols.py smoke_responses_stateless.py smoke_stream.py smoke_reload.py smoke_runtime_model_toggle.py smoke_runtime_key_toggle.py; do
+          for suite in smoke.py smoke_protocols.py smoke_responses_stateless.py smoke_stream.py smoke_reload.py smoke_runtime_model_toggle.py smoke_runtime_key_toggle.py smoke_quota_key_isolation.py smoke_normalized_free_route.py; do
             echo "::group::$suite"
             if ! python "scripts/$suite" "$exe"; then failed=1; fi
             echo "::endgroup::"
@@ -64,3 +64,40 @@ jobs:
             db/templates/provider-rules.db
             db/templates/README.md
           if-no-files-found: error
+  windows-artifact-recheck:
+    if: github.event_name == 'pull_request' && github.event.pull_request.number == 16
+    runs-on: windows-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify that the runtime source did not change
+        shell: bash
+        run: |
+          git rev-parse --verify 716b839dd2def27666bc23255b25894322c5f427^{tree}
+          diff -u <(printf '%s\n' .github/workflows/ci.yml scripts/smoke_normalized_free_route.py scripts/smoke_quota_key_isolation.py) <(git diff --name-only 716b839dd2def27666bc23255b25894322c5f427 HEAD)
+      - uses: actions/download-artifact@v4
+        with:
+          name: gateway-test-windows-latest-ced7b58a263da4350b35e02e89a16e8f7ea7a279
+          run-id: 48000043366
+          github-token: ${{ github.token }}
+          path: previous-exact-windows-build
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify and retest the exact Windows executable
+        shell: bash
+        run: |
+          exe=previous-exact-windows-build/target/release/free-agent-gateway.exe
+          echo "99da77ec355a5a95e45de3a9efa30ec2b791ae8762ecc70c068fd0e17fc97aa5  $exe" | sha256sum -c -
+          failed=0
+          for suite in smoke.py smoke_protocols.py smoke_responses_stateless.py smoke_stream.py smoke_reload.py smoke_runtime_model_toggle.py smoke_runtime_key_toggle.py smoke_quota_key_isolation.py smoke_normalized_free_route.py; do
+            echo "::group::$suite"
+            if ! python "scripts/$suite" "$exe"; then failed=1; fi
+            echo "::endgroup::"
+          done
+          exit "$failed"

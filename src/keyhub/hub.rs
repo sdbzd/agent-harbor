@@ -204,6 +204,10 @@ impl KeyHub {
         self.pools.get(provider_name)?.reserve_key_with_tokens(key, estimate)
     }
 
+    pub(crate) fn reserve_exact_free_key(&self, provider: &str, key: &str, estimate: u64, canonical: &str) -> Option<InFlightGuard> {
+        self.pools.get(provider)?.reserve_key_matching(key, estimate, Some(canonical))
+    }
+
     pub fn pending_tokens_for_key_id(&self, provider_name: &str, key_id: &str) -> u64 {
         self.pools.get(provider_name).map_or(0, |pool| pool.pending_tokens_for_key_id(key_id))
     }
