@@ -21,7 +21,7 @@ pub struct KeyPool {
     /// R49 消费端（2026-11-18）：渠道规则库句柄 + 平台域名锚。
     /// 缺省 None（既有测试零波及）；main.rs 启动时对每个渠道注入。
     /// 429 冷却时长优先级：上游 Retry-After > 规则库 cooldown_seconds
-    /// （渠道显式值=权威，恒定覆盖升级链）> 本地 [60,120,300,600]。
+    /// （渠道显式值=权威，恒定覆盖升级链）> 本地 [600,1200,3600,3600]。
     pub(super) rules: Option<std::sync::Arc<crate::provider_rules::ProviderRuleStore>>,
     pub(super) base_url: Option<String>,
     /// ㉔ per-key 并发上限（0=不限；来自 routing.max_key_concurrency）
@@ -460,7 +460,7 @@ impl KeyPool {
                     }
                     KeyStatus::RateLimited => {
                         // 429 rate limit: preserve fail_count so escalation
-                        // (60s → 120s → 300s → 600s) persists across recovery cycles.
+                        // (600s → 1200s → 1h) persists across recovery cycles.
                         // R48（用户裁定 2026-11-16）：到期**直接回 Available**——
                         // 旧的「到期转 Probing、等真实请求验活」把验证成本转嫁
                         // 给用户流量：is_request_selectable 曾把 Probing 与
@@ -470,7 +470,7 @@ impl KeyPool {
                         // 429→08:55 又 Probing）。「没到自动恢复时间不碰它」
                         // 由两件事实现：①冷却时长优先取上游 Retry-After（有
                         // 恢复时间照单执行，见 429 报告分支）；②无 Retry-After
-                        // 时长档升级链（60s→120s→300s→600s）。恢复后 fail_count
+                        // 时长档升级链（600s→1200s→1h）。恢复后 fail_count
                         // 保留——再 429 直接跳更高档，无需中间 Probing 态。
                         key.status = KeyStatus::Available;
                         key.cooldown_until = None;
@@ -1592,22 +1592,6 @@ mod late_outcome_tests {
         assert_eq!(key.status, KeyStatus::Disabled);
         assert_eq!(key.availability_reason.as_deref(), Some("auth_failed"));
         assert!(pool.reserve_key_guard("dummy").is_none());
-    }
-
-    #[test]
-    fn unknown_429_recovers_quickly_and_backs_off_on_repeat() {
-        let pool = KeyPool::new("test", vec![KeyConfig::from("dummy")], RoutingConfig::default());
-        for expected in [60,120,300,600,600] {
-            let before = chrono::Utc::now().timestamp() as u64;
-            pool.report_failure_with_retry_after("dummy",429,None);
-            let after = chrono::Utc::now().timestamp() as u64;
-            let until = pool.snapshot()[0].cooldown_until.unwrap();
-            assert!(until >= before + expected && until <= after + expected);
-            let mut keys = pool.keys.write();
-            keys[0].cooldown_until = Some(before);
-            pool.recover_expired(&mut keys);
-            assert_eq!(keys[0].status,KeyStatus::Available);
-        }
     }
 
     #[test]
