@@ -420,7 +420,8 @@ mod isolated_recovery_invariants {
         hub.set_key_disabled("p",&a,false).unwrap();
         // Enable does not bypass unread accounting; the controlled reload will read it.
         assert!(hub.reserve_key_with_tokens("p","fake-a",20).is_none());
-        hub.update_provider_keys("p",vec![cfg("fake-a"),cfg("fake-b")]);
+        assert_eq!(hub.retry_pending_quota_restores(),1);
+        assert_eq!(hub.retry_pending_quota_restores(),0);
         assert!(hub.reserve_key_with_tokens("p","fake-a",21).is_none());
         assert!(hub.reserve_key_with_tokens("p","fake-a",20).is_some());
         // B's live remaining budget: 60 - 10 actual - 11 still reserved = 39.

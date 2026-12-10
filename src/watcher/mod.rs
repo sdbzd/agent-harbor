@@ -179,6 +179,10 @@ impl Watcher {
 
     /// Run the watcher loop. This is meant to be spawned as a background task.
     pub async fn run(self: Arc<Self>) {
+        self.run_after_startup(false).await;
+    }
+
+    pub async fn run_after_startup(self: Arc<Self>, initial_checked: bool) {
         if !self.config.load().watcher.enabled {
             tracing::info!("Watcher is disabled");
             return;
@@ -189,8 +193,12 @@ impl Watcher {
             std::time::Duration::from_secs(self.config.load().watcher.min_interval_seconds.max(10));
         let jitter_percent = self.config.load().watcher.jitter_percent.clamp(0.0, 0.95);
 
+        let mut skip_first = initial_checked;
         loop {
-            self.check_all().await;
+            if !skip_first {
+                self.check_all().await;
+            }
+            skip_first = false;
             // Add random jitter to avoid fixed-interval background quota probes.
             let jitter = (rand::random::<f64>() * 2.0 * jitter_percent - jitter_percent)
                 * interval.as_secs_f64();
