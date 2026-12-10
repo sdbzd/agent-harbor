@@ -109,44 +109,81 @@ fn enabled(value: Option<&str>) -> bool {
     })
 }
 
+// Batch only on the existing background writer; producers remain nonblocking.
+const BATCH_RECORDS: usize = 128;
+const BATCH_BYTES: usize = 256 * 1024;
+const BATCH_INTERVAL: Duration = Duration::from_millis(200);
+
 async fn write_log(
     mut file: tokio::fs::File,
     mut rx: mpsc::Receiver<Message>,
     counters: Arc<Counters>,
 ) {
     let mut report = tokio::time::interval(Duration::from_secs(30));
+    let mut tick = tokio::time::interval(BATCH_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick.tick().await;
     let mut reported = (0, 0);
-    let mut done = None;
+    let mut done = Vec::new();
+    let mut batch = Vec::with_capacity(BATCH_BYTES);
+    let mut pending = 0u64;
+    let mut failed = false;
     loop {
+        let mut flush = false;
+        let mut finished = false;
         tokio::select! {
             message = rx.recv() => match message {
                 Some(Message::Record(record)) => {
-                    if let Err(error) = append(&mut file, &record).await {
-                        tracing::warn!(kind = ?error.kind(), "TinyBrain shadow log write failed");
-                        counters.log_drops.fetch_add(1, Ordering::Relaxed);
-                        rx.close();
-                        while let Some(message) = rx.recv().await {
-                            match message {
-                                Message::Record(_) => { counters.log_drops.fetch_add(1, Ordering::Relaxed); }
-                                Message::Shutdown(sender) => done = Some(sender),
-                            }
+                    let offset = batch.len();
+                    match serde_json::to_writer(&mut batch, &record) {
+                        Ok(()) => {
+                            batch.push(b'\n');
+                            pending += 1;
+                            flush = pending >= BATCH_RECORDS as u64 || batch.len() >= BATCH_BYTES;
                         }
-                        break;
+                        Err(_) => {
+                            batch.truncate(offset);
+                            counters.log_drops.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
                 Some(Message::Shutdown(sender)) => {
                     rx.close();
-                    done = Some(sender);
+                    done.push(sender);
                 }
-                None => break,
+                None => { flush = true; finished = true; }
             },
+            _ = tick.tick() => { flush = true; },
             _ = report.tick() => report_drops(&counters, &mut reported),
+        }
+        if flush && pending != 0 {
+            let result = async {
+                file.write_all(&batch).await?;
+                file.flush().await
+            }.await;
+            if let Err(error) = result {
+                tracing::warn!(kind = ?error.kind(), "TinyBrain shadow batch write failed");
+                // A partial write is possible. Never replay an ambiguous batch.
+                counters.log_drops.fetch_add(pending, Ordering::Relaxed);
+                failed = true;
+                rx.close();
+                break;
+            }
+            batch.clear();
+            pending = 0;
+        }
+        if finished { break; }
+    }
+    if failed {
+        while let Some(message) = rx.recv().await {
+            match message {
+                Message::Record(_) => { counters.log_drops.fetch_add(1, Ordering::Relaxed); }
+                Message::Shutdown(sender) => done.push(sender),
+            }
         }
     }
     report_drops(&counters, &mut reported);
-    if let Some(done) = done {
-        let _ = done.send(());
-    }
+    for sender in done { let _ = sender.send(()); }
 }
 
 fn report_drops(counters: &Counters, reported: &mut (u64, u64)) {
@@ -162,13 +199,6 @@ fn report_drops(counters: &Counters, reported: &mut (u64, u64)) {
         );
         *reported = current;
     }
-}
-
-async fn append(file: &mut tokio::fs::File, record: &Record) -> io::Result<()> {
-    let mut line = serde_json::to_vec(record)?;
-    line.push(b'\n');
-    file.write_all(&line).await?;
-    file.flush().await
 }
 
 #[derive(Clone, Serialize)]
@@ -463,6 +493,44 @@ mod tests {
             shadow.state.lock().features(&first, Instant::now(), 0)[9],
             1.0
         );
+    }
+
+    #[tokio::test]
+    async fn worker_batches_and_drains_all_accepted_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("batch.jsonl");
+        let shadow = Shadow::start(tokio::fs::File::create(&path).await.unwrap());
+        for _ in 0..(BATCH_RECORDS * 2 + 7) {
+            let (request, first, _) = fixture(&shadow);
+            request.dispatch(1, first.clone(), || vec![first]).finish(Some(true));
+        }
+        shadow.shutdown().await;
+        let data = tokio::fs::read_to_string(path).await.unwrap();
+        assert_eq!(data.lines().count(), BATCH_RECORDS * 2 + 7);
+        for line in data.lines() {
+            let record: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(record["attempts"][0]["success"], true);
+        }
+        assert_eq!(shadow.counters.log_drops.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn worker_flushes_low_volume_without_shutdown() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("interval.jsonl");
+        let shadow = Shadow::start(tokio::fs::File::create(&path).await.unwrap());
+        let (request, first, _) = fixture(&shadow);
+        request.dispatch(1, first.clone(), || vec![first]).finish(Some(true));
+        drop(request);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if tokio::fs::read_to_string(&path).await.unwrap_or_default().lines().count() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        shadow.shutdown().await;
     }
 
     #[tokio::test]
