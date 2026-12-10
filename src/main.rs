@@ -309,7 +309,7 @@ async fn main() -> anyhow::Result<()> {
                     model_meta.clone(),
                     route_learning.clone(),
                     circuit_breaker_registry.clone(),
-                ));
+                ).with_tinybrain_shadow().await);
 
     // ─── Build app state ──────────────────────────────────────────
         // Hot reload: watch config.yaml for provider/key changes (created
@@ -705,6 +705,7 @@ tokio::spawn(async move {
     .with_graceful_shutdown(shutdown_signal())
         .await?;
 
+    shutdown_state.router.shutdown_tinybrain_shadow().await;
     if let Some(meta) = shutdown_state.model_meta.clone() {
         match tokio::task::spawn_blocking(move || meta.flush_telemetry()).await {
             Ok(Ok(())) => {},

@@ -97,6 +97,7 @@ impl crate::Router {
             let cfg = self.config.load();
             crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
         };
+        budget.shadow = self.tinybrain.as_ref().map(|shadow| shadow.request("provider_batch"));
         let request = self.compress_context_if_enabled(&request).await;
         let chain = self.model_fallback_chain(&request.model);
         let mut last_error = None;
@@ -154,6 +155,7 @@ impl crate::Router {
             let cfg = self.config.load();
             crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
         };
+        budget.shadow = self.tinybrain.as_ref().map(|shadow| shadow.request("standard_stream_plan"));
         let request = tokio::time::timeout_at(budget.deadline(), self.compress_context_if_enabled(&request))
             .await.map_err(|_| budget.error())?;
         let chain = self.model_fallback_chain(&request.model);
@@ -205,6 +207,7 @@ impl crate::Router {
             let cfg = self.config.load();
             crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
         };
+        budget.shadow = self.tinybrain.as_ref().map(|shadow| shadow.request("provider_batch"));
         let request = self.compress_context_if_enabled(&request).await;
         self.chat_inner(&request, false, &mut budget).await
     }
@@ -314,7 +317,7 @@ impl crate::Router {
             }
 
             // Try each key
-            for (key_idx, api_key) in keys.into_iter().enumerate() {
+            for (key_idx, api_key) in keys.iter().enumerate() {
                 if !budget.available() { return Err(last_error.unwrap_or_else(|| budget.error())); }
                 let attempt_index = attempt_index as i64;
                 let _is_fallback = attempt_index > 0 || key_idx > 0;
@@ -324,12 +327,12 @@ impl crate::Router {
                     "{}::{}::{}",
                     provider_name,
                     route.model,
-                    crate::keyhub::key_fingerprint(&api_key)
+                    crate::keyhub::key_fingerprint(api_key)
                 );
                 let key_circuit_breaker = self.circuit_breaker_registry.get_or_create(&key_cb_key);
                 let (allowed, cb_state) = key_circuit_breaker.peek();
                 if !allowed {
-                    tracing::debug!(provider = %provider_name, model = %route.model, key = %crate::keyhub::mask_key(&api_key), state = %cb_state, "Key circuit breaker open, skipping key");
+                    tracing::debug!(provider = %provider_name, model = %route.model, key = %crate::keyhub::mask_key(api_key), state = %cb_state, "Key circuit breaker open, skipping key");
                     blocked_circuits.push((key_cb_key.clone(), key_circuit_breaker.cooldown_remaining_secs()));
                     continue;
                 }
@@ -340,10 +343,10 @@ impl crate::Router {
                 let estimate = crate::models::estimate_chat_reservation(request);
                 let reservation = if let Some(raw) = normalized_raw.as_deref() {
                     super::reserve_normalized_key(&self.provider_gates, &self.keyhub, provider_name,
-                        raw, &route.model, &api_key, estimate)
+                        raw, &route.model, api_key, estimate)
                 } else {
                     super::reserve_released_key(&self.provider_gates, &self.keyhub, provider_name,
-                        &route.model, &api_key, estimate,
+                        &route.model, api_key, estimate,
                         super::matching_release_alias(&self.config, &request.model, provider_name, &route.model))
                 };
                 let reserved = match reservation {
@@ -359,7 +362,7 @@ impl crate::Router {
                         attempt_index * 100 + key_idx as i64,
                         provider_name,
                         &route.model,
-                        &api_key,
+                        api_key,
                         "reserve_key failed (in-flight limit or race)",
                         true,
                     );
@@ -374,20 +377,30 @@ impl crate::Router {
 
                 // Send request
                 let dispatch_id = budget.dispatch();
+                let mut shadow_attempt = budget.shadow.as_ref().map(|shadow| {
+                    shadow.dispatch(dispatch_id, shadow.route(provider_name, &published_model, api_key), || {
+                        keys[key_idx..].iter().filter(|key| {
+                            *key == api_key || self.circuit_breaker_registry.get(&format!(
+                                "{}::{}::{}", provider_name, route.model, crate::keyhub::key_fingerprint(key)
+                            )).is_none_or(|breaker| breaker.peek().0)
+                        }).map(|key| shadow.route(provider_name, &published_model, key)).collect()
+                    })
+                });
                 let started = Instant::now();
                 tracing::info!(request_id = %request_id, provider = %provider_name, model = %route.model,
-                    key_id = %crate::keyhub::key_fingerprint(&api_key), attempt_index = dispatch_id,
+                    key_id = %crate::keyhub::key_fingerprint(api_key), attempt_index = dispatch_id,
                     stage = "attempt_start", "Dispatch upstream nonstream request");
                 // A `200` whose message carries nothing is not a usable result. Providers
                 // do return one when they drop a response mid-flight, and passing it on
                 // looks exactly like success — so it is surfaced as an upstream failure and
                 // the request fails over instead.
                 in_flight_guard.mark_dispatched();
-                let response = match tokio::time::timeout_at(budget.deadline(), provider.chat(&api_key, request.clone())).await {
+                let response = match tokio::time::timeout_at(budget.deadline(), provider.chat(api_key, request.clone())).await {
                     Ok(result) => result,
                     Err(_) => {
+                        crate::tinybrain::finish(&mut shadow_attempt, false);
                         crate::router::core::record_request_attempt(&self.model_meta, &request_id, dispatch_id,
-                            provider_name, &route.model, &api_key, false, "gateway_deadline", None, None, None, false);
+                            provider_name, &route.model, api_key, false, "gateway_deadline", None, None, None, false);
                         return Err(budget.error());
                     }
                 };
@@ -401,6 +414,7 @@ impl crate::Router {
                         }
                     });
 
+                crate::tinybrain::finish(&mut shadow_attempt, result.is_ok());
                 match result {
                     Ok(response) => {
                         in_flight_guard.mark_accounted();
@@ -425,7 +439,7 @@ impl crate::Router {
 
                         self.keyhub.report_reserved_success(
                             provider_name,
-                            &api_key,
+                            api_key,
                             usage_prompt,
                             usage_completion,
                         );
@@ -442,7 +456,7 @@ impl crate::Router {
                             dispatch_id,
                             provider_name,
                             &route.model,
-                            &api_key,
+                            api_key,
                             true,
                             "",
                             None,
@@ -452,7 +466,7 @@ impl crate::Router {
                         );
 
                         tracing::info!(request_id = %request_id, provider = %provider_name, model = %route.model,
-                            key_id = %crate::keyhub::key_fingerprint(&api_key), stage = "attempt_end", outcome = "success",
+                            key_id = %crate::keyhub::key_fingerprint(api_key), stage = "attempt_end", outcome = "success",
                             elapsed_ms = started.elapsed().as_millis() as u64, prompt_tokens = ?usage_prompt,
                             completion_tokens = ?usage_completion, tokens_reported = usage_reported, "Upstream nonstream attempt ended");
                         return Ok(response);
@@ -471,7 +485,7 @@ impl crate::Router {
                             dispatch_id,
                             provider_name,
                             &route.model,
-                            &api_key,
+                            api_key,
                             false,
                             error.category(),
                             Some(error.http_status()),
@@ -495,11 +509,11 @@ impl crate::Router {
                             // straight back into rotation after every restart — and the
                             // pool never learned the limit from the 429.
                             self.keyhub
-                                .report_gateway_error(provider_name, &api_key, &error);
+                                .report_gateway_error(provider_name, api_key, &error);
                             if should_force_key_cooldown_for_stream_body(&error) {
                                 self.keyhub.record_model_error(
                                     provider_name,
-                                    &api_key,
+                                    api_key,
                                     &crate::error::sanitize_diagnostic(&error.to_string()),
                                 );
                             }
@@ -523,7 +537,7 @@ impl crate::Router {
                         {
                             self.keyhub.record_attempt_failure(
                                 provider_name,
-                                &api_key,
+                                api_key,
                                 error.http_status(),
                             );
                         }
@@ -551,7 +565,7 @@ impl crate::Router {
                             &format!("{}-{}", request_id, attempt_index),
                             provider_name,
                             &route.model,
-                            &api_key,
+                            api_key,
                             &error,
                         );
 
@@ -559,7 +573,7 @@ impl crate::Router {
                             crate::error_classifier::ErrorKind::Timeout | crate::error_classifier::ErrorKind::ConnectionError
                             | crate::error_classifier::ErrorKind::UpstreamSharedRateLimit | crate::error_classifier::ErrorKind::ServerError);
                         tracing::info!(request_id = %request_id, provider = %provider_name, model = %route.model,
-                            key_id = %crate::keyhub::key_fingerprint(&api_key), stage = "attempt_end", outcome = "error",
+                            key_id = %crate::keyhub::key_fingerprint(api_key), stage = "attempt_end", outcome = "error",
                             error_kind = ?error_kind, elapsed_ms = started.elapsed().as_millis() as u64, stop_siblings,
                             "Upstream nonstream attempt ended");
                         last_error = Some(error);
@@ -714,6 +728,7 @@ impl crate::Router {
             let cfg = self.config.load();
             crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
         };
+        budget.shadow = self.tinybrain.as_ref().map(|shadow| shadow.request("standard_stream_plan"));
         let request = self.compress_context_if_enabled(request).await;
         self.chat_stream_inner(&request, false, &mut budget).await
     }
@@ -901,6 +916,7 @@ impl crate::Router {
                 in_flight_guard,
                 probe_permits,
                 attempt_started,
+                mut shadow_attempt,
             } => {
                 // Context needed to record mid-stream failures.
                 let keyhub = self.keyhub.clone();
@@ -992,6 +1008,9 @@ impl crate::Router {
                                     stage = "attempt_end", route = "standard", phase = "stream_body", outcome = "error",
                                     elapsed_ms = attempt_started.elapsed().as_millis() as u64, error_kind = error.category(),
                                     "Upstream stream ended with error");
+                                if !error.is_client_disconnect() {
+                                    crate::tinybrain::finish(&mut shadow_attempt, false);
+                                }
                                 // Explicit error handling owns settlement from here.
                                 cancellation.settle_partial();
                                 if error.is_client_disconnect() {
@@ -1042,6 +1061,7 @@ impl crate::Router {
                         }
                     }
 
+                    crate::tinybrain::finish(&mut shadow_attempt, true);
                     cancellation.disarm();
                     // The body completed, so this attempt counts as a success. Booking it
                     // when the first chunk arrived counted a stream that later died
@@ -1113,6 +1133,7 @@ impl crate::Router {
             let cfg = self.config.load();
             crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
         };
+        budget.shadow = self.tinybrain.as_ref().map(|shadow| shadow.request("generic_provider_batch"));
         let embedding_tokens = if endpoint.trim_start_matches('/') == "embeddings" {
             Some(crate::models::estimate_embedding_tokens(body.get("input")).ok_or_else(|| {
                 GatewayError::InvalidRequest("Embeddings input must be text or token IDs".into())
@@ -1149,10 +1170,10 @@ impl crate::Router {
                 keys.push(key);
             }
 
-            for api_key in keys {
+            for (key_idx, api_key) in keys.iter().enumerate() {
                 if !budget.available() { return Err(last_error.unwrap_or_else(|| budget.error())); }
                 let reserved = match super::reserve_released_key(&self.provider_gates, &self.keyhub,
-                    &provider_name, &route.model, &api_key, u64::from(embedding_tokens.unwrap_or(0)),
+                    &provider_name, &route.model, api_key, u64::from(embedding_tokens.unwrap_or(0)),
                     super::matching_release_alias(&self.config, model, &provider_name, &route.model)) {
                     Ok(reserved) => reserved,
                     Err(error) => { last_error = Some(error); continue; }
@@ -1165,7 +1186,7 @@ impl crate::Router {
                         0,
                         &provider_name,
                         &route.model,
-                        &api_key,
+                        api_key,
                         "reserve_key failed (generic endpoint)",
                         true,
                     );
@@ -1178,46 +1199,53 @@ impl crate::Router {
                     provider = %provider_name,
                     endpoint = %endpoint,
                     model = %upstream_model,
-                    key = %crate::keyhub::mask_key(&api_key),
+                    key = %crate::keyhub::mask_key(api_key),
                     "Starting provider generic OpenAI request"
                 );
 
                 let dispatch_id = budget.dispatch();
+                let mut shadow_attempt = budget.shadow.as_ref().map(|shadow| {
+                    shadow.dispatch(dispatch_id, shadow.route(&provider_name, &upstream_model, api_key), || {
+                        keys[key_idx..].iter().map(|key| shadow.route(&provider_name, &upstream_model, key)).collect()
+                    })
+                });
                 let started = Instant::now();
                 in_flight_guard.mark_dispatched();
                 let response = match tokio::time::timeout_at(budget.deadline(),
-                    provider.post_json(&api_key, endpoint, body.clone())).await {
+                    provider.post_json(api_key, endpoint, body.clone())).await {
                     Ok(result) => result,
                     Err(_) => {
+                        crate::tinybrain::finish(&mut shadow_attempt, false);
                         crate::router::core::record_request_attempt(&self.model_meta, &request_id, dispatch_id,
-                            &provider_name, &upstream_model, &api_key, false, "gateway_deadline", None, None, None, dispatch_id > 1);
+                            &provider_name, &upstream_model, api_key, false, "gateway_deadline", None, None, None, dispatch_id > 1);
                         return Err(budget.error());
                     }
                 };
+                crate::tinybrain::finish(&mut shadow_attempt, response.is_ok());
                 match response {
                     Ok(response) => {
                         let (reported_prompt, reported_completion) = crate::models::extract_usage(&response.body);
                         let prompt = reported_prompt.or(embedding_tokens);
                         let completion = reported_completion.or(embedding_tokens.map(|_| 0));
                         in_flight_guard.mark_accounted();
-                        self.keyhub.report_reserved_success(&provider_name, &api_key, prompt, completion);
+                        self.keyhub.report_reserved_success(&provider_name, api_key, prompt, completion);
                         record_model_usage(&self.model_meta, &provider_name, &upstream_model, true,
                             prompt, completion, reported_prompt.is_some()
                                 && (reported_completion.is_some() || embedding_tokens.is_some()),
                             Some(started.elapsed().as_millis() as u64));
                         crate::router::core::record_request_attempt(&self.model_meta, &request_id, dispatch_id,
-                            &provider_name, &upstream_model, &api_key, true, "success", Some(response.status), None, None, dispatch_id > 1);
+                            &provider_name, &upstream_model, api_key, true, "success", Some(response.status), None, None, dispatch_id > 1);
                         return Ok(response);
                     }
                     Err(error) => {
                         in_flight_guard.mark_if_rejected(&error);
                         let status_code = error.http_status();
                         crate::router::core::record_request_attempt(&self.model_meta, &request_id, dispatch_id,
-                            &provider_name, &upstream_model, &api_key, false, error.category(),
+                            &provider_name, &upstream_model, api_key, false, error.category(),
                             Some(status_code), Some(&crate::error::sanitize_diagnostic(&error.to_string())),
                             crate::router::core::attempt_ledger_cooldown_seconds(&error), dispatch_id > 1);
                         self.keyhub
-                            .report_gateway_error(&provider_name, &api_key, &error);
+                            .report_gateway_error(&provider_name, api_key, &error);
                         if let Some(ref meta) = self.model_meta {
                             meta.learn_from_failure(
                                 &provider_name,
@@ -1231,7 +1259,7 @@ impl crate::Router {
                             provider = %provider_name,
                             endpoint = %endpoint,
                             model = %upstream_model,
-                            key = %crate::keyhub::mask_key(&api_key),
+                            key = %crate::keyhub::mask_key(api_key),
                             http_status = status_code,
                             error_category = error.category(),
                             error = %crate::error::sanitize_diagnostic(&error.to_string()),

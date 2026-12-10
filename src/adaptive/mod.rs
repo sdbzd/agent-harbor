@@ -229,6 +229,10 @@ pub async fn chat(
     let generated_id = format!("req-{}", uuid::Uuid::new_v4());
     let request_id = request.request_id.as_deref().unwrap_or(&generated_id);
     let selections = select_model_candidates_with_profile(state, &scope, &request, &profile, Some(request_id))?;
+    let shadow = state.router.tinybrain.as_ref().map(|shadow| shadow.request("adaptive_plan"));
+    let mut shadow_candidates = shadow.as_ref().map(|shadow| {
+        selections.iter().map(|c| shadow.route(&c.provider, &c.model, &c.api_key)).collect()
+    });
     // 质量闸门配置：热加载，一次请求只读一次。
     let quality_config = state.config.load().routing.quality_guard;
     let mut plan = decision::CandidatePlan::new(selections);
@@ -315,6 +319,10 @@ pub async fn chat(
             .or(attempt_request.agent_name);
         attempt_request.stream = Some(false);
         let dispatch_id = budget.dispatch();
+        let mut shadow_attempt = shadow.as_ref().map(|shadow| {
+            shadow.dispatch(dispatch_id, shadow.route(&selection.provider, &selection.model, &selection.api_key),
+                || shadow_candidates.take().unwrap_or_default())
+        });
         let started = std::time::Instant::now();
 
         tracing::info!(
@@ -339,6 +347,7 @@ pub async fn chat(
         ).await {
             Ok(result) => result,
             Err(_) => {
+                crate::tinybrain::finish(&mut shadow_attempt, false);
                 // This is a request-wide deadline, not proof the provider or key is unhealthy.
                 record_request_attempt(
                     &state.model_meta, request_id, dispatch_id,
@@ -358,6 +367,7 @@ pub async fn chat(
                 if let Some(issue) =
                     quality::detect_response_quality(&response.body, &quality_config)
                 {
+                    crate::tinybrain::finish(&mut shadow_attempt, false);
                     let (prompt_tokens, completion_tokens, reported) = crate::models::extract_usage_or_estimate(
                         &response.body, crate::models::estimate_message_tokens(&request.messages),
                     );
@@ -384,6 +394,7 @@ pub async fn chat(
                 let (prompt_tokens, completion_tokens, reported) = crate::models::extract_usage_or_estimate(
                     &response.body, crate::models::estimate_message_tokens(&request.messages),
                 );
+                crate::tinybrain::finish(&mut shadow_attempt, true);
                 outcome::record_success(state, &scope, &profile, &selection, request_id,
                     dispatch_id, response.status, started.elapsed(), None,
                     (prompt_tokens, completion_tokens), reported);
@@ -392,6 +403,7 @@ pub async fn chat(
                 return Ok(response);
             }
             Err(error) => {
+                crate::tinybrain::finish(&mut shadow_attempt, false);
                 in_flight_guard.mark_if_rejected(&error);
                 report_adaptive_failure(
                     state,
