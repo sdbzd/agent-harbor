@@ -320,6 +320,10 @@ pub async fn chat_stream(
         .clone()
         .unwrap_or_else(|| format!("req-{}", uuid::Uuid::new_v4()));
     let selections = select_model_candidates_with_profile(state, &scope, &request, &profile, Some(&request_id))?;
+    let shadow = state.router.tinybrain.as_ref().map(|shadow| shadow.request("adaptive_plan"));
+    let mut shadow_candidates = shadow.as_ref().map(|shadow| {
+        selections.iter().map(|c| shadow.route(&c.provider, &c.model, &c.api_key)).collect()
+    });
     // 质量闸门配置：热加载，一次请求只读一次。
     let quality_config = state.config.load().routing.quality_guard;
     let stream_end_policies = state.config.load().routing.stream_end_policies.clone();
@@ -407,6 +411,10 @@ pub async fn chat_stream(
             .or(attempt_request.agent_name);
         attempt_request.stream = Some(true);
         let dispatch_id = budget.dispatch();
+        let mut shadow_attempt = shadow.as_ref().map(|shadow| {
+            shadow.dispatch(dispatch_id, shadow.route(&selection.provider, &selection.model, &selection.api_key),
+                || shadow_candidates.take().unwrap_or_default())
+        });
         let started = std::time::Instant::now();
 
         tracing::info!(
@@ -434,6 +442,7 @@ pub async fn chat_stream(
         ).await {
             Ok(result) => result,
             Err(_) if tokio::time::Instant::now() >= deadline => {
+                crate::tinybrain::finish(&mut shadow_attempt, false);
                 tracing::info!(request_id = %request_id, attempt_index = dispatch_id,
                     stage = "stream_open_deadline", phase = "response_headers", route = "adaptive",
                     elapsed_ms = started.elapsed().as_millis() as u64,
@@ -449,6 +458,9 @@ pub async fn chat_stream(
             Err(_) => Err(GatewayError::Timeout("adaptive stream open timed out".into())),
         };
         let headers_elapsed = started.elapsed();
+        if opened.is_ok() && let Some(attempt) = &mut shadow_attempt {
+            attempt.headers(headers_elapsed);
+        }
         let first_answer = std::sync::Arc::new(std::sync::OnceLock::new());
         let mut stream = match opened {
             Ok(stream) => crate::providers::sse::normalize_observed(
@@ -463,6 +475,7 @@ pub async fn chat_stream(
                     started, headers_elapsed).with_first_answer(first_answer.clone())),
             ),
             Err(error) => {
+                crate::tinybrain::finish(&mut shadow_attempt, false);
                 in_flight_guard.mark_if_rejected(&error);
                 tracing::info!(request_id = %request_id, attempt_index = dispatch_id,
                     stage = "attempt_end", phase = "response_headers", outcome = "error", route = "adaptive",
@@ -592,6 +605,7 @@ pub async fn chat_stream(
         }
 
         if tokio::time::Instant::now() >= deadline {
+            crate::tinybrain::finish(&mut shadow_attempt, false);
             if precommit_usage.0.is_some() && precommit_usage.1.is_some() {
                 state.keyhub.add_stream_token_usage(&selection.provider, &selection.api_key, precommit_usage.0, precommit_usage.1);
                 in_flight_guard.mark_accounted();
@@ -612,6 +626,7 @@ pub async fn chat_stream(
         }
 
         if let Some(issue) = quality_issue {
+            crate::tinybrain::finish(&mut shadow_attempt, false);
             in_flight_guard.mark_accounted();
             report_quality_rejection(
                 state,
@@ -638,6 +653,7 @@ pub async fn chat_stream(
         }
 
         if let Some(error) = replaceable {
+            crate::tinybrain::finish(&mut shadow_attempt, false);
             // A complete upstream usage pair can settle the reservation.
             // Without it, keep the existing uncertain hold (do not charge
             // observed estimates on top of the same reservation).
@@ -664,6 +680,7 @@ pub async fn chat_stream(
         if stream_finished {
             // 流在攒够 `min_chars` 前就结束了：用 finish() 做最后一次判定。
             if let Some(issue) = guard.finish() {
+                crate::tinybrain::finish(&mut shadow_attempt, false);
                 in_flight_guard.mark_accounted();
                 report_quality_rejection(
                     state,
@@ -689,6 +706,7 @@ pub async fn chat_stream(
                 continue;
             }
             if buffered.is_empty() {
+                crate::tinybrain::finish(&mut shadow_attempt, false);
                 let error = GatewayError::UpstreamError(
                     "upstream closed stream without data".into(),
                 );
@@ -774,6 +792,7 @@ pub async fn chat_stream(
                     )))),
                 };
                 let Some(chunk) = next else {
+                    crate::tinybrain::finish(&mut shadow_attempt, true);
                     cancellation.disarm();
                     // The normalized stream has validated the terminal event.
                     // Book the request and token usage together, exactly once.
@@ -822,6 +841,9 @@ pub async fn chat_stream(
                             stage = "attempt_end", phase = "stream_body", route = "adaptive", outcome = "error",
                             elapsed_ms = started.elapsed().as_millis() as u64, error_kind = error.category(),
                             "Adaptive upstream stream ended with error");
+                        if !error.is_client_disconnect() {
+                            crate::tinybrain::finish(&mut shadow_attempt, false);
+                        }
                         cancellation.settle_partial();
                         record_request_attempt(
                             &model_meta, &stream_request_id, dispatch_id,

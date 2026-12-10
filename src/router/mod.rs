@@ -125,6 +125,7 @@ pub struct Router {
     /// strategy never actually rotates: one provider takes all the traffic while an
     /// equally capable sibling sits idle.
     round_robin_cursor: AtomicUsize,
+    pub(crate) tinybrain: Option<Arc<crate::tinybrain::Shadow>>,
 }
 
 impl Router {
@@ -193,6 +194,19 @@ impl Router {
             route_learning,
             circuit_breaker_registry,
             round_robin_cursor: AtomicUsize::new(0),
+            tinybrain: None,
+        }
+    }
+
+    /// Initialize the test-branch shadow worker for the gateway process.
+    pub async fn with_tinybrain_shadow(mut self) -> Self {
+        self.tinybrain = crate::tinybrain::Shadow::from_env().await;
+        self
+    }
+
+    pub async fn shutdown_tinybrain_shadow(&self) {
+        if let Some(shadow) = &self.tinybrain {
+            shadow.shutdown().await;
         }
     }
 
