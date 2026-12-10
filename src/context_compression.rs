@@ -192,7 +192,10 @@ pub async fn compress_text(command: &str, text: &str, timeout_secs: u64) -> Stri
     if file.write_all(text.as_bytes()).is_err() { return text.to_string(); }
     drop(file);
     args.push(temp.0.to_string_lossy().into_owned());
-    let mut child = match Command::new(command)
+    let mut process = Command::new(command);
+    #[cfg(windows)]
+    process.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    let mut child = match process
         .arg(sub)
         .args(&args)
         .stdin(std::process::Stdio::null())
