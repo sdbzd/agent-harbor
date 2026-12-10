@@ -30,6 +30,7 @@ pub mod router;
 pub mod scoring;
 pub mod state;
 pub mod watcher;
+mod tinybrain;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

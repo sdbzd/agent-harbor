@@ -44,6 +44,7 @@ pub(crate) struct AttemptBudget {
     deadline: tokio::time::Instant,
     max_attempts: u32,
     dispatched: u32,
+    pub(crate) shadow: Option<crate::tinybrain::Request>,
 }
 
 impl AttemptBudget {
@@ -55,6 +56,7 @@ impl AttemptBudget {
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(total_secs),
             max_attempts: retry.map_or(8, |r| r.attempts.max(1)),
             dispatched: 0,
+            shadow: None,
         }
     }
     pub(crate) fn restrict_deadline(&mut self, deadline: tokio::time::Instant) {

@@ -37,6 +37,7 @@ pub(super) enum OpenedStream {
         in_flight_guard: crate::keyhub::InFlightGuard,
         probe_permits: (crate::circuit_breaker::ProbePermit, crate::circuit_breaker::ProbePermit),
         attempt_started: std::time::Instant,
+        shadow_attempt: Option<crate::tinybrain::Attempt>,
     },
     /// Every candidate failed.
     Failed(GatewayError),
@@ -140,6 +141,11 @@ pub(super) async fn open_failover_stream(
         let mut dispatched_candidate = candidate.clone();
         dispatched_candidate.attempt_index = budget.dispatch();
         let candidate = &dispatched_candidate;
+        let mut shadow_attempt = budget.shadow.as_ref().map(|shadow| {
+            shadow.dispatch(candidate.attempt_index,
+                shadow.route(&candidate.provider_name, &attempt_request.model, &candidate.api_key),
+                || candidates.iter().map(|c| shadow.route(&c.provider_name, &c.model, &c.api_key)).collect())
+        });
         let attempt_started = std::time::Instant::now();
         let candidate_deadline = budget.deadline().min(tokio::time::Instant::now() + FIRST_CHUNK_TIMEOUT);
         tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
@@ -150,6 +156,7 @@ pub(super) async fn open_failover_stream(
             provider.chat_stream(&candidate.api_key, attempt_request)).await {
             Ok(result) => result,
             Err(_) if tokio::time::Instant::now() >= budget.deadline() => {
+                crate::tinybrain::finish(&mut shadow_attempt, false);
                 tracing::info!(request_id, attempt_index = candidate.attempt_index,
                     stage = "stream_open_deadline", phase = "response_headers",
                     elapsed_ms = attempt_started.elapsed().as_millis() as u64,
@@ -162,6 +169,9 @@ pub(super) async fn open_failover_stream(
         };
 
         let headers_elapsed = attempt_started.elapsed();
+        if result.is_ok() && let Some(attempt) = &mut shadow_attempt {
+            attempt.headers(headers_elapsed);
+        }
         let mut stream = match result {
             Ok(stream) => crate::providers::sse::normalize_observed(
                 stream,
@@ -175,6 +185,7 @@ pub(super) async fn open_failover_stream(
                     attempt_started, headers_elapsed)),
             ),
             Err(error) => {
+                crate::tinybrain::finish(&mut shadow_attempt, false);
                 in_flight_guard.mark_if_rejected(&error);
                 // 首块之前的失败也必须落 attempt 账本：否则 429 余额不足、
                 // 连接失败这类错误在 UI 的请求轨迹里完全不可见（用户只看到
@@ -263,9 +274,11 @@ pub(super) async fn open_failover_stream(
                     in_flight_guard,
                     probe_permits: (provider_probe, key_probe),
                     attempt_started,
+                    shadow_attempt,
                 };
             }
             Ok(Some(Err(error))) => {
+                crate::tinybrain::finish(&mut shadow_attempt, false);
                 // First chunk failed; nothing emitted yet, so failover is safe.
                 record_attempt_failure(model_meta, request_id, candidate, &error);
                 record_stream_failure(
@@ -295,6 +308,7 @@ pub(super) async fn open_failover_stream(
                 continue;
             }
             Ok(None) => {
+                crate::tinybrain::finish(&mut shadow_attempt, false);
                 // Upstream closed without any data.
                 let error = GatewayError::UpstreamError(
                     "upstream closed stream without data".into(),
@@ -319,6 +333,7 @@ pub(super) async fn open_failover_stream(
                 continue;
             }
             Err(_elapsed) if tokio::time::Instant::now() >= budget.deadline() => {
+                crate::tinybrain::finish(&mut shadow_attempt, false);
                 tracing::info!(request_id, attempt_index = candidate.attempt_index,
                     stage = "stream_open_deadline", phase = "first_event",
                     response_headers_ms = headers_elapsed.as_millis() as u64,
@@ -329,6 +344,7 @@ pub(super) async fn open_failover_stream(
                 return OpenedStream::Failed(error);
             }
             Err(_elapsed) => {
+                crate::tinybrain::finish(&mut shadow_attempt, false);
                 // First chunk did not arrive within FIRST_CHUNK_TIMEOUT:
                 // treat as a timeout failure and fail over to the next candidate.
                 let error = GatewayError::Timeout(format!(
