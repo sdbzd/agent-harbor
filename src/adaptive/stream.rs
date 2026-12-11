@@ -331,7 +331,6 @@ pub async fn chat_stream(
                 &selection.provider, provider.base_url(), &selection.model, selection.allow_paid)
         };
         if let Err(error) = pricing {
-            crate::live_flow::attempt(&request_id, &selection.provider, &selection.model, dispatch_id, error.category());
                 last_error = Some(error);
             failed_deployments.insert(deployment);
             continue;
