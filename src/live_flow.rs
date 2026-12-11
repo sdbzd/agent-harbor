@@ -46,6 +46,8 @@ fn age(now: u64, stamp: &AtomicU64) -> Option<u64> {
 }
 #[derive(Default)]
 struct Meter {
+    first_response: AtomicU64,
+    started_tick: AtomicU64,
     bytes: AtomicU64,
     chunks: AtomicU64,
     upstream_bytes: AtomicU64,
@@ -121,6 +123,7 @@ impl Drop for RequestFlow {
 pub async fn with_request<T>(fut: impl Future<Output=T>) -> T {
     let id = format!("flow-{}", uuid::Uuid::new_v4());
     let meter = Arc::new(Meter::default());
+    meter.started_tick.store(tick(), Ordering::Relaxed);
     observe(&id, &meter, EventKind::Begin);
     CURRENT.scope(Arc::new(RequestFlow { id, ended: AtomicBool::new(false), meter }), fut).await
 }
@@ -138,7 +141,9 @@ pub fn response(bytes: usize) {
     let _ = CURRENT.try_with(|flow| {
         add_bytes(&flow.meter.bytes, bytes);
         flow.meter.chunks.fetch_add(1, Ordering::Relaxed);
-        flow.meter.last_response.store(tick(), Ordering::Release);
+        let now = tick();
+        let _ = flow.meter.first_response.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+        flow.meter.last_response.store(now, Ordering::Release);
     });
 }
 /// Observe a normalized upstream data frame, before downstream relay or replay.
@@ -182,6 +187,7 @@ pub async fn snapshot() -> axum::Json<serde_json::Value> {
         let status = if r.ended.is_none() && last.is_some() { "responding" } else { r.status.as_str() };
         serde_json::json!({
         "id":r.id,"elapsed_ms":r.ended.unwrap_or(now).saturating_duration_since(r.started).as_millis() as u64,
+        "first_data_ms": { let first=r.meter.first_response.load(Ordering::Relaxed); let start=r.meter.started_tick.load(Ordering::Relaxed); if first>0 && start>0 { Some(first.saturating_sub(start)) } else { None } },
         "last_response_ms":last,
         "last_upstream_ms":age(now_tick,&r.meter.last_upstream),
         "upstream_bytes":r.meter.upstream_bytes.load(Ordering::Relaxed),
