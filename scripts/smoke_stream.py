@@ -302,4 +302,5 @@ providers:
                 upstream.shutdown()
 
 # Independent, isolated Console live-flow contract.
-subprocess.run([sys.executable, str(Path(__file__).with_name("smoke_live_flow.py")), str(exe)], check=True)
+for concurrency in (1, 8, 32, 128):
+    subprocess.run([sys.executable, str(Path(__file__).with_name("smoke_live_flow.py")), str(exe), str(concurrency)], check=True)

@@ -2,6 +2,7 @@
 import concurrent.futures as futures
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import socket
@@ -14,6 +15,8 @@ from urllib.error import URLError
 from urllib.request import Request, build_opener, ProxyHandler
 
 binary = str(Path(sys.argv[1]).resolve())
+n = int(sys.argv[2]) if len(sys.argv) > 2 else 2; assert n in (1,2,8,32,128)
+ThreadingHTTPServer.request_queue_size=256
 opener = build_opener(ProxyHandler({}))
 release = Event()
 sent = []
@@ -45,7 +48,7 @@ with ThreadingHTTPServer(("127.0.0.1",0),Upstream) as upstream, tempfile.Tempora
         s.bind(("127.0.0.1",0))
         port = s.getsockname()[1]
     cfg = Path(d)/"config.yaml"
-    cfg.write_text(f"""server: {{host: 127.0.0.1, port: {port}, request_timeout: 20}}
+    cfg.write_text(f"""server: {{host: 127.0.0.1, port: {port}, request_timeout: 20, max_concurrent_requests: 160}}
 keys_file: ''
 watcher: {{enabled: false, startup_check: true}}
 routing:
@@ -94,17 +97,19 @@ providers:
         try:
             eventually(lambda: http("/health/live")[0]==200,timeout=10)
             eventually(lambda: any(x["id"]=="mock-model" for x in json.loads(http("/v1/models")[2])["data"]))
-            with futures.ThreadPoolExecutor(max_workers=2) as pool:
+            with futures.ThreadPoolExecutor(max_workers=n) as pool:
                 def request(path,model):
                     return http(path,{"model":model,"stream":True,"messages":[{"role":"user","content":"synthetic smoke"}]})
-                outcomes=[pool.submit(request,"/v1/chat/completions","mock-model"),
-                          pool.submit(request,"/auto/v1/chat/completions","coding-auto")]
+                outcomes=[pool.submit(request,*pair) for pair in
+                          [("/v1/chat/completions","mock-model") if i%2==0 else ("/auto/v1/chat/completions","coding-auto") for i in range(n)]]
+                seen={}
                 try:
                     def waiting():
                         rows=live()
-                        return rows if rows is not None and len(rows)==2 and all(row["status"]=="waiting" and len(row["attempts"])==1 for row in rows) else None
+                        for row in (rows or []): seen.setdefault(row["id"],row["elapsed_ms"])
+                        return rows if rows is not None and len(rows)==n and all(row["status"]=="waiting" and len(row["attempts"])==1 for row in rows) else None
                     rows=eventually(waiting)
-                    assert len({row["id"] for row in rows})==2
+                    assert len({row["id"] for row in rows})==n
                     assert all(row["id"]!="shared-test-id" and row["bytes"]==0 for row in rows)
                 finally: release.set()
                 for f in outcomes:
@@ -112,11 +117,12 @@ providers:
                     assert st==200 and h["X-Request-Id"]=="shared-test-id" and b.count(b"data: [DONE]")==1
                 def ended():
                     rows=live()
-                    return rows if rows is not None and len(rows)==2 and all(row["status"]=="finished" for row in rows) else None
+                    return rows if rows is not None and len(rows)==n and all(row["status"]=="finished" for row in rows) else None
                 rows=eventually(ended)
                 assert all(row["bytes"]>0 and row["last_response_ms"] is not None for row in rows)
-                assert len(sent)==2
-                print("PASS Standard + Auto: independent monitoring IDs, equal external IDs, one dispatch/DONE each, two terminal rows, payload excluded")
+                assert len(sent)==n
+                assert snapshot()["dropped"] == 0, "monitor discarded an observation"
+                print("PASS parallel",n,"first-snapshot-p95-ms", sorted(seen.values())[math.ceil(.95*n)-1], "max-ms", max(seen.values()),"dropped-events",snapshot()["dropped"])
         except BaseException:
             log.flush()
             log.seek(0)
