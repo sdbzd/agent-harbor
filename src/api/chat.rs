@@ -85,6 +85,7 @@ pub async fn chat_completions(
 
     match result {
         Ok(response) => {
+            if !is_stream { crate::live_flow::finish(&request_id, "finished"); }
             tracing::info!(
                 request_id = %request_id,
                 stage = "request_complete",
@@ -101,6 +102,7 @@ pub async fn chat_completions(
             response
         }
         Err(e) => {
+            crate::live_flow::finish(&request_id, "failed");
             tracing::error!(
                 request_id = %request_id,
                 stage = "request_complete",
