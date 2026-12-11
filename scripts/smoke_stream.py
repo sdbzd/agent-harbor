@@ -304,3 +304,6 @@ providers:
 # Independent, isolated Console live-flow contract.
 for concurrency in (1, 8, 32, 128):
     subprocess.run([sys.executable, str(Path(__file__).with_name("smoke_live_flow.py")), str(exe), str(concurrency)], check=True)
+
+# Cover both protocols through the same CI smoke suite on Linux and Windows.
+subprocess.run([sys.executable, str(Path(__file__).with_name("smoke_observation_scope.py")), str(exe)], check=True)

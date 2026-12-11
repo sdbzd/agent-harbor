@@ -90,6 +90,7 @@ impl Shadow {
         Request(Arc::new(RequestInner {
             shadow: self.clone(),
             scope,
+            observation_id: crate::live_flow::observation_id(),
             record: Mutex::new(None),
         }))
     }
@@ -250,6 +251,7 @@ pub(crate) struct Request(Arc<RequestInner>);
 struct RequestInner {
     shadow: Arc<Shadow>,
     scope: &'static str,
+    observation_id: Option<String>,
     // Attempts in one request are sequential. The writer never holds this lock.
     record: Mutex<Option<Record>>,
 }
@@ -302,7 +304,8 @@ impl Request {
                     .max_by(|(_, a), (_, b)| a.blend_score.total_cmp(&b.blend_score))
                 {
                     *self.0.record.lock() = Some(Record {
-                        request_id: uuid::Uuid::new_v4().to_string(),
+                        request_id: self.0.observation_id.clone()
+                            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
                         ts,
                         candidate_scope: self.0.scope,
                         model_pick: best.route.key_id,

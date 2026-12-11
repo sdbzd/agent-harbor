@@ -210,6 +210,7 @@ pub(crate) fn relay_sse(
                     total_chunks += 1;
                     let flow_len = bytes.len();
                     let flow_data = bytes.starts_with(b"data:") && !terminal_seen;
+                    let useful = flow_data && crate::live_flow::chat_frame_is_useful(&bytes);
                     if !matches!(tokio::time::timeout(send_timeout, tx.send(Ok(bytes))).await, Ok(Ok(()))) {
                         crate::live_flow::finish("cancelled");
                         tracing::info!(request_id = %req_id, stage = "relay_end", outcome = "downstream_unavailable", chunks = total_chunks, elapsed_ms = relay_started.elapsed().as_millis() as u64, "Stream relay ended");
@@ -221,6 +222,7 @@ pub(crate) fn relay_sse(
                             "First SSE event queued to HTTP response; client receipt not measured");
                     }
                     if flow_data { crate::live_flow::response(flow_len); }
+                    if useful { crate::live_flow::useful_output(); }
                 }
                 Some(Err(e)) => {
                     crate::live_flow::finish("failed");

@@ -1,5 +1,7 @@
 //! Bounded, best-effort request flow telemetry. No payloads or credentials.
 use serde::Serialize;
+use futures::Stream;
+use serde_json::Value;
 use std::{collections::VecDeque, sync::{LazyLock, Mutex}, time::Instant};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -80,6 +82,10 @@ struct Meter {
     upstream_bytes: AtomicU64,
     last_response: AtomicU64,
     last_upstream: AtomicU64,
+    first_useful: AtomicU64,
+    last_useful: AtomicU64,
+    useful_events: AtomicU64,
+    max_useful_gap_ms: AtomicU64,
 }
 fn add_bytes(counter: &AtomicU64, bytes: usize) {
     let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
@@ -170,6 +176,64 @@ pub fn spawn_relay(fut: impl Future<Output=()> + Send + 'static) {
         tokio::spawn(fut);
     }
 }
+/// The canonical observation ID never incorporates caller-controlled X-Request-Id.
+pub(crate) fn observation_id() -> Option<String> {
+    CURRENT.try_with(|flow| flow.id.clone()).ok()
+}
+
+/// An HTTP body is polled after its handler returns. Scope each poll, not just
+/// body construction. Dropping the body drops its retained observation context.
+pub(crate) fn scope_body<S: Stream>(stream: S) -> impl Stream<Item = S::Item> {
+    let flow = CURRENT.try_with(Arc::clone).ok();
+    let mut stream = Box::pin(stream);
+    futures::stream::poll_fn(move |cx| {
+        if let Some(flow) = &flow {
+            CURRENT.sync_scope(Arc::clone(flow), || stream.as_mut().poll_next(cx))
+        } else {
+            stream.as_mut().poll_next(cx)
+        }
+    })
+}
+
+/// An output-bearing downstream SSE event was handed to the HTTP response.
+/// This is not network receipt, upstream headers, or a token count.
+pub(crate) fn useful_output() {
+    let _ = CURRENT.try_with(|flow| {
+        let now = tick();
+        let meter = &flow.meter;
+        let _ = meter.first_useful.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+        let previous = meter.last_useful.swap(now, Ordering::Relaxed);
+        if previous != 0 {
+            meter.max_useful_gap_ms.fetch_max(now.saturating_sub(previous), Ordering::Relaxed);
+        }
+        meter.useful_events.fetch_add(1, Ordering::Release);
+    });
+}
+
+fn nonempty(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+}
+
+/// Chat role-only, usage, finish metadata, and keepalives are not output.
+pub(crate) fn chat_frame_is_useful(frame: &[u8]) -> bool {
+    let Some(body) = frame.strip_prefix(b"data:") else { return false };
+    let Ok(body) = serde_json::from_slice::<Value>(body) else { return false };
+    body.get("choices").and_then(Value::as_array).is_some_and(|choices| choices.iter().any(|choice| {
+        let Some(delta) = choice.get("delta") else { return false };
+        nonempty(delta.get("content")) || nonempty(delta.get("refusal")) ||
+            delta.get("tool_calls").and_then(Value::as_array).is_some_and(|calls|
+                calls.iter().any(|call| nonempty(call.pointer("/function/arguments")) ||
+                    nonempty(call.pointer("/custom/input"))))
+    }))
+}
+
+pub(crate) fn responses_event_is_useful(event: &Value) -> bool {
+    matches!(event.get("type").and_then(Value::as_str), Some(
+        "response.output_text.delta" | "response.refusal.delta" |
+        "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta"
+    )) && nonempty(event.get("delta"))
+}
+
 #[cfg(test)]
 fn begin_raw(id: &str) { observe(id, &Arc::new(Meter::default()), EventKind::Begin); }
 pub fn response(bytes: usize) {
@@ -223,11 +287,16 @@ pub async fn snapshot() -> axum::Json<serde_json::Value> {
         let first = r.meter.first_response.load(Ordering::Relaxed);
         let start = r.meter.started_tick.load(Ordering::Relaxed);
         let first_data_ms = (first > 0 && start > 0).then(|| first.saturating_sub(start));
+        let useful = r.meter.useful_events.load(Ordering::Acquire);
+        let first_useful = r.meter.first_useful.load(Ordering::Relaxed);
         let last = age(now_tick, &r.meter.last_response);
         let status = if r.ended.is_none() && last.is_some() { "responding" } else { r.status.as_str() };
         serde_json::json!({
         "id":r.id,"elapsed_ms":r.ended.unwrap_or(now).saturating_duration_since(r.started).as_millis() as u64,
         "first_data_ms": first_data_ms,
+        "first_useful_output_ms": (useful > 0).then(|| first_useful.saturating_sub(start)),
+        "max_useful_output_gap_ms": (useful > 1).then(|| r.meter.max_useful_gap_ms.load(Ordering::Relaxed)),
+        "useful_output_events": useful,
         "last_response_ms":last,
         "last_upstream_ms":age(now_tick,&r.meter.last_upstream),
         "upstream_bytes":r.meter.upstream_bytes.load(Ordering::Relaxed),
@@ -241,6 +310,34 @@ pub async fn snapshot() -> axum::Json<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_downstream_output_deltas_are_useful() {
+        for (frame, expected) in [
+            (&b": keep-alive\n\n"[..], false),
+            (&b"data: [DONE]\n\n"[..], false),
+            (&br#"data: {"choices":[],"usage":{"completion_tokens":2}}"#[..], false),
+            (&br#"data: {"choices":[{"delta":{"role":"assistant"}}]}"#[..], false),
+            (&br#"data: {"choices":[{"delta":{"content":""}}]}"#[..], false),
+            (&br#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"x","arguments":""}}]}}]}"#[..], false),
+            (&br#"data: {"choices":[{"delta":{"content":"a"}}]}"#[..], true),
+            (&br#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{}"}}]}}]}"#[..], true),
+        ] {
+            assert_eq!(chat_frame_is_useful(frame), expected);
+        }
+        for (kind, delta, expected) in [
+            ("response.created", "ignored", false),
+            ("response.in_progress", "ignored", false),
+            ("response.output_item.added", "ignored", false),
+            ("response.completed", "ignored", false),
+            ("response.output_text.delta", "", false),
+            ("response.output_text.delta", "text", true),
+            ("response.function_call_arguments.delta", "{}", true),
+            ("response.custom_tool_call_input.delta", "input", true),
+        ] {
+            assert_eq!(responses_event_is_useful(&serde_json::json!({"type":kind,"delta":delta})), expected);
+        }
+    }
 
     #[tokio::test]
     async fn terminal_updates_reconcile_after_overlap_and_bound_capacity() {
