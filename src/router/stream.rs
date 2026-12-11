@@ -151,6 +151,7 @@ pub(super) async fn open_failover_stream(
         tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
             key_id = %crate::keyhub::key_fingerprint(&candidate.api_key), attempt_index = candidate.attempt_index,
             stage = "attempt_start", route = "standard", stream = true, "Dispatch upstream stream");
+        crate::live_flow::attempt(&candidate.provider_name, &candidate.model, candidate.attempt_index, "waiting");
         in_flight_guard.mark_dispatched();
         let result = match tokio::time::timeout_at(candidate_deadline,
             provider.chat_stream(&candidate.api_key, attempt_request)).await {
@@ -162,6 +163,7 @@ pub(super) async fn open_failover_stream(
                     elapsed_ms = attempt_started.elapsed().as_millis() as u64,
                     "Stream opening exhausted the request budget");
                 let error = budget.error();
+                crate::live_flow::attempt(&candidate.provider_name, &candidate.model, candidate.attempt_index, error.category());
                 record_attempt_failure(model_meta, request_id, candidate, &error);
                 return OpenedStream::Failed(error);
             }
@@ -191,6 +193,7 @@ pub(super) async fn open_failover_stream(
                 // 连接失败这类错误在 UI 的请求轨迹里完全不可见（用户只看到
                 // 成功请求，误以为「失败没发生」）。流中途失败走
                 // record_stream_failure，这里补首块前失败，二者不重复。
+                crate::live_flow::attempt(&candidate.provider_name, &candidate.model, candidate.attempt_index, error.category());
                 record_attempt_failure(model_meta, request_id, candidate, &error);
                 // Connection attempt failed.
                 let error_kind = classify_error(
@@ -256,6 +259,8 @@ pub(super) async fn open_failover_stream(
         let first_chunk = tokio::time::timeout_at(candidate_deadline, stream.next()).await;
         match first_chunk {
             Ok(Some(Ok(first))) => {
+                crate::live_flow::upstream_frame(&first);
+                crate::live_flow::attempt(&candidate.provider_name, &candidate.model, candidate.attempt_index, "upstream_ready");
                 // Healthy first chunk: commit. 请求/成功记账**不在首 chunk**——
                 // 审查 N1 修复：移到流完成处（chat_stream_with_fallbacks 的转发
                 // loop 收尾分支）并带上末 chunk 的 usage token 数；注释原称
@@ -280,6 +285,7 @@ pub(super) async fn open_failover_stream(
             Ok(Some(Err(error))) => {
                 crate::tinybrain::finish(&mut shadow_attempt, false);
                 // First chunk failed; nothing emitted yet, so failover is safe.
+                crate::live_flow::attempt(&candidate.provider_name, &candidate.model, candidate.attempt_index, error.category());
                 record_attempt_failure(model_meta, request_id, candidate, &error);
                 record_stream_failure(
                     cb_registry, keyhub, model_meta, route_learning, disabled_models,
@@ -313,6 +319,7 @@ pub(super) async fn open_failover_stream(
                 let error = GatewayError::UpstreamError(
                     "upstream closed stream without data".into(),
                 );
+                crate::live_flow::attempt(&candidate.provider_name, &candidate.model, candidate.attempt_index, error.category());
                 record_attempt_failure(model_meta, request_id, candidate, &error);
                 record_stream_failure(
                     cb_registry, keyhub, model_meta, route_learning, disabled_models,
@@ -340,6 +347,7 @@ pub(super) async fn open_failover_stream(
                     elapsed_ms = attempt_started.elapsed().as_millis() as u64,
                     "Stream opening exhausted the request budget");
                 let error = budget.error();
+                crate::live_flow::attempt(&candidate.provider_name, &candidate.model, candidate.attempt_index, error.category());
                 record_attempt_failure(model_meta, request_id, candidate, &error);
                 return OpenedStream::Failed(error);
             }
@@ -351,6 +359,7 @@ pub(super) async fn open_failover_stream(
                     "first stream chunk not received within {}s",
                     FIRST_CHUNK_TIMEOUT.as_secs()
                 ));
+                crate::live_flow::attempt(&candidate.provider_name, &candidate.model, candidate.attempt_index, error.category());
                 record_attempt_failure(model_meta, request_id, candidate, &error);
                 record_stream_failure(
                     cb_registry, keyhub, model_meta, route_learning, disabled_models,

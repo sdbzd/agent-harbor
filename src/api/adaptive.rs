@@ -126,6 +126,7 @@ async fn adaptive_chat_response(
 
     let started = std::time::Instant::now();
     let is_stream = request.stream.unwrap_or(false);
+    crate::live_flow::with_request(async move {
     tracing::info!(request_id = %request_id, model = %request.model, scope = ?scope,
         stage = "request_start", route = "adaptive", stream = is_stream, "Adaptive chat completion request");
     let result = if is_stream {
@@ -146,6 +147,7 @@ async fn adaptive_chat_response(
     };
     match result {
         Ok(response) => {
+            if !is_stream { crate::live_flow::finish("finished"); }
             tracing::info!(request_id = %request_id, route = "adaptive", stream = is_stream,
                 stage = if is_stream { "request_accepted" } else { "request_complete" },
                 outcome = if is_stream { "stream_accepted" } else { "nonstream_success" },
@@ -153,6 +155,7 @@ async fn adaptive_chat_response(
             response
         }
         Err(error) => {
+            crate::live_flow::finish("failed");
             tracing::info!(request_id = %request_id, route = "adaptive", stream = is_stream,
                 stage = "request_complete", outcome = "error", error_category = error.category(),
                 elapsed_ms = started.elapsed().as_millis() as u64, "Adaptive chat request failed");
@@ -163,6 +166,7 @@ async fn adaptive_chat_response(
             response
         }
     }
+    }).await
 }
 
 fn adaptive_models_response(state: &AppState, scope: AdaptiveScope) -> Response {

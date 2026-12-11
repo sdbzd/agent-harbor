@@ -41,6 +41,12 @@ jobs:
           python scripts/verify_db_templates.py "$RUNNER_TEMP/ci-empty-gateway-db"
       - name: Independent runtime smoke suites
         shell: bash
+        env:
+          HARBOR_OFFLINE_PUBLIC_CATALOG: '1'
+          HTTP_PROXY: http://127.0.0.1:1
+          HTTPS_PROXY: http://127.0.0.1:1
+          ALL_PROXY: http://127.0.0.1:1
+          NO_PROXY: 127.0.0.1,localhost
         run: |
           exe=target/release/free-agent-gateway
           if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi

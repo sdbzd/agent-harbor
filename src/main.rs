@@ -384,7 +384,11 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ─── Start metadata sync scheduler ───────────────────────────────
-    if let Some(ref meta_store) = model_meta {
+    // Local-only validation can skip public network catalog discovery without
+    // disabling the SQLite metadata store or changing paid-model admission.
+    if std::env::var("HARBOR_OFFLINE_PUBLIC_CATALOG").as_deref() == Ok("1") {
+        tracing::info!("Public catalog network sync disabled by HARBOR_OFFLINE_PUBLIC_CATALOG");
+    } else if let Some(ref meta_store) = model_meta {
         let sync_scheduler = Arc::new(SyncScheduler::new(
             meta_store.clone(),
             reqwest::Client::new(),

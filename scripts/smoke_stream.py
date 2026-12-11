@@ -300,3 +300,6 @@ providers:
                 app.terminate()
                 app.wait(timeout=10)
                 upstream.shutdown()
+
+# Independent, isolated Console live-flow contract.
+subprocess.run([sys.executable, str(Path(__file__).with_name("smoke_live_flow.py")), str(exe)], check=True)

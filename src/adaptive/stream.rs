@@ -436,6 +436,7 @@ pub async fn chat_stream(
             provider = %selection.provider, model = %selection.model,
             key_id = %key_fingerprint(&selection.api_key), stage = "attempt_start", route = "adaptive", stream = true,
             "Dispatch adaptive upstream stream");
+        crate::live_flow::attempt(&selection.provider, &selection.model, dispatch_id, "waiting");
         in_flight_guard.mark_dispatched();
         let opened = match tokio::time::timeout_at(
             first_event_deadline, provider.chat_stream(&selection.api_key, attempt_request),
@@ -493,6 +494,7 @@ pub async fn chat_stream(
                 )
                 .await;
                 plan.on_failure(&selection, &error);
+                crate::live_flow::attempt(&selection.provider, &selection.model, dispatch_id, error.category());
                 last_error = Some(error);
                 continue;
             }
@@ -550,6 +552,8 @@ pub async fn chat_stream(
             let timeout = timeout.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
             match tokio::time::timeout(timeout, stream.next()).await {
                 Ok(Some(Ok(chunk))) => {
+                    crate::live_flow::upstream_frame(&chunk);
+                    if first_event_elapsed.is_none() { crate::live_flow::attempt(&selection.provider, &selection.model, dispatch_id, "quality_buffer"); }
                     first_event_elapsed.get_or_insert_with(|| started.elapsed());
                     // 首包到达才开始计时。
                     guard_deadline.get_or_insert_with(|| {
@@ -644,6 +648,7 @@ pub async fn chat_stream(
                 precommit_usage.0.is_some() && precommit_usage.1.is_some(),
             );
             plan.on_quality_rejection(&selection);
+            crate::live_flow::attempt(&selection.provider, &selection.model, dispatch_id, "quality_rejected");
             last_error = Some(GatewayError::QualityRejected(format!(
                 "{}: {}",
                 selection.model,
@@ -673,6 +678,7 @@ pub async fn chat_stream(
                 dispatch_id > 1,
             );
             plan.on_failure(&selection, &error);
+            crate::live_flow::attempt(&selection.provider, &selection.model, dispatch_id, error.category());
             last_error = Some(error);
             continue;
         }
@@ -698,6 +704,7 @@ pub async fn chat_stream(
                     precommit_usage.0.is_some() && precommit_usage.1.is_some(),
                 );
                 plan.on_quality_rejection(&selection);
+                crate::live_flow::attempt(&selection.provider, &selection.model, dispatch_id, "quality_rejected");
             last_error = Some(GatewayError::QualityRejected(format!(
                     "{}: {}",
                     selection.model,
@@ -721,6 +728,7 @@ pub async fn chat_stream(
                 dispatch_id > 1,
             );
                 plan.on_failure(&selection, &error);
+                crate::live_flow::attempt(&selection.provider, &selection.model, dispatch_id, error.category());
                 last_error = Some(error);
                 continue;
             }
@@ -737,6 +745,7 @@ pub async fn chat_stream(
             quality_buffer_ms = ?first_event_elapsed.map(|t| first_usable.saturating_sub(t).as_millis() as u64),
             commit_ms = first_usable.as_millis() as u64,
             "Adaptive stream selected; not a completed request");
+        crate::live_flow::attempt(&selection.provider, &selection.model, dispatch_id, "upstream_ready");
         let outcome_state = AppState::clone(state);
         let outcome_scope = scope.clone();
         let outcome_profile = profile.clone();
@@ -823,6 +832,7 @@ pub async fn chat_stream(
                 match chunk {
                     Ok(bytes) => {
                         if bytes.as_ref() == b"data: [DONE]\n\n" { continue; }
+                        crate::live_flow::upstream_frame(&bytes);
                         cancellation.observe(&bytes);
                         crate::router::core::accumulate_stream_delta_chars(
                             &bytes,
