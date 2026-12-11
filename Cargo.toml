@@ -1,6 +1,6 @@
 [package]
 name = "free-agent-gateway"
-version = "0.3.0-rc.1"
+version = "0.3.0-test.20261211143028"
 edition = "2024"
 description = "Agent Harbor — lightweight, resilient AI gateway for agent workflows"
 license = "MIT"
