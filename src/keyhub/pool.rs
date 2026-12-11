@@ -586,19 +586,42 @@ impl KeyPool {
     pub(super) fn reserve_key_matching(
         &self, key: &str, estimate: u64, exact_free_model: Option<&str>,
     ) -> Option<InFlightGuard> {
+        // Keep the existing Option API and avoid inspecting the token map
+        // for occupied keys on the existing inference hot path.
+        self.reserve_key_matching_inner(key, estimate, exact_free_model, false).ok()
+    }
+
+    pub(super) fn reserve_key_with_provenance(
+        &self, key: &str, estimate: u64, exact_free_model: Option<&str>,
+    ) -> Result<InFlightGuard, AdmissionDenial> {
+        self.reserve_key_matching_inner(key, estimate, exact_free_model, true)
+    }
+
+    fn reserve_key_matching_inner(
+        &self, key: &str, estimate: u64, exact_free_model: Option<&str>, inspect_occupied: bool,
+    ) -> Result<InFlightGuard, AdmissionDenial> {
+        use AdmissionDenial::*;
         let mut keys = self.keys.write();
         let now = chrono::Utc::now().timestamp() as u64;
-        if self.provider_cooldown_until.load(Ordering::Relaxed) > now { return None; }
+        if self.provider_cooldown_until.load(Ordering::Relaxed) > now { return Err(ProviderCooldown); }
         self.recover_expired(&mut keys);
-        let k = keys.iter_mut().find(|k| k.key == key)?;
+        let k = keys.iter_mut().find(|k| k.key == key).ok_or(KeyMissing)?;
         if exact_free_model.is_some_and(|model| k.tier != crate::config::KeyTier::Free || !k.models.iter().any(|m| m == model)) {
-            return None;
+            return Err(ExactFreeScopeMismatch);
         }
         k.reset_rate_windows(now);
-        if !is_request_selectable(k, now) ||
-            (self.max_key_concurrency > 0 && k.in_flight.load(Ordering::Relaxed) >= self.max_key_concurrency) {
-            return None;
+        if !is_request_selectable(k, now) {
+            return Err(if k.quota_restore_pending { LedgerRestorePending } else {
+                match k.effective_status() {
+                    KeyStatus::Disabled => KeyDisabled,
+                    KeyStatus::Cooldown | KeyStatus::RateLimited => KeyCooldown,
+                    KeyStatus::Probing => KeyUnavailable,
+                    KeyStatus::Available => LocalQuotaExhausted,
+                }
+            });
         }
+        let occupied = self.max_key_concurrency > 0 && k.in_flight.load(Ordering::Relaxed) >= self.max_key_concurrency;
+        if occupied && !inspect_occupied { return Err(OccupiedUnchecked); }
         let mut reservations = self.pending_tokens.lock();
         reservations.retain(|_, weak| weak.strong_count() > 0);
         let key_id = key_fingerprint(key);
@@ -619,10 +642,15 @@ impl KeyPool {
             tracing::info!(provider = %self.provider_name, key_id, stage = "token_reservation_rejected",
                 estimated_tokens = estimate, outstanding_tokens = outstanding, tpm_limit = ?k.tpm_limit,
                 tpd_limit = ?k.tpd_limit, "Estimated request would exceed configured/observed token cap");
-            return None;
+            return Err(ProjectedTokenQuota);
         }
-        if outstanding.checked_add(estimate).is_none() { return None; }
-        if !self.checkpoint(k, projected, true) { return None; }
+        if outstanding.checked_add(estimate).is_none() { return Err(TokenReservationOverflow); }
+        if occupied {
+            // Never probe SQLite or treat speculative headroom as durable
+            // availability. Token and ledger gates still run on any retry.
+            return Err(if Self::known_cap(k) { OccupiedDurabilityUnverified } else { OccupiedOnly });
+        }
+        if !self.checkpoint(k, projected, true) { return Err(LedgerCheckpointFailed); }
         pending.fetch_add(estimate, Ordering::AcqRel);
         reservations.insert(key_id, std::sync::Arc::downgrade(&pending));
         k.rpm_count = k.rpm_count.saturating_add(1);
@@ -635,7 +663,7 @@ impl KeyPool {
         let counter = k.in_flight.clone();
         let minute = k.rpm_window_start;
         let day = k.rpd_window_start;
-        Some(InFlightGuard::new(move |uncertain| {
+        Ok(InFlightGuard::new(move |uncertain| {
             // Swap a pending reservation for an uncertain hold under the same
             // lock used for new admissions. There is no gap with free headroom.
             let mut keys = pool_keys.write();
@@ -1614,6 +1642,87 @@ mod late_outcome_tests {
         drop(lease);
         assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), until);
         assert!(pool.reserve_key_with_tokens("dummy", 1).is_none());
+    }
+}
+
+#[cfg(test)]
+mod admission_provenance_tests {
+    use super::*;
+    use AdmissionDenial::*;
+
+    fn pool() -> KeyPool {
+        let mut p = KeyPool::new("loopback", vec![
+            serde_yaml::from_str("value: fake-a\ntier: free\n").unwrap(),
+            serde_yaml::from_str("value: fake-b\ntier: free\n").unwrap(),
+        ], RoutingConfig { max_key_concurrency: 1, ..Default::default() });
+        for k in p.keys.write().iter_mut() { k.models.push("eligible".into()); }
+        // The existing fast-path wrapper and the typed path read the same cap.
+        p.max_key_concurrency = 1;
+        p
+    }
+
+    #[test]
+    fn occupied_does_not_hide_quota_or_disable_ready_alternate() {
+        let p = pool();
+        let held = p.reserve_key_with_provenance("fake-a", 60, Some("eligible")).unwrap();
+        let reserve = |tokens| p.reserve_key_with_provenance("fake-a", tokens, Some("eligible"));
+        assert_eq!(reserve(20).err(), Some(OccupiedOnly));
+        let spare = p.reserve_key_with_provenance("fake-b", 20, Some("eligible")).unwrap();
+        assert!(p.reserve_key_with_tokens("fake-a", 1).is_none());
+        assert_eq!(p.reserve_key_with_provenance("fake-a", 1, Some("unknown")).err(), Some(ExactFreeScopeMismatch));
+        assert_eq!(p.reserve_key_with_provenance("not-present", 1, None).err(), Some(KeyMissing));
+        p.keys.write()[0].tpm_limit = Some(100);
+        assert_eq!(reserve(41).err(), Some(ProjectedTokenQuota));
+        assert_eq!(reserve(40).err(), Some(OccupiedDurabilityUnverified));
+        assert_eq!(p.snapshot()[0].rpd_count, 1);
+        assert_eq!(p.pending_tokens_for_key_id(&key_fingerprint("fake-a")), 60);
+        drop(held);
+        assert!(reserve(40).is_ok());
+        drop(spare);
+    }
+
+    #[test]
+    fn permanently_or_temporarily_ineligible_keys_never_report_occupied_only() {
+        let p = pool();
+        let held = p.reserve_key_with_tokens("fake-a", 1).unwrap();
+        let reserve = || p.reserve_key_with_provenance("fake-a", 1, None);
+        let now = chrono::Utc::now().timestamp() as u64;
+        p.keys.write()[0].operator_disabled = true;
+        assert_eq!(reserve().err(), Some(KeyDisabled));
+        p.keys.write()[0].operator_disabled = false;
+        p.keys.write()[0].status = KeyStatus::RateLimited;
+        p.keys.write()[0].cooldown_until = Some(now + 30);
+        assert_eq!(reserve().err(), Some(KeyCooldown));
+        p.provider_cooldown_until.store(now + 30, Ordering::Relaxed);
+        assert_eq!(reserve().err(), Some(ProviderCooldown));
+        p.provider_cooldown_until.store(0, Ordering::Relaxed);
+        p.keys.write()[0].status = KeyStatus::Available;
+        p.keys.write()[0].cooldown_until = None;
+        p.keys.write()[0].quota_restore_pending = true;
+        assert_eq!(reserve().err(), Some(LedgerRestorePending));
+        p.keys.write()[0].quota_restore_pending = false;
+        p.keys.write()[0].rpd_limit = Some(0);
+        assert_eq!(reserve().err(), Some(LocalQuotaExhausted));
+        assert_eq!(p.snapshot()[0].rpd_count, 1);
+        drop(held);
+    }
+
+    #[test]
+    fn failed_sqlite_checkpoint_is_not_capacity() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("test.db");
+        let mut p = pool();
+        p.keys.write()[0].rpd_limit = Some(10);
+        p.attach_quota_journal(Some(std::sync::Arc::new(super::super::QuotaJournal::open(&file).unwrap())));
+        let lock = rusqlite::Connection::open(&file).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let denied = p.reserve_key_with_provenance("fake-a", 1, None).err();
+        assert_eq!(denied, Some(LedgerCheckpointFailed));
+        assert_eq!(format!("{denied:?}"), "Some(LedgerCheckpointFailed)");
+        assert_eq!(p.snapshot()[0].rpd_count, 0);
+        assert_eq!(p.snapshot()[0].in_flight.load(Ordering::Relaxed), 0);
+        lock.execute_batch("ROLLBACK").unwrap();
+        assert!(p.reserve_key_with_provenance("fake-a", 1, None).is_ok());
     }
 }
 

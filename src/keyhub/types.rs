@@ -47,6 +47,31 @@ pub fn mask_key(key: &str) -> String {
     )
 }
 
+/// Why an authoritative local reservation did not occur. This carries no
+/// credentials and does not imply upstream health or a retry deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdmissionDenial {
+    ProviderMissing,
+    ProviderCooldown,
+    KeyMissing,
+    ExactFreeScopeMismatch,
+    KeyDisabled,
+    KeyCooldown,
+    KeyUnavailable,
+    LocalQuotaExhausted,
+    ProjectedTokenQuota,
+    TokenReservationOverflow,
+    LedgerRestorePending,
+    LedgerCheckpointFailed,
+    /// Additional quota and durability checks were not run by the legacy
+    /// hot path. This is intentionally not evidence for waiting.
+    OccupiedUnchecked,
+    /// An otherwise eligible uncapped key has no free local slot.
+    OccupiedOnly,
+    /// A capped key's durable checkpoint cannot be proven while occupied.
+    OccupiedDurabilityUnverified,
+}
+
 /// Candidate metadata used by the router to compare keys across providers
 /// without exposing raw key state or credentials.
 #[derive(Debug, Clone, PartialEq, Eq)]
