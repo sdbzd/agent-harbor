@@ -1,5 +1,6 @@
 """Loopback live-flow contract shared with Console; no external providers or credentials."""
 import concurrent.futures as futures
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -16,7 +17,6 @@ from urllib.request import Request, build_opener, ProxyHandler
 
 binary = str(Path(sys.argv[1]).resolve())
 n = int(sys.argv[2]) if len(sys.argv) > 2 else 2; assert n in (1,2,8,32,128)
-ThreadingHTTPServer.request_queue_size=256
 opener = build_opener(ProxyHandler({}))
 release = Event()
 sent = []
@@ -42,8 +42,30 @@ class Upstream(BaseHTTPRequestHandler):
             b'data: [DONE]\n\n')
         self.wfile.flush()
 
-with ThreadingHTTPServer(("127.0.0.1",0),Upstream) as upstream, tempfile.TemporaryDirectory(prefix="harbor-flow-") as d:
-    Thread(target=upstream.serve_forever,daemon=True).start()
+class DrainingHTTPServer(ThreadingHTTPServer):
+    # Drain accepted requests before socket close and interpreter shutdown.
+    daemon_threads = False
+    block_on_close = True
+    request_queue_size = 256
+
+    def get_request(self):
+        conn, address = super().get_request()
+        conn.settimeout(15)
+        return conn, address
+
+@contextmanager
+def mock_upstream():
+    with DrainingHTTPServer(("127.0.0.1", 0), Upstream) as upstream:
+        server = Thread(target=upstream.serve_forever, kwargs={"poll_interval": 0.05})
+        server.start()
+        try:
+            yield upstream
+        finally:
+            release.set()
+            upstream.shutdown()
+            server.join()
+
+with mock_upstream() as upstream, tempfile.TemporaryDirectory(prefix="harbor-flow-") as d:
     with socket.socket() as s:
         s.bind(("127.0.0.1",0))
         port = s.getsockname()[1]
@@ -122,7 +144,6 @@ providers:
                 assert all(row["bytes"]>0 and row["last_response_ms"] is not None for row in rows)
                 assert len(sent)==n
                 assert snapshot()["dropped"] == 0, "monitor discarded an observation"
-                print("PASS parallel",n,"first-snapshot-p95-ms", sorted(seen.values())[math.ceil(.95*n)-1], "max-ms", max(seen.values()),"dropped-events",snapshot()["dropped"])
         except BaseException:
             log.flush()
             log.seek(0)
@@ -135,3 +156,6 @@ providers:
             except subprocess.TimeoutExpired:
                 app.kill()
                 app.wait()
+
+# Only report success after all the fixture's sockets and threads were cleaned up.
+print("PASS parallel",n,"first-snapshot-p95-ms", sorted(seen.values())[math.ceil(.95*n)-1], "max-ms", max(seen.values()),"dropped-events",0)
