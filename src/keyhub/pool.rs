@@ -14,6 +14,9 @@ pub struct KeyPool {
     pub(super) provider_name: String,
     pub(super) keys: std::sync::Arc<RwLock<Vec<KeyState>>>,
     journal: Option<std::sync::Arc<super::QuotaJournal>>,
+    // Only failed uncapped settlements; the Weak identity prevents an old
+    // close from repairing a replacement Key with the same fingerprint.
+    dirty_settlements: std::sync::Arc<DirtySettlements>,
     // Weak references keep only active reservations alive. Access while
     // holding keys.write() for admission, including across window rollover.
     pending_tokens: parking_lot::Mutex<std::collections::HashMap<String, std::sync::Weak<AtomicU64>>>,
@@ -41,6 +44,10 @@ pub struct KeyPool {
     quota_retry_cursor: AtomicU64,
 }
 
+type DirtySettlements = parking_lot::Mutex<std::collections::HashMap<
+    String, std::sync::Weak<std::sync::atomic::AtomicU32>
+>>;
+
 impl KeyPool {
     /// Create a new key pool from raw key strings.
     pub fn new(provider_name: &str, keys: Vec<KeyConfig>, routing: RoutingConfig) -> Self {
@@ -66,6 +73,7 @@ impl KeyPool {
             base_url: None,
             keys: std::sync::Arc::new(RwLock::new(key_states)),
             journal: None,
+            dirty_settlements: Default::default(),
             pending_tokens: parking_lot::Mutex::new(std::collections::HashMap::new()),
             max_key_concurrency: routing.max_key_concurrency,
             routing,
@@ -657,6 +665,7 @@ impl KeyPool {
         k.rpd_count = k.rpd_count.saturating_add(1);
         k.in_flight.fetch_add(1, Ordering::Relaxed);
         let journal = self.journal.clone();
+        let dirty_settlements = self.dirty_settlements.clone();
         let pool_keys = self.keys.clone();
         let provider = self.provider_name.clone();
         let id = key_fingerprint(key);
@@ -683,13 +692,55 @@ impl KeyPool {
                 tracing::info!(provider, key_id = %id, estimated_tokens = estimate,
                     stage = "uncertain_quota_hold", "Dispatch ended before token settlement");
             }
-            if let Some(journal) = journal
-                && let Err(error) = journal.save(&provider, key, pending.load(Ordering::Acquire), false)
-            {
-                tracing::error!(provider, key_id = %id, stage = "quota_checkpoint_error", error = %error,
-                    "Settlement checkpoint failed; previous durable checkpoint retained");
+            if let Some(journal) = journal {
+                match journal.save(&provider, key, pending.load(Ordering::Acquire), false) {
+                    Ok(()) => { dirty_settlements.lock().remove(&id); }
+                    Err(error) => {
+                        if !Self::known_cap(key) && !key.quota_restore_pending {
+                            let mut dirty = dirty_settlements.lock();
+                            dirty.retain(|_, generation| generation.strong_count() != 0);
+                            dirty.insert(id.clone(), std::sync::Arc::downgrade(&counter));
+                        }
+                        tracing::error!(provider, key_id = %id, stage = "quota_checkpoint_error", error = %error,
+                            "Settlement checkpoint failed; previous durable checkpoint retained");
+                    }
+                }
             }
         }))
+    }
+
+    /// Best-effort clean-shutdown replay of an absolute local snapshot, not
+    /// an upstream retry. Use only an idle, unchanged Key whose settlement
+    /// in this process failed; never infer the identity of legacy stale rows.
+    pub(super) fn retry_idle_dirty_settlements(&self, deadline: std::time::Instant) -> usize {
+        let Some(journal) = self.journal.as_ref() else { return 0; };
+        if self.dirty_settlements.lock().is_empty() { return 0; }
+        let Some(keys) = self.keys.try_write() else { return 0; };
+        let mut repaired = 0;
+        for key in keys.iter() {
+            if std::time::Instant::now() >= deadline { break; }
+            let candidate = self.dirty_settlements.lock().get(&key.key_id)
+                .and_then(std::sync::Weak::upgrade);
+            if !candidate.is_some_and(|counter| std::sync::Arc::ptr_eq(&counter, &key.in_flight))
+                || key.in_flight.load(Ordering::Acquire) != 0
+                || key.quota_restore_pending || Self::known_cap(key)
+                || self.pending_tokens_for_key_id(&key.key_id) != 0
+            {
+                continue;
+            }
+            // Lock order remains keys -> journal; an old window is retained
+            // as-is and the existing restore window check handles expiry.
+            match journal.save(&self.provider_name, key, 0, false) {
+                Ok(()) => {
+                    self.dirty_settlements.lock().remove(&key.key_id);
+                    repaired += 1;
+                }
+                Err(error) => tracing::warn!(provider = %self.provider_name, key_id = %key.key_id,
+                    stage = "quota_shutdown_repair_failed", error = %error,
+                    "Clean shutdown could not reconcile an uncapped quota checkpoint"),
+            }
+        }
+        repaired
     }
 
     pub fn pending_tokens_for_key_id(&self, key_id: &str) -> u64 {
@@ -1773,3 +1824,7 @@ mod dual_limit_tests {
         assert!(restarted.reserve_key_with_tokens("dummy",31).is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "termination_repair_tests.rs"]
+mod termination_repair_tests;
