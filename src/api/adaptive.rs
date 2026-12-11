@@ -124,24 +124,25 @@ async fn adaptive_chat_response(
         .clone()
         .unwrap_or_else(|| "adaptive".to_string());
 
+    crate::live_flow::begin(&request_id);
     if request.stream.unwrap_or(false) {
         return match adaptive::chat_stream(state, scope, request).await {
             Ok(stream) => crate::api::chat::relay_sse(state, stream.stream, &request_id),
-            Err(error) => error.into_response(),
+            Err(error) => { crate::live_flow::finish(&request_id, "failed"); error.into_response() },
         };
     }
 
     let deadline = std::time::Duration::from_secs(state.config.load().server.request_timeout);
     match tokio::time::timeout(deadline, adaptive::chat(state, scope, request)).await {
-        Err(_) => crate::error::GatewayError::Timeout("Gateway adaptive request deadline exceeded".into()).into_response(),
-        Ok(Ok(response)) => Response::builder()
+        Err(_) => { crate::live_flow::finish(&request_id, "failed"); crate::error::GatewayError::Timeout("Gateway adaptive request deadline exceeded".into()).into_response() },
+        Ok(Ok(response)) => { crate::live_flow::finish(&request_id, "finished"); Response::builder()
             .status(StatusCode::from_u16(response.status).unwrap_or(StatusCode::OK))
             .header("Content-Type", "application/json")
             .body(Body::from(
                 serde_json::to_string(&response.body).unwrap_or_default(),
             ))
-            .unwrap(),
-        Ok(Err(error)) => error.into_response(),
+            .unwrap() },
+        Ok(Err(error)) => { crate::live_flow::finish(&request_id, "failed"); error.into_response() },
     }
 }
 
