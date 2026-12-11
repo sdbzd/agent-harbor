@@ -122,11 +122,15 @@ mod tests {
         let Some(dir) = std::env::var_os("AGENT_HARBOR_CRASH_TEST_DIR") else { return; };
         let dir = std::path::PathBuf::from(dir);
         let path = dir.join("state.db");
-        let _lock = crate::state::StateProcessLock::acquire(&path).unwrap();
-        let hub = super::super::KeyHub::with_quota_journal(crate::config::RoutingConfig::default(), QuotaJournal::open(&path).unwrap());
-        hub.register_provider("p", vec![crate::config::KeyConfig::from("test-key")]);
-        let lease = hub.reserve_key_with_tokens("p", "test-key", 30).unwrap();
-        std::fs::write(dir.join("ready"), b"ready").unwrap();
+        let _lock = crate::state::StateProcessLock::acquire(&path).expect("child state lock");
+        let journal = QuotaJournal::open(&path).expect("child quota journal open");
+        let hub = super::super::KeyHub::with_quota_journal(crate::config::RoutingConfig::default(), journal);
+        // A capped key cannot admit if the checkpoint write failed. Never
+        // signal readiness from the uncapped key's fail-open path.
+        let key = serde_yaml::from_str("value: test-key\nrpd_limit: 2\n").unwrap();
+        hub.register_provider("p", vec![key]);
+        let lease = hub.reserve_key_with_tokens("p", "test-key", 30).expect("child checkpointed admission");
+        std::fs::write(dir.join("ready"), b"ready").expect("child readiness marker");
         loop {
             std::hint::black_box(&lease);
             std::thread::park_timeout(Duration::from_secs(1));
@@ -137,24 +141,41 @@ mod tests {
     fn forced_process_exit_recovers_reservation_and_releases_instance_lock() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
+        // A file (not pipes) avoids blocking the child on a full output buffer
+        // while the parent independently waits for durable admission.
+        let log_path = dir.path().join("child.log");
+        let log = std::fs::File::create(&log_path).unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--exact").arg("keyhub::journal::tests::crash_child")
+            .args(["--exact", "keyhub::journal::tests::crash_child", "--nocapture"])
             .env("AGENT_HARBOR_CRASH_TEST_DIR", dir.path())
-            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-            .spawn().unwrap();
+            .stdout(log.try_clone().unwrap()).stderr(log)
+            .spawn().expect("spawn quota crash child");
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        let mut ready = false;
-        while std::time::Instant::now() < deadline {
-            if dir.path().join("ready").is_file() { ready = true; break; }
-            if child.try_wait().unwrap().is_some() { break; }
+        let waited = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Err(format!("child exited before force-kill: {status}")),
+                Err(error) => break Err(format!("cannot poll child: {error}")),
+                Ok(None) => {}
+            }
+            match std::fs::read(dir.path().join("ready")) {
+                Ok(bytes) if bytes == b"ready" => break Ok(()),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => break Err(format!("cannot inspect child readiness: {error}")),
+            }
+            if std::time::Instant::now() >= deadline {
+                break Err("15s deadline expired before child readiness".into());
+            }
             std::thread::sleep(Duration::from_millis(25));
-        }
-        let second_lock_blocked = ready && crate::state::StateProcessLock::acquire(&path).is_err();
-        // Always stop the child before asserting, including on failure.
-        let _ = child.kill();
+        };
+        let second_lock_blocked = waited.is_ok() && crate::state::StateProcessLock::acquire(&path).is_err();
+        // Always reap the child before checking assertions, including on failure.
+        let killed = child.kill();
         let status = child.wait().unwrap();
-        assert!(ready, "child did not persist admission");
+        assert!(waited.is_ok(), "child did not persist admission: {}; final status: {status}; child log:\n{}",
+            waited.unwrap_err(), std::fs::read_to_string(log_path).unwrap_or_else(|error| error.to_string()));
         assert!(second_lock_blocked, "second process acquired active database lock");
+        killed.expect("force-kill a live quota crash child");
         assert!(!status.success());
         let _lock = crate::state::StateProcessLock::acquire(&path).unwrap();
         let journal = QuotaJournal::open(&path).unwrap();
