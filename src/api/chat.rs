@@ -207,7 +207,8 @@ pub(crate) fn relay_sse(
                     terminal_seen |= bytes.as_ref() == b"data: [DONE]\n\n";
                     total_chunks += 1;
                     let flow_len = bytes.len();
-                    let flow_data = !bytes.starts_with(b":") && !terminal_seen;
+                    let flow_data = bytes.starts_with(b"data:") && !terminal_seen;
+                    if flow_data { crate::live_flow::upstream(&req_id, flow_len); }
                     if !matches!(tokio::time::timeout(send_timeout, tx.send(Ok(bytes))).await, Ok(Ok(()))) {
                         crate::live_flow::finish(&req_id, "cancelled");
                         tracing::info!(request_id = %req_id, stage = "relay_end", outcome = "downstream_unavailable", chunks = total_chunks, elapsed_ms = relay_started.elapsed().as_millis() as u64, "Stream relay ended");
