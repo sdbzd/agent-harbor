@@ -192,14 +192,16 @@ pub async fn compress_text(command: &str, text: &str, timeout_secs: u64) -> Stri
     if file.write_all(text.as_bytes()).is_err() { return text.to_string(); }
     drop(file);
     args.push(temp.0.to_string_lossy().into_owned());
-    let mut child = match Command::new(command)
-        .arg(sub)
+    let mut rtk = Command::new(command);
+    rtk.arg(sub)
         .args(&args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn() {
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    rtk.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let mut child = match rtk.spawn() {
         Ok(child) => child,
         Err(_) => {
             tracing::warn!(stage = "rtk_spawn_failed", "RTK unavailable; passing through");
