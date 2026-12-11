@@ -57,6 +57,16 @@ jobs:
             echo "::endgroup::"
           done
           exit "$failed"
+      - name: Stage verified Windows Core test ZIP
+        if: runner.os == 'Windows' && github.event_name == 'pull_request' && github.head_ref == 'test/harbor2-core-portable-20261211143028'
+        shell: bash
+        run: python scripts/pack_test_windows.py target/release/free-agent-gateway.exe "$RUNNER_TEMP/harbor-portable-test"
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows' && github.event_name == 'pull_request' && github.head_ref == 'test/harbor2-core-portable-20261211143028'
+        with:
+          name: harbor-core-v0.3.0-test.20261211143028-windows-portable
+          path: ${{ runner.temp }}/harbor-portable-test/
+          if-no-files-found: error
       # A successful compilation is useful for manual testing even when smoke fails.
       # The workflow still fails on any validation error; this is not a release.
       - uses: actions/upload-artifact@v4

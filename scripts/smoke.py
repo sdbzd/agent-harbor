@@ -1,6 +1,8 @@
 """Offline runtime smoke test; no real provider account is used."""
 import json
 import os
+import re
+import tomllib
 from pathlib import Path
 import socket
 import subprocess
@@ -11,6 +13,13 @@ import urllib.request
 import urllib.error
 
 exe = Path(sys.argv[1]).resolve()
+workspace = Path(__file__).resolve().parents[1]
+with (workspace / "Cargo.toml").open("rb") as f:
+    package = tomllib.load(f)["package"]
+with (workspace / "Cargo.lock").open("rb") as f:
+    locked_versions = [p["version"] for p in tomllib.load(f)["package"] if p["name"] == package["name"]]
+version = package["version"]
+assert locked_versions == [version], (version, locked_versions)
 with socket.socket() as sock:
     sock.bind(('127.0.0.1', 0))
     port = sock.getsockname()[1]
@@ -31,7 +40,9 @@ providers:
     base_url: http://127.0.0.1:1/v1
     keys: [local-only]
 ''', encoding='utf-8')
-    subprocess.run([str(exe), '--version'], check=True, timeout=15)
+    cli_version = subprocess.check_output([str(exe), '--version'], text=True, timeout=15).strip()
+    assert re.fullmatch(rf"Agent Harbor {re.escape(version)} \([^)]+\)", cli_version), cli_version
+    print(cli_version)
     subprocess.run([str(exe), '--check-config', str(config)], check=True, timeout=15)
     def request(path, token=None, method='GET'):
         headers = {'Authorization': 'Bearer ' + token} if token else {}
@@ -60,6 +71,11 @@ providers:
                 assert page.status == 200 and b'Agent Harbor' in page.read()
             assert request('/health', 'smoke-inference')[0] == 401
             assert request('/health', 'smoke-management')[0] == 200
+            assert request('/status')[0] == 401
+            for surface in ('/health', '/status', '/admin/status'):
+                status, document = request(surface, 'smoke-management')
+                assert status == 200 and document.get('version') == version, (surface, status, document.get('version'))
+            print(f'Version matches Cargo.toml, Cargo.lock, CLI, /health, /status and /admin/status: {version}')
             assert request('/v1/models')[0] == 401
             # A malformed config must be rejected without dropping live auth.
             config.write_text('not: [valid', encoding='utf-8')
