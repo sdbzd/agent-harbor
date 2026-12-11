@@ -183,11 +183,14 @@ pub async fn snapshot() -> axum::Json<serde_json::Value> {
     let now = Instant::now();
     let now_tick = tick();
     let records: Vec<_> = copy.iter().map(|r| {
+        let first = r.meter.first_response.load(Ordering::Relaxed);
+        let start = r.meter.started_tick.load(Ordering::Relaxed);
+        let first_data_ms = (first > 0 && start > 0).then(|| first.saturating_sub(start));
         let last = age(now_tick, &r.meter.last_response);
         let status = if r.ended.is_none() && last.is_some() { "responding" } else { r.status.as_str() };
         serde_json::json!({
         "id":r.id,"elapsed_ms":r.ended.unwrap_or(now).saturating_duration_since(r.started).as_millis() as u64,
-        "first_data_ms": { let first=r.meter.first_response.load(Ordering::Relaxed); let start=r.meter.started_tick.load(Ordering::Relaxed); if first>0 && start>0 { Some(first.saturating_sub(start)) } else { None } },
+        "first_data_ms": first_data_ms,
         "last_response_ms":last,
         "last_upstream_ms":age(now_tick,&r.meter.last_upstream),
         "upstream_bytes":r.meter.upstream_bytes.load(Ordering::Relaxed),
@@ -255,6 +258,8 @@ mod tests {
         assert_eq!(rows[0]["attempts"][0]["model"], "model-a");
         assert_eq!(rows[0]["status"], "finished");
         assert_eq!(rows[0]["bytes"], 12);
+        assert!(rows[0]["first_data_ms"].is_u64());
+        assert!(rows[1]["first_data_ms"].is_null());
         assert_eq!(rows[1]["attempts"][0]["model"], "model-b");
         assert_eq!(rows[1]["status"], "cancelled");
     }
