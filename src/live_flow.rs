@@ -10,6 +10,33 @@ const ATTEMPTS: usize = 32;
 static STORE: LazyLock<Mutex<VecDeque<Flow>>> = LazyLock::new(|| Mutex::new(VecDeque::with_capacity(CAPACITY)));
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 const MAILBOX_CAPACITY: usize = CAPACITY * 8;
+
+// Independent cumulative counters: detail eviction does not erase traffic.
+// UI computes interval deltas using the process instance and monotonic clock.
+static STARTED: AtomicU64 = AtomicU64::new(0);
+static FINISHED: AtomicU64 = AtomicU64::new(0);
+static FAILED: AtomicU64 = AtomicU64::new(0);
+static CANCELLED: AtomicU64 = AtomicU64::new(0);
+static UPSTREAM_BYTES: AtomicU64 = AtomicU64::new(0);
+static DOWNSTREAM_BYTES: AtomicU64 = AtomicU64::new(0);
+static INSTANCE: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+
+fn counters() -> serde_json::Value {
+    let started = STARTED.load(Ordering::Relaxed);
+    let finished = FINISHED.load(Ordering::Relaxed);
+    let failed = FAILED.load(Ordering::Relaxed);
+    let cancelled = CANCELLED.load(Ordering::Relaxed);
+    serde_json::json!({
+        "instance": INSTANCE.as_str(),
+        "sample_ms": tick(),
+        "started": started,
+        "finished": finished,
+        "failed": failed,
+        "cancelled": cancelled,
+        "upstream_bytes": UPSTREAM_BYTES.load(Ordering::Relaxed),
+        "downstream_bytes": DOWNSTREAM_BYTES.load(Ordering::Relaxed)
+    })
+}
 enum EventKind {
     Begin,
     Attempt(Attempt),
@@ -113,7 +140,14 @@ tokio::task_local! { static CURRENT: Arc<RequestFlow>; }
 struct RequestFlow { id: String, ended: AtomicBool, meter: Arc<Meter> }
 impl RequestFlow {
     fn finish(&self, status: &str) {
-        if !self.ended.swap(true, Ordering::Relaxed) { finish_raw(&self.id, &self.meter, status); }
+        if !self.ended.swap(true, Ordering::Relaxed) {
+            match status {
+                "finished" => &FINISHED,
+                "cancelled" => &CANCELLED,
+                _ => &FAILED,
+            }.fetch_add(1, Ordering::Relaxed);
+            finish_raw(&self.id, &self.meter, status);
+        }
     }
 }
 impl Drop for RequestFlow {
@@ -123,6 +157,7 @@ impl Drop for RequestFlow {
 pub async fn with_request<T>(fut: impl Future<Output=T>) -> T {
     let id = format!("flow-{}", uuid::Uuid::new_v4());
     let meter = Arc::new(Meter::default());
+    STARTED.fetch_add(1, Ordering::Relaxed);
     meter.started_tick.store(tick(), Ordering::Relaxed);
     observe(&id, &meter, EventKind::Begin);
     CURRENT.scope(Arc::new(RequestFlow { id, ended: AtomicBool::new(false), meter }), fut).await
@@ -140,6 +175,7 @@ fn begin_raw(id: &str) { observe(id, &Arc::new(Meter::default()), EventKind::Beg
 pub fn response(bytes: usize) {
     let _ = CURRENT.try_with(|flow| {
         add_bytes(&flow.meter.bytes, bytes);
+        add_bytes(&DOWNSTREAM_BYTES, bytes);
         flow.meter.chunks.fetch_add(1, Ordering::Relaxed);
         let now = tick();
         let _ = flow.meter.first_response.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
@@ -152,6 +188,7 @@ pub fn upstream_frame(frame: &[u8]) {
     let bytes = frame.len();
     let _ = CURRENT.try_with(|flow| {
         add_bytes(&flow.meter.upstream_bytes, bytes);
+        add_bytes(&UPSTREAM_BYTES, bytes);
         flow.meter.last_upstream.store(tick(), Ordering::Release);
     });
 }
@@ -198,7 +235,7 @@ pub async fn snapshot() -> axum::Json<serde_json::Value> {
         "status": status,"attempts":r.attempts
         })
     }).collect();
-    axum::Json(serde_json::json!({"available":true,"dropped":DROPPED.load(Ordering::Relaxed),"requests":records}))
+    axum::Json(serde_json::json!({"available":true,"dropped":DROPPED.load(Ordering::Relaxed),"requests":records,"counters":counters()}))
 }
 
 #[cfg(test)]
@@ -262,5 +299,9 @@ mod tests {
         assert!(rows[1]["first_data_ms"].is_null());
         assert_eq!(rows[1]["attempts"][0]["model"], "model-b");
         assert_eq!(rows[1]["status"], "cancelled");
+        assert!(snap["counters"]["started"].as_u64().unwrap() >= 2);
+        assert!(snap["counters"]["finished"].as_u64().unwrap() >= 1);
+        assert!(snap["counters"]["cancelled"].as_u64().unwrap() >= 1);
+        assert!(snap["counters"]["downstream_bytes"].as_u64().unwrap() >= 12);
     }
 }
