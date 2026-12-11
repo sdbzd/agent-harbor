@@ -11,6 +11,7 @@ pub mod error_classifier;
 pub mod model_allowlist;
 /// 控制台日志页的数据面：进程内 `tracing` 环形缓冲（README: GET /admin/logs）
 pub mod log_ring;
+pub mod live_flow;
 pub mod models;
 
 pub mod adaptive;

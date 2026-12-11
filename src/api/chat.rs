@@ -39,6 +39,7 @@ pub async fn chat_completions(
     let mut request = request;
     request.agent_name = agent_name.clone();
     request.request_id = Some(request_id.clone());
+    crate::live_flow::begin(&request_id);
     let started = Instant::now();
 
     // Log request (with sensitive headers redacted)
@@ -84,6 +85,7 @@ pub async fn chat_completions(
 
     match result {
         Ok(response) => {
+            if !is_stream { crate::live_flow::finish(&request_id, "finished"); }
             tracing::info!(
                 request_id = %request_id,
                 stage = "request_complete",
@@ -100,6 +102,7 @@ pub async fn chat_completions(
             response
         }
         Err(e) => {
+            crate::live_flow::finish(&request_id, "failed");
             tracing::error!(
                 request_id = %request_id,
                 stage = "request_complete",
@@ -169,6 +172,7 @@ pub(crate) fn relay_sse(
     let runtime = super::routes::runtime_relay_lease();
     tokio::spawn(async move {
         let _runtime = runtime;
+        crate::live_flow::begin(&req_id);
         let mut stream = stream;
         let relay_started = std::time::Instant::now();
         let mut terminal_seen = false;
@@ -181,6 +185,7 @@ pub(crate) fn relay_sse(
         loop {
             let result = tokio::select! {
                 _ = tx.closed() => {
+                    crate::live_flow::finish(&req_id, "cancelled");
                     tracing::info!(request_id = %req_id, stage = "relay_end", outcome = "downstream_cancelled", chunks = total_chunks, elapsed_ms = relay_started.elapsed().as_millis() as u64, "Stream relay ended");
                     return;
                 }
@@ -189,6 +194,7 @@ pub(crate) fn relay_sse(
                     // Router streams yield complete events; never split event bytes.
                     if !matches!(tokio::time::timeout(send_timeout,
                         tx.send(Ok(Bytes::from_static(b": keep-alive\n\n")))).await, Ok(Ok(()))) {
+                        crate::live_flow::finish(&req_id, "cancelled");
                         tracing::info!(request_id = %req_id, stage = "relay_end", outcome = "downstream_unavailable", chunks = total_chunks, elapsed_ms = relay_started.elapsed().as_millis() as u64, "Stream relay ended during heartbeat");
                         return;
                     }
@@ -200,12 +206,18 @@ pub(crate) fn relay_sse(
                     sent_data = true;
                     terminal_seen |= bytes.as_ref() == b"data: [DONE]\n\n";
                     total_chunks += 1;
+                    let flow_len = bytes.len();
+                    let flow_data = bytes.starts_with(b"data:") && !terminal_seen;
+                    if flow_data { crate::live_flow::upstream(&req_id, flow_len); }
                     if !matches!(tokio::time::timeout(send_timeout, tx.send(Ok(bytes))).await, Ok(Ok(()))) {
+                        crate::live_flow::finish(&req_id, "cancelled");
                         tracing::info!(request_id = %req_id, stage = "relay_end", outcome = "downstream_unavailable", chunks = total_chunks, elapsed_ms = relay_started.elapsed().as_millis() as u64, "Stream relay ended");
                         return;
                     }
+                    if flow_data { crate::live_flow::response(&req_id, flow_len); }
                 }
                 Some(Err(e)) => {
+                    crate::live_flow::finish(&req_id, "failed");
                     error_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     tracing::error!(request_id = %req_id, stage = "relay_end", outcome = "upstream_error", error_kind = e.category(), chunks = total_chunks, elapsed_ms = relay_started.elapsed().as_millis() as u64, "Stream error");
                     let error_body = serde_json::json!({"error": {
@@ -221,6 +233,7 @@ pub(crate) fn relay_sse(
             }
         }
         if !sent_data {
+            crate::live_flow::finish(&req_id, "failed");
             tracing::warn!(request_id = %req_id, stage = "relay_end", outcome = "empty", elapsed_ms = relay_started.elapsed().as_millis() as u64, "Stream relay ended");
             error_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let _ = tokio::time::timeout(send_timeout, tx.send(Ok(Bytes::from_static(
@@ -228,6 +241,7 @@ pub(crate) fn relay_sse(
             )))).await;
             return;
         }
+        crate::live_flow::finish(&req_id, "finished");
         tracing::info!(request_id = %req_id, stage = "relay_end", outcome = if terminal_seen { "terminal_forwarded" } else { "eof_without_marker" }, chunks = total_chunks, elapsed_ms = relay_started.elapsed().as_millis() as u64, "Stream relay ended");
     });
 

@@ -230,7 +230,7 @@ pub async fn chat(
                 &selection.provider, provider.base_url(), &selection.model, selection.allow_paid)
         };
         if let Err(error) = pricing {
-            last_error = Some(error);
+                last_error = Some(error);
             failed_deployments.insert(deployment);
             continue;
         }
@@ -297,6 +297,7 @@ pub async fn chat(
             "Adaptive route selected candidate"
         );
 
+        crate::live_flow::attempt(request_id, &selection.provider, &selection.model, dispatch_id, "waiting");
         in_flight_guard.mark_dispatched();
         let response = match tokio::time::timeout_at(
             deadline, provider.chat(&selection.api_key, attempt_request),
@@ -338,6 +339,7 @@ pub async fn chat(
                         (prompt_tokens, completion_tokens),
                         reported,
                     );
+                    crate::live_flow::attempt(request_id, &selection.provider, &selection.model, dispatch_id, "quality_rejected");
                     last_error = Some(GatewayError::QualityRejected(format!(
                         "{}: {}",
                         selection.model,
@@ -397,6 +399,7 @@ pub async fn chat(
                 );
                 provider_probe.success();
                 key_probe.success();
+                crate::live_flow::attempt(request_id, &selection.provider, &selection.model, dispatch_id, "success");
                 return Ok(response);
             }
             Err(error) => {
@@ -414,6 +417,7 @@ pub async fn chat(
                 )
                 .await;
                 if skip_sibling_deployment(&error) { failed_deployments.insert(deployment.clone()); }
+                crate::live_flow::attempt(request_id, &selection.provider, &selection.model, dispatch_id, error.category());
                 last_error = Some(error);
             }
         }
