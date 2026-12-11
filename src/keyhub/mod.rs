@@ -580,3 +580,7 @@ mod tests {
         );
     }
 }
+
+// Isolated scheduler prototype; never built into the runtime.
+#[cfg(test)]
+mod wait_experiment;
