@@ -390,6 +390,7 @@ impl crate::Router {
                 tracing::info!(request_id = %request_id, provider = %provider_name, model = %route.model,
                     key_id = %crate::keyhub::key_fingerprint(api_key), attempt_index = dispatch_id,
                     stage = "attempt_start", "Dispatch upstream nonstream request");
+                crate::live_flow::attempt(provider_name, &route.model, dispatch_id, "waiting");
                 // A `200` whose message carries nothing is not a usable result. Providers
                 // do return one when they drop a response mid-flight, and passing it on
                 // looks exactly like success — so it is surfaced as an upstream failure and
@@ -469,10 +470,12 @@ impl crate::Router {
                             key_id = %crate::keyhub::key_fingerprint(api_key), stage = "attempt_end", outcome = "success",
                             elapsed_ms = started.elapsed().as_millis() as u64, prompt_tokens = ?usage_prompt,
                             completion_tokens = ?usage_completion, tokens_reported = usage_reported, "Upstream nonstream attempt ended");
+                        crate::live_flow::attempt(provider_name, &route.model, dispatch_id, "success");
                         return Ok(response);
                     }
                     Err(error) => {
                         in_flight_guard.mark_if_rejected(&error);
+                        crate::live_flow::attempt(provider_name, &route.model, dispatch_id, error.category());
                         // 非流式失败也落 attempt 账本：否则 429/404 等
                         // 首轮失败在 UI 的请求轨迹里完全不可见（用户只看到
                         // 成功请求，误以为失败没发生）。流式路径已在
@@ -986,6 +989,7 @@ impl crate::Router {
                         match chunk {
                             Ok(bytes) => {
                                 if bytes.as_ref() == b"data: [DONE]\n\n" { continue; }
+                                crate::live_flow::upstream_frame(&bytes);
                                 cancellation.observe(&bytes);
                                 // 提取本 chunk 的 usage（若有）；解析失败静默跳过。
                                 // A1 修复：SSE 帧必须剥 data: 前缀再解析（整帧

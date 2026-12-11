@@ -300,3 +300,7 @@ providers:
                 app.terminate()
                 app.wait(timeout=10)
                 upstream.shutdown()
+
+# Independent, isolated Console live-flow contract.
+for concurrency in (1, 8, 32, 128):
+    subprocess.run([sys.executable, str(Path(__file__).with_name("smoke_live_flow.py")), str(exe), str(concurrency)], check=True)

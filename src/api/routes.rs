@@ -177,6 +177,7 @@ pub fn build(state: AppState, config: &Config) -> Router {
         .route("/admin/events", get(admin_events))
         // 控制台日志页：进程内 tracing 环形缓冲（真实事件，非缓存文件）
         .route("/admin/logs", get(admin_logs))
+        .route("/admin/live-flow", get(crate::live_flow::snapshot))
         .route("/admin/keys", get(admin_keys))
         .route(
             "/admin/provider-rules",

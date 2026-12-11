@@ -341,6 +341,7 @@ pub async fn chat(
         tracing::info!(request_id, attempt_index = dispatch_id, provider = %selection.provider,
             model = %selection.model, key_id = %key_fingerprint(&selection.api_key),
             stage = "attempt_start", route = "adaptive", stream = false, "Dispatch adaptive upstream request");
+        crate::live_flow::attempt(&selection.provider, &selection.model, dispatch_id, "waiting");
         in_flight_guard.mark_dispatched();
         let response = match tokio::time::timeout_at(
             deadline, provider.chat(&selection.api_key, attempt_request),
@@ -384,6 +385,7 @@ pub async fn chat(
                         reported,
                     );
                     plan.on_quality_rejection(&selection);
+                    crate::live_flow::attempt(&selection.provider, &selection.model, dispatch_id, "quality_rejected");
                     last_error = Some(GatewayError::QualityRejected(format!(
                         "{}: {}",
                         selection.model,
@@ -400,6 +402,7 @@ pub async fn chat(
                     (prompt_tokens, completion_tokens), reported);
                 provider_probe.success();
                 key_probe.success();
+                crate::live_flow::attempt(&selection.provider, &selection.model, dispatch_id, "success");
                 return Ok(response);
             }
             Err(error) => {
@@ -417,6 +420,7 @@ pub async fn chat(
                 )
                 .await;
                 plan.on_failure(&selection, &error);
+                crate::live_flow::attempt(&selection.provider, &selection.model, dispatch_id, error.category());
                 last_error = Some(error);
             }
         }
