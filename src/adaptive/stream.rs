@@ -331,7 +331,8 @@ pub async fn chat_stream(
                 &selection.provider, provider.base_url(), &selection.model, selection.allow_paid)
         };
         if let Err(error) = pricing {
-            last_error = Some(error);
+            crate::live_flow::attempt(&request_id, &selection.provider, &selection.model, dispatch_id, error.category());
+                last_error = Some(error);
             failed_deployments.insert(deployment);
             continue;
         }
@@ -398,6 +399,7 @@ pub async fn chat_stream(
         );
 
         let first_event_deadline = deadline.min(tokio::time::Instant::now() + ADAPTIVE_FIRST_CHUNK_TIMEOUT);
+        crate::live_flow::attempt(&request_id, &selection.provider, &selection.model, dispatch_id, "waiting");
         in_flight_guard.mark_dispatched();
         let opened = match tokio::time::timeout_at(
             first_event_deadline, provider.chat_stream(&selection.api_key, attempt_request),
@@ -447,6 +449,7 @@ pub async fn chat_stream(
                 )
                 .await;
                 if skip_sibling_deployment(&error) { failed_deployments.insert(deployment.clone()); }
+                crate::live_flow::attempt(&request_id, &selection.provider, &selection.model, dispatch_id, error.category());
                 last_error = Some(error);
                 continue;
             }
@@ -504,6 +507,7 @@ pub async fn chat_stream(
             let timeout = timeout.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
             match tokio::time::timeout(timeout, stream.next()).await {
                 Ok(Some(Ok(chunk))) => {
+                    if first_event_elapsed.is_none() { crate::live_flow::attempt(&request_id, &selection.provider, &selection.model, dispatch_id, "quality_buffer"); }
                     first_event_elapsed.get_or_insert_with(|| started.elapsed());
                     // 首包到达才开始计时。
                     guard_deadline.get_or_insert_with(|| {
@@ -592,6 +596,7 @@ pub async fn chat_stream(
                 ),
                 precommit_usage.0.is_some() && precommit_usage.1.is_some(),
             );
+            crate::live_flow::attempt(&request_id, &selection.provider, &selection.model, dispatch_id, "quality_rejected");
             last_error = Some(GatewayError::QualityRejected(format!(
                 "{}: {}",
                 selection.model,
@@ -603,7 +608,8 @@ pub async fn chat_stream(
         if let Some(error) = replaceable {
             report_stream_failure(state, &selection, &request_id, &error);
             if skip_sibling_deployment(&error) { failed_deployments.insert(deployment.clone()); }
-            last_error = Some(error);
+            crate::live_flow::attempt(&request_id, &selection.provider, &selection.model, dispatch_id, error.category());
+                last_error = Some(error);
             continue;
         }
 
@@ -627,7 +633,8 @@ pub async fn chat_stream(
                     ),
                     precommit_usage.0.is_some() && precommit_usage.1.is_some(),
                 );
-                last_error = Some(GatewayError::QualityRejected(format!(
+                crate::live_flow::attempt(&request_id, &selection.provider, &selection.model, dispatch_id, "quality_rejected");
+            last_error = Some(GatewayError::QualityRejected(format!(
                     "{}: {}",
                     selection.model,
                     issue.describe()
@@ -640,12 +647,14 @@ pub async fn chat_stream(
                 );
                 report_stream_failure(state, &selection, &request_id, &error);
                 if skip_sibling_deployment(&error) { failed_deployments.insert(deployment.clone()); }
+                crate::live_flow::attempt(&request_id, &selection.provider, &selection.model, dispatch_id, error.category());
                 last_error = Some(error);
                 continue;
             }
         }
 
         // Commit point only selects the response; success is booked after validated EOF.
+        crate::live_flow::attempt(&request_id, &selection.provider, &selection.model, dispatch_id, "upstream_ready");
         if let Some(first_event) = first_event_elapsed {
             tracing::info!(request_id = %request_id, provider = %selection.provider, model = %selection.model,
                 attempt_index = dispatch_id, stage = "stream_commit", route = "adaptive",
