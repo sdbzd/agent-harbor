@@ -440,6 +440,7 @@ impl crate::Router {
                     }
                     Err(error) => {
                         in_flight_guard.mark_if_rejected(&error);
+                        crate::live_flow::attempt(&request_id, provider_name, &route.model, dispatch_id, error.category());
                         // 非流式失败也落 attempt 账本：否则 429/404 等
                         // 首轮失败在 UI 的请求轨迹里完全不可见（用户只看到
                         // 成功请求，误以为失败没发生）。流式路径已在
@@ -517,8 +518,7 @@ impl crate::Router {
                             // a capacity problem it could retry — when the upstream had
                             // said the model does not exist. The streaming path already
                             // returns the error as-is.
-                            crate::live_flow::attempt(&request_id, provider_name, &route.model, dispatch_id, error.category());
-                        last_error = Some(error);
+                            last_error = Some(error);
                             break;
                         }
 
