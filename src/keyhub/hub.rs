@@ -213,6 +213,17 @@ impl KeyHub {
         self.pools.get(provider)?.reserve_key_matching(key, estimate, Some(canonical))
     }
 
+    /// Opt-in authoritative provenance for a future isolated waiting
+    /// experiment. Existing router callers keep the Option hot path; this
+    /// method does not queue, emit diagnostics, or change release policy.
+    #[allow(dead_code)]
+    pub(crate) fn reserve_with_provenance(
+        &self, provider: &str, key: &str, estimate: u64, exact_free_model: Option<&str>,
+    ) -> Result<InFlightGuard, AdmissionDenial> {
+        self.pools.get(provider).ok_or(AdmissionDenial::ProviderMissing)?
+            .reserve_key_with_provenance(key, estimate, exact_free_model)
+    }
+
     pub fn pending_tokens_for_key_id(&self, provider_name: &str, key_id: &str) -> u64 {
         self.pools.get(provider_name).map_or(0, |pool| pool.pending_tokens_for_key_id(key_id))
     }
