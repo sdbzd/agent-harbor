@@ -81,64 +81,139 @@ fn prepare(mut body:Value,id:&str)->Result<(ChatCompletionRequest,ResponsesRespo
 }
 
 pub(super) async fn handle(state:AppState,path:&str,headers:HeaderMap,body:Value)->Response{
-    let id=request_id(&headers);
-    let scope=match protocol_route::scope(&state,path){Ok(v)=>v,Err(e)=>return e.into_response()};
-    let (mut req,context)=match prepare(body,&id){Ok(v)=>v,Err(e)=>return e.into_response()};
-    req.request_id=Some(id.clone());
-    req.agent_name=headers.get("x-agent-name").and_then(|v|v.to_str().ok()).map(str::to_owned);
+    crate::live_flow::with_request(handle_observed(state, path, headers, body)).await
+}
+
+async fn handle_observed(state: AppState, path: &str, headers: HeaderMap, body: Value) -> Response {
+    let id = request_id(&headers);
+    let fail = |e: GatewayError| {
+        crate::live_flow::finish("failed");
+        e.into_response()
+    };
+    let scope = match protocol_route::scope(&state, path) {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    let (mut req, context) = match prepare(body, &id) {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    req.request_id = Some(id.clone());
+    req.agent_name = headers.get("x-agent-name").and_then(|v| v.to_str().ok()).map(str::to_owned);
     tracing::info!(request_id=%id,stage="request_start",protocol="responses",stream=req.stream.unwrap_or(false),"Responses request");
-    if req.stream.unwrap_or(false){
+    if req.stream.unwrap_or(false) {
         // Build the reverse tool mapping before dispatch, never panic on invalid input.
-        let codec=match ChatToResponsesStream::new_with_policy(context,flow(),StreamLimits::default(),TargetIdPolicy::new(Dialect::OpenAi)){
-            Ok(v)=>v,Err(_)=>return invalid("Responses stream context cannot be represented").into_response()
+        let codec = match ChatToResponsesStream::new_with_policy(context, flow(), StreamLimits::default(), TargetIdPolicy::new(Dialect::OpenAi)) {
+            Ok(v) => v,
+            Err(_) => return fail(invalid("Responses stream context cannot be represented")),
         };
-        return match protocol_route::stream(&state,scope,req).await{Ok(s)=>relay(s,&id,codec,state.config.load().server.sse_keepalive),Err(e)=>e.into_response()};
+        return match protocol_route::stream(&state, scope, req).await {
+            Ok(s) => relay(s, &id, codec, state.config.load().server.sse_keepalive),
+            Err(e) => fail(e),
+        };
     }
-    match protocol_route::chat(&state,scope,req).await{
-        Ok(r)=>{
-            let result=serde_json::from_value::<chat::GenerateContentResponseBody>(r.body).ok()
-                .and_then(|v|chat_to_responses_response(v,context,&mut flow(),&TargetIdPolicy::new(Dialect::OpenAi)).ok())
-                .and_then(|v|serde_json::to_value(v.value).ok());
-            match result{Some(v)=>json_response(StatusCode::from_u16(r.status).unwrap_or(StatusCode::OK),&id,v),None=>GatewayError::UpstreamError("Cannot translate Responses result".into()).into_response()}
+    match protocol_route::chat(&state, scope, req).await {
+        Ok(r) => {
+            let result = serde_json::from_value::<chat::GenerateContentResponseBody>(r.body).ok()
+                .and_then(|v| chat_to_responses_response(v, context, &mut flow(), &TargetIdPolicy::new(Dialect::OpenAi)).ok())
+                .and_then(|v| serde_json::to_value(v.value).ok());
+            match result {
+                Some(v) => {
+                    let status = StatusCode::from_u16(r.status).unwrap_or(StatusCode::OK);
+                    crate::live_flow::finish(if status.is_success() { "finished" } else { "failed" });
+                    json_response(status, &id, v)
+                }
+                None => fail(GatewayError::UpstreamError("Cannot translate Responses result".into())),
+            }
         }
-        Err(e)=>e.into_response()
+        Err(e) => fail(e),
     }
 }
-fn frame(value:&impl serde::Serialize)->Option<Bytes>{
-    let body=serde_json::to_value(value).ok()?;
-    let name=body.get("type")?.as_str()?;
-    Some(Bytes::from(format!("event: {name}\ndata: {body}\n\n")))
+
+fn frame(value: &impl serde::Serialize) -> Option<Bytes> {
+    let body = serde_json::to_value(value).ok()?;
+    let name = body.get("type")?.as_str()?;
+    let frame = Bytes::from(format!("event: {name}\ndata: {body}\n\n"));
+    if !matches!(name, "response.completed" | "response.failed" | "response.incomplete" | "error") {
+        crate::live_flow::response(frame.len());
+    }
+    if crate::live_flow::responses_event_is_useful(&body) {
+        crate::live_flow::useful_output();
+    }
+    // Count the outcome on actual terminal emission, not when body is built.
+    if name == "response.completed" {
+        crate::live_flow::finish("finished");
+    } else if matches!(name, "response.failed" | "response.incomplete" | "error") {
+        crate::live_flow::finish("failed");
+    }
+    Some(frame)
 }
-fn stream_error()->Bytes{Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"code\":\"upstream_error\",\"message\":\"Responses stream failed or could not be translated\",\"param\":null}\n\n")}
-fn relay(mut upstream:StreamResponse,id:&str,mut codec:ChatToResponsesStream,keepalive:u64)->Response{
-    let lease=super::routes::runtime_relay_lease();
-    let rid=id.to_owned();
-    let body=async_stream::stream!{
-        let _lease=lease;
-        let started=std::time::Instant::now();let mut first=true;
-        loop{
-            let next=match super::protocol_stream::next_or_ping(&mut upstream,keepalive).await{Some(v)=>v,None=>{yield Ok::<Bytes,std::io::Error>(Bytes::from_static(b": ping\n\n"));continue;}};
-            let Some(next)=next else{break;};
-            let Ok(bytes)=next else{yield Ok::<Bytes,std::io::Error>(stream_error());return;};
-            if bytes.as_ref()==b"data: [DONE]\n\n"{
-                if codec.push_done().is_err(){yield Ok(stream_error());return;}
-                match codec.finish(){
-                    Ok(end)=>{for event in end.chunks{match frame(&event){Some(b)=>yield Ok(b),None=>{yield Ok(stream_error());return;}}}
-                        tracing::info!(request_id=%rid,stage="relay_end",outcome="terminal_forwarded",protocol="responses","Responses SSE completed");}
-                    Err(_)=>yield Ok(stream_error())
+
+fn stream_error() -> Bytes {
+    crate::live_flow::finish("failed");
+    Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"code\":\"upstream_error\",\"message\":\"Responses stream failed or could not be translated\",\"param\":null}\n\n")
+}
+
+fn relay(mut upstream: StreamResponse, id: &str, mut codec: ChatToResponsesStream, keepalive: u64) -> Response {
+    let lease = super::routes::runtime_relay_lease();
+    let rid = id.to_owned();
+    let body = async_stream::stream! {
+        let _lease = lease;
+        let started = std::time::Instant::now();
+        let mut first = true;
+        loop {
+            let next = match super::protocol_stream::next_or_ping(&mut upstream, keepalive).await {
+                Some(v) => v,
+                None => { yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b": ping\n\n")); continue; }
+            };
+            let Some(next) = next else { break; };
+            let Ok(bytes) = next else { yield Ok::<Bytes, std::io::Error>(stream_error()); return; };
+            if bytes.as_ref() == b"data: [DONE]\n\n" {
+                if codec.push_done().is_err() { yield Ok(stream_error()); return; }
+                match codec.finish() {
+                    Ok(end) => {
+                        for event in end.chunks {
+                            match frame(&event) {
+                                Some(b) => yield Ok(b),
+                                None => { yield Ok(stream_error()); return; }
+                            }
+                        }
+                        tracing::info!(request_id=%rid,stage="relay_end",outcome="terminal_forwarded",protocol="responses","Responses SSE completed");
+                        // If no terminal was emitted, finish fails closed for observation only.
+                        crate::live_flow::finish("failed");
+                    }
+                    Err(_) => yield Ok(stream_error()),
                 }
                 return;
             }
-            let Some(data)=bytes.strip_prefix(b"data: ") else{yield Ok(stream_error());return;};
-            let Ok(chunk)=serde_json::from_slice::<chat::stream::ChatCompletionChunk>(data) else{yield Ok(stream_error());return;};
-            match codec.push(chunk){
-                Ok(out)=>for event in out.value{match frame(&event){Some(b)=>{if first{tracing::info!(request_id=%rid,stage="relay_first_event",protocol="responses",relay_elapsed_ms=started.elapsed().as_millis() as u64,"Protocol SSE event emitted");first=false;}yield Ok(b)},None=>{yield Ok(stream_error());return;}}},
-                Err(e)=>{tracing::warn!(request_id=%rid,error_kind=?e.kind(),stage="relay_end",outcome="protocol_error","Responses stream conversion failed");yield Ok(stream_error());return;}
+            let Some(data) = bytes.strip_prefix(b"data: ") else { yield Ok(stream_error()); return; };
+            let Ok(chunk) = serde_json::from_slice::<chat::stream::ChatCompletionChunk>(data) else { yield Ok(stream_error()); return; };
+            match codec.push(chunk) {
+                Ok(out) => for event in out.value {
+                    match frame(&event) {
+                        Some(b) => {
+                            if first {
+                                tracing::info!(request_id=%rid,stage="relay_first_event",protocol="responses",relay_elapsed_ms=started.elapsed().as_millis() as u64,"Protocol SSE event emitted");
+                                first = false;
+                            }
+                            yield Ok(b)
+                        }
+                        None => { yield Ok(stream_error()); return; }
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(request_id=%rid,error_kind=?e.kind(),stage="relay_end",outcome="protocol_error","Responses stream conversion failed");
+                    yield Ok(stream_error());
+                    return;
+                }
             }
         }
         yield Ok(stream_error());
     };
-    Response::builder().status(StatusCode::OK).header("Content-Type","text/event-stream").header("Cache-Control","no-cache").header("X-Accel-Buffering","no").header("X-Request-Id",id).body(Body::from_stream(body)).unwrap()
+    Response::builder().status(StatusCode::OK)
+        .header("Content-Type", "text/event-stream").header("Cache-Control", "no-cache")
+        .header("X-Accel-Buffering", "no").header("X-Request-Id", id)
+        .body(Body::from_stream(crate::live_flow::scope_body(body))).unwrap()
 }
 #[cfg(test)]
 mod tests{
