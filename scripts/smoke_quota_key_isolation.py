@@ -86,3 +86,11 @@ with ThreadingHTTPServer(("127.0.0.1",0),Mock) as dummy,tempfile.TemporaryDirect
             except subprocess.TimeoutExpired: app.kill(); app.wait()
         log.close()
         dummy.shutdown()
+
+# The shutdown fault fixture relies on Linux SIGTERM and is intentionally
+# independent of Windows quota/admission and artifact gates.
+if sys.platform.startswith("linux"):
+    subprocess.run(
+        [sys.executable, str(Path(__file__).with_name("smoke_quota_shutdown_repair.py")), str(exe)],
+        check=True,
+    )

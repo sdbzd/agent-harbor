@@ -44,6 +44,14 @@ impl KeyHub {
         self.pools.iter().map(|pool| pool.retry_pending_quota_restore()).sum()
     }
 
+    /// Reconcile only known idle uncapped settlements before a clean exit.
+    /// The time bound is shared; a final SQLite attempt uses its existing bounded timeout.
+    pub fn retry_idle_dirty_settlements(&self) -> usize {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(750);
+        self.pools.iter().take_while(|_| std::time::Instant::now() < deadline)
+            .map(|pool| pool.retry_idle_dirty_settlements(deadline)).sum()
+    }
+
     pub(crate) fn update_routing(&self, routing: &RoutingConfig) {
         *self.routing.write() = routing.clone();
         for mut pool in self.pools.iter_mut() {

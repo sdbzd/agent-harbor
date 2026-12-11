@@ -741,6 +741,12 @@ async fn main() -> anyhow::Result<()> {
             Err(error) => tracing::warn!(%error, "Telemetry shutdown worker failed"),
         }
     }
+    let quota_keys = shutdown_state.keyhub.clone();
+    match tokio::task::spawn_blocking(move || quota_keys.retry_idle_dirty_settlements()).await {
+        Ok(repaired) if repaired > 0 => tracing::info!(repaired, "Idle quota settlements reconciled before shutdown"),
+        Ok(_) => {},
+        Err(error) => tracing::warn!(%error, "Quota shutdown reconciliation worker failed"),
+    }
     free_agent_gateway::api::admin::state::persist_state(&shutdown_state).map_err(anyhow::Error::msg)?;
     tracing::info!("Gateway shutdown complete");
     Ok(())
