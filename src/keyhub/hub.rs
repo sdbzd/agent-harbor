@@ -1438,21 +1438,36 @@ impl KeyHub {
                     let allowlist = crate::model_allowlist::allowlist();
                     allowlist.is_enabled() && allowlist.permits_on(model, provider_name)
                 };
-                keys.iter()
-                    .filter(|key| {
-                        key.tier == KeyTier::Free
-                            && is_request_selectable(key, now)
-                            && (key.models.iter().any(|candidate| candidate == model)
-                                || key.models.is_empty()
-                                || released_here)
-                    })
+                let serves_model = |key: &KeyState| {
+                    key.tier == KeyTier::Free
+                        && (released_here || key.models.is_empty()
+                            || key.models.iter().any(|candidate| candidate == model))
+                };
+                let candidates: Vec<_> = keys.iter()
+                    .filter(|key| serves_model(key) && is_request_selectable(key, now))
                     .map(|key| FreeKeyCandidate {
                         key: key.key.clone(),
                         usage_sort_key: key_usage_sort_key_for_selection(key, now),
                         fail_count: key.fail_count,
                         total_fail_count: key.total_fail_count,
                     })
-                    .collect()
+                    .collect();
+                // A readout from the same candidate snapshot, not a retry
+                // hint. Disabled/cooling or un-restored keys are not counted.
+                if candidates.is_empty() && tracing::enabled!(tracing::Level::DEBUG) {
+                    let exhausted = keys.iter().filter(|key| {
+                        serves_model(key) && !key.quota_restore_pending
+                            && key.effective_status() == KeyStatus::Available
+                            && key.is_rate_limited(now)
+                    }).count();
+                    drop(keys);
+                    if exhausted > 0 {
+                        tracing::debug!(provider = %provider_name, stage = "local_candidate_rejected",
+                            reason = "local_quota_window_exhausted", exhausted,
+                            "Matching free keys excluded by local request or token quota");
+                    }
+                }
+                candidates
             })
             .unwrap_or_default()
     }
