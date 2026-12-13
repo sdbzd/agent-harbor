@@ -51,7 +51,7 @@ providers:
    except HTTPError as e:return e.code,e.headers.get('Retry-After'),e.read()
   path='/v1/chat/completions' if mode=='chat' else '/v1/responses'
   data={'model':'mock-model','stream':True,**({'messages':[{'role':'user','content':'run-cooldown-sse'}]} if mode=='chat' else {'input':'run-cooldown-sse'})}
-  with (p/'trace').open('w+') as trace:
+  with (p/'trace').open('w+b') as trace:
    env={k:os.environ[k] for k in ('PATH','SYSTEMROOT','WINDIR','TMP','TEMP','TMPDIR') if k in os.environ}
    env.update({'NO_PROXY':'127.0.0.1,localhost','HTTP_PROXY':'http://127.0.0.1:9','HTTPS_PROXY':'http://127.0.0.1:9','ALL_PROXY':'http://127.0.0.1:9','HARBOR_OFFLINE_PUBLIC_CATALOG':'1','RUST_LOG':'debug','RUST_LOG_STYLE':'never'})
    with subprocess.Popen([str(exe)],cwd=p,env=env,stdout=trace,stderr=subprocess.STDOUT) as app:
@@ -68,10 +68,10 @@ providers:
      final=b'data: [DONE]' if mode=='chat' else b'response.completed'
      assert c[0]==200 and b'pong' in c[2] and final in c[2] and len(calls)==2,(c,calls)
      trace.seek(0);log=trace.read()
-     assert 'local_quota_window_exhausted' not in log and 'OccupiedUnchecked' not in log
+     assert b'local_quota_window_exhausted' not in log and b'OccupiedUnchecked' not in log
      print(mode,'429/503/200, exact 1/0/1 business dispatch, clean terminal output, no false local diagnostic',flush=True)
     except BaseException:
-     trace.seek(0);print(trace.read()[-6000:]);raise
+     trace.seek(0);print(trace.read()[-6000:].decode('ascii',errors='backslashreplace'));raise
     finally:
      app.terminate();app.wait(timeout=8);up.shutdown()
 for mode in ('chat','responses'):
