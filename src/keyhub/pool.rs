@@ -596,7 +596,16 @@ impl KeyPool {
     ) -> Option<InFlightGuard> {
         // Keep the existing Option API and avoid inspecting the token map
         // for occupied keys on the existing inference hot path.
-        self.reserve_key_matching_inner(key, estimate, exact_free_model, false).ok()
+        match self.reserve_key_matching_inner(key, estimate, exact_free_model, false) {
+            Ok(lease) => Some(lease),
+            Err(denial) => {
+                // Log the guard that actually rejected this attempt, without
+                // re-running admission or inspecting any other gate.
+                tracing::debug!(provider = %self.provider_name, stage = "local_admission_rejected",
+                    reason = ?denial, "Local key reservation rejected");
+                None
+            }
+        }
     }
 
     pub(super) fn reserve_key_with_provenance(
