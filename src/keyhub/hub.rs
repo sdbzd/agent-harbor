@@ -1439,12 +1439,12 @@ impl KeyHub {
                     allowlist.is_enabled() && allowlist.permits_on(model, provider_name)
                 };
                 let serves_model = |key: &KeyState| {
-                    key.tier == KeyTier::Free
-                        && (released_here || key.models.is_empty()
-                            || key.models.iter().any(|candidate| candidate == model))
+                    key.models.iter().any(|candidate| candidate == model)
+                        || key.models.is_empty() || released_here
                 };
                 let candidates: Vec<_> = keys.iter()
-                    .filter(|key| serves_model(key) && is_request_selectable(key, now))
+                    .filter(|key| key.tier == KeyTier::Free
+                        && is_request_selectable(key, now) && serves_model(key))
                     .map(|key| FreeKeyCandidate {
                         key: key.key.clone(),
                         usage_sort_key: key_usage_sort_key_for_selection(key, now),
@@ -1456,7 +1456,8 @@ impl KeyHub {
                 // hint. Disabled/cooling or un-restored keys are not counted.
                 if candidates.is_empty() && tracing::enabled!(tracing::Level::DEBUG) {
                     let exhausted = keys.iter().filter(|key| {
-                        serves_model(key) && !key.quota_restore_pending
+                        key.tier == KeyTier::Free && !key.quota_restore_pending
+                            && serves_model(key)
                             && key.effective_status() == KeyStatus::Available
                             && key.is_rate_limited(now)
                     }).count();
