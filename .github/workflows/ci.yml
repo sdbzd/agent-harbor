@@ -57,6 +57,12 @@ jobs:
             echo "::endgroup::"
           done
           exit "$failed"
+      - name: Distinguish upstream cooldown from local admission in SSE
+        shell: bash
+        run: |
+          exe=target/release/free-agent-gateway
+          if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
+          python scripts/smoke_cooldown_diagnostics.py "$exe"
       - name: Stage verified Windows Core test ZIP
         if: runner.os == 'Windows' && github.event_name == 'pull_request' && github.head_ref == 'test/harbor2-core-portable-20261211143028'
         shell: bash
