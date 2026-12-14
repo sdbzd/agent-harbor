@@ -1,0 +1,91 @@
+name: Promote verified Harbor Core Preview v0.3.1-preview.1
+on:
+  push:
+    branches: ['release/core-preview-promote-031-preview-1']
+    paths: ['.github/workflows/promote-core-preview-031.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: harbor-promote-core-preview-031
+  cancel-in-progress: false
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: sdbzd/agent-harbor
+      STAGE_RUN: '49234702171'
+      SOURCE_SHA: '1001b123b925e94d1b11e5e57cf1ab2d6a4b3100'
+      TAG: v0.3.1-preview.1
+    steps:
+      - name: Await tested exact source and require both platforms
+        shell: bash
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 45); do
+            run=$(gh api "repos/$GH_REPO/actions/runs/$STAGE_RUN")
+            jq -e --arg source "$SOURCE_SHA" '.head_sha==$source and .event=="push" and .head_branch=="release/core-preview-0.3.1-preview.1" and .path==".github/workflows/stage-core-preview-031.yml"' <<< "$run" >/dev/null
+            if [ "$(jq -r .status <<< "$run")" = completed ]; then break; fi
+            sleep 20
+          done
+          jq -e '.status=="completed" and .conclusion=="success"' <<< "$run" >/dev/null
+          gh api "repos/$GH_REPO/actions/runs/$STAGE_RUN/jobs" | jq -e '
+            [.jobs[] | select(.name=="test (windows-latest)" or .name=="test (ubuntu-latest)")] |
+            length==2 and all(.conclusion=="success")
+          ' >/dev/null
+          gh api "repos/$GH_REPO/actions/runs/$STAGE_RUN/artifacts" | jq -e '
+            [.artifacts[] | select(.name=="harbor-core-preview-031-windows-do-not-publish" and .expired==false)] |
+            length==1
+          ' >/dev/null
+      - name: Download exact artifact and verify package
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg="agent-harbor-$TAG-windows-x64-portable"
+          gh run download "$STAGE_RUN" -R "$GH_REPO" -n harbor-core-preview-031-windows-do-not-publish -D dist
+          (cd dist; test "$(wc -l < SHA256SUMS.txt)" -eq 1; grep -Ex "[a-f0-9]{64}  $pkg[.]zip" SHA256SUMS.txt; sha256sum --strict -c SHA256SUMS.txt)
+          python3 - "dist/$pkg.zip" "$pkg" "$SOURCE_SHA" <<'PY'
+          import sys, zipfile
+          filename, root, sha = sys.argv[1:]
+          with zipfile.ZipFile(filename) as z:
+              expected = {"free-agent-gateway.exe","LICENSE","README.zh-CN.md",
+                          "core-realtime-preview.md","start-realtime-preview.ps1",
+                          "config.local.yaml","SOURCE.txt"}
+              files = [n for n in z.namelist() if not n.endswith("/")]
+              assert sorted(files) == sorted(root+"/"+n for n in expected), files
+              assert z.testzip() is None
+              assert z.read(root+"/SOURCE.txt").decode("ascii").strip() == sha
+              with z.open(root+"/free-agent-gateway.exe") as exe:
+                  assert exe.read(2) == b"MZ"
+          PY
+      - name: Verify draft and publish Preview only
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg="agent-harbor-$TAG-windows-x64-portable"
+          expected=$(sha256sum "dist/$pkg.zip" | cut -d ' ' -f 1)
+          if gh release view "$TAG" -R "$GH_REPO" >/dev/null 2>&1; then
+            echo 'Version already exists; refusing to alter existing releases or tags.'
+            exit 1
+          fi
+          if gh api "repos/$GH_REPO/git/ref/tags/$TAG" > /dev/null 2>&1; then
+            echo 'Tag already exists; refusing to reuse it.'
+            exit 1
+          fi
+          gh release create "$TAG" -R "$GH_REPO" --target "$SOURCE_SHA" --draft --prerelease --latest=false \
+            --title "Agent Harbor Core $TAG" "dist/$pkg.zip" dist/SHA256SUMS.txt \
+            --notes "Windows portable Preview for isolated testing. Console RC3: Preview → Check for updates → Harbor Core → Download and verify. Extract to a separate folder, prepare a separate loopback port and test config, then run start-realtime-preview.ps1 to enable live dispatch. Existing gateway, Keys and runtime databases are not migrated or replaced. Without the opt-in, the executable uses legacy selection. Only synthetic loopback coverage is claimed."
+          release=$(gh api "repos/$GH_REPO/releases?per_page=30" | jq -ce --arg tag "$TAG" 'map(select(.tag_name==$tag)) | if length==1 then .[0] else error("release identity") end')
+          jq -e --arg pkg "$pkg.zip" --arg digest "sha256:$expected" --arg sha "$SOURCE_SHA" '
+            .draft and .prerelease and .target_commitish==$sha and
+            ([.assets[] | select(.name==$pkg and .digest==$digest and .size>0)] | length==1)
+          ' <<< "$release" >/dev/null
+          gh release edit "$TAG" -R "$GH_REPO" --draft=false --prerelease --latest=false
+          gh api "repos/$GH_REPO/releases/tags/$TAG" | jq -e --arg pkg "$pkg.zip" --arg digest "sha256:$expected" '
+            .draft==false and .prerelease and
+            ([.assets[] | select(.name==$pkg and .digest==$digest and .size>0)] | length==1)
+          ' >/dev/null
+          gh api "repos/$GH_REPO/git/ref/tags/$TAG" | jq -e --arg sha "$SOURCE_SHA" '.object.type=="commit" and .object.sha==$sha' >/dev/null
+          echo "Published exact Preview $TAG. SHA256: $expected"
