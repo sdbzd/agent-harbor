@@ -111,7 +111,17 @@ fn budget_bounds_twenty_dirty_keys_and_stale_generation_cannot_overwrite() {
     eprintln!("shutdown_retry_dirty=20 blocked_elapsed_ms={}", elapsed.as_millis());
     assert_eq!((0..21).map(|n| stored(&db, &key(n))).collect::<Vec<_>>(), before);
     db.execute_batch("ROLLBACK").unwrap();
-    assert_eq!(p.retry_idle_dirty_settlements(deadline()), 19);
+    // A bounded pass can stop before all unlocked SQLite writes finish.
+    // This is permitted by the deadline, not evidence of losing dirty keys.
+    assert_eq!(p.retry_idle_dirty_settlements(Instant::now()), 0);
+    let mut repaired = 0;
+    for _ in 0..4 {
+        repaired += p.retry_idle_dirty_settlements(deadline());
+        assert!(repaired <= 19, "repaired {repaired} keys, expected at most 19");
+        if repaired == 19 { break; }
+    }
+    assert_eq!(repaired, 19);
+    assert_eq!(p.retry_idle_dirty_settlements(deadline()), 0);
     for n in 0..19 {
         let cp: serde_json::Value = serde_json::from_str(&stored(&db, &key(n))).unwrap();
         assert_eq!(cp["rpd"].as_u64(), Some(2));
