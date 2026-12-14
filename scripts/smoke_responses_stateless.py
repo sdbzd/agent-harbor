@@ -1,5 +1,5 @@
 """Issue #7: real Responses two-turn roundtrip through an isolated Chat mock."""
-import json
+import json,os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import socket
@@ -12,6 +12,8 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
 exe = Path(sys.argv[1]).resolve()
+preview = '--realtime-preview' in sys.argv[2:]
+path_responses = '/auto/v1/responses' if preview else '/v1/responses'
 
 class Upstream(BaseHTTPRequestHandler):
     calls = []
@@ -81,6 +83,7 @@ auth:
   management_token: protocol-admin
   allow_loopback_anonymous: false
 watcher: {{enabled: false, startup_check: true}}
+adaptive_routing: {{enabled: true}}
 routing:
   quality_guard: {{enabled: false}}
   confirmed_free_models:
@@ -101,7 +104,12 @@ providers:
                 with urlopen(req,timeout=20) as r: return r.status,r.read()
             except HTTPError as e: return e.code,e.read()
         with (root/'gateway.log').open('w+',encoding='utf-8') as log:
-            app=subprocess.Popen([str(exe)],cwd=root,stdout=log,stderr=subprocess.STDOUT)
+            env={k:os.environ[k] for k in ('PATH','SYSTEMROOT','WINDIR','TEMP','TMP','TMPDIR') if k in os.environ}
+            env.update({'HARBOR_REALTIME_PREVIEW':'1' if preview else '0','NO_PROXY':'127.0.0.1,localhost',
+                        'HTTP_PROXY':'http://127.0.0.1:9','HTTPS_PROXY':'http://127.0.0.1:9',
+                        'ALL_PROXY':'http://127.0.0.1:9','HARBOR_OFFLINE_PUBLIC_CATALOG':'1'})
+            app=subprocess.Popen([str(exe)],cwd=root,stdout=log,stderr=subprocess.STDOUT,env=env,
+                                 creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
             try:
                 for _ in range(100):
                     if app.poll() is not None: raise RuntimeError('gateway exited')
@@ -119,7 +127,7 @@ providers:
                         try:
                             payload={'model':'custom-alias','input':[user],'tools':[tool],'stream':stream,'store':False}
                             before=len(Upstream.calls)
-                            status,data=request('/v1/responses',payload)
+                            status,data=request(path_responses,payload)
                             assert status==200 and len(Upstream.calls)==before+1,(status,len(Upstream.calls)-before)
                             first=result(data,stream)
                             calls=[item for item in first['output'] if item['type'] in ('function_call','custom_tool_call')]
@@ -128,8 +136,8 @@ providers:
                             assert json.loads(call['arguments'])=={'q':'fixture'} if kind=='function' else call['input']=='raw fixture text'
                             output={'type':('function_call_output' if kind=='function' else 'custom_tool_call_output'),'call_id':call['call_id'],'output':'fixture result'}
                             before=len(Upstream.calls)
-                            status,data=request('/v1/responses',dict(payload,input=[user,call,output]))
-                            print(label,'round2',status,'dispatches',len(Upstream.calls)-before,flush=True)
+                            status,data=request(path_responses,dict(payload,input=[user,call,output]))
+                            print('Preview' if preview else 'Standard',label,'round2',status,'dispatches',len(Upstream.calls)-before,flush=True)
                             assert status==200 and len(Upstream.calls)==before+1,(status,len(Upstream.calls)-before,data)
                             messages=Upstream.calls[-1]['messages']
                             assert [m['role'] for m in messages]==['user','assistant','tool']
@@ -150,9 +158,9 @@ providers:
                 msg['content']=None; status,_=request('/v1/chat/completions',raw)
                 assert status==200 and len(Upstream.calls)==before+1
                 for field in ({'previous_response_id':'resp_fixture'},{'conversation':'conv_fixture'},{'background':True},{'tools':[{'type':'web_search'}]}):
-                    before=len(Upstream.calls); status,_=request('/v1/responses',dict({'model':'custom-alias','input':'fixture','store':False},**field))
+                    before=len(Upstream.calls); status,_=request(path_responses,dict({'model':'custom-alias','input':'fixture','store':False},**field))
                     assert status==400 and len(Upstream.calls)==before,(field,status)
-                before=len(Upstream.calls); status,data=request('/v1/responses',{'model':'custom-alias','input':'text fixture','store':False})
+                before=len(Upstream.calls); status,data=request(path_responses,{'model':'custom-alias','input':'text fixture','store':False})
                 assert status==200 and len(Upstream.calls)==before+1 and b'pong' in data
                 assert not failures,failures
             finally:
