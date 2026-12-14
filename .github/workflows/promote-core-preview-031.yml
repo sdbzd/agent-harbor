@@ -16,24 +16,26 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: sdbzd/agent-harbor
-      STAGE_RUN: '49234702171'
+      STAGE_RUN: '49237175475'
+      REPACK_WORKFLOW_SHA: 'ebe275ff5deb0931c47a6d99436d5739b0fe63aa'
       SOURCE_SHA: '1001b123b925e94d1b11e5e57cf1ab2d6a4b3100'
       TAG: v0.3.1-preview.1
     steps:
-      - name: Await tested exact source and require both platforms
+      - name: Await the exact repack job that checks both original test gates
         shell: bash
         run: |
           set -euo pipefail
           for _ in $(seq 1 45); do
             run=$(gh api "repos/$GH_REPO/actions/runs/$STAGE_RUN")
-            jq -e --arg source "$SOURCE_SHA" '.head_sha==$source and .event=="push" and .head_branch=="release/core-preview-0.3.1-preview.1" and .path==".github/workflows/stage-core-preview-031.yml"' <<< "$run" >/dev/null
+            jq -e --arg source "$REPACK_WORKFLOW_SHA" '.head_sha==$source and .event=="push" and .head_branch=="release/core-preview-repack-031-preview-1" and .path==".github/workflows/repack-core-preview-031.yml"' <<< "$run" >/dev/null
             if [ "$(jq -r .status <<< "$run")" = completed ]; then break; fi
             sleep 20
           done
           jq -e '.status=="completed" and .conclusion=="success"' <<< "$run" >/dev/null
           gh api "repos/$GH_REPO/actions/runs/$STAGE_RUN/jobs" | jq -e '
-            [.jobs[] | select(.name=="test (windows-latest)" or .name=="test (ubuntu-latest)")] |
-            length==2 and all(.conclusion=="success")
+            [.jobs[] | select(.name=="repack" and .conclusion=="success")] | length==1 and all(
+              [.steps[] | select(.conclusion=="success" and
+                (.name=="Verify the exact source and previously passed test gates" or .name=="Build verified Windows Preview ZIP"))] | length==2)
           ' >/dev/null
           gh api "repos/$GH_REPO/actions/runs/$STAGE_RUN/artifacts" | jq -e '
             [.artifacts[] | select(.name=="harbor-core-preview-031-windows-do-not-publish" and .expired==false)] |
