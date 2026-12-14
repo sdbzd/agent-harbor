@@ -301,6 +301,53 @@ mod kernel_foundation_tests {
     use super::*;
 
     #[test]
+    fn realtime_preview_uses_live_leases_and_keeps_hard_guards() {
+        let hub = crate::keyhub::KeyHub::new(crate::config::RoutingConfig {
+            max_key_concurrency: 2, ..Default::default()
+        });
+        hub.register_provider("loopback", ["a", "b"].into_iter().map(|key| {
+            serde_yaml::from_str(&format!("value: fake-{key}\ntier: free")).unwrap()
+        }).collect());
+        let request = serde_json::from_value(serde_json::json!({
+            "model":"fixture", "messages":[{"role":"user","content":"test"}],
+            "tools":[{"type":"function","function":{"name":"fixture"}}]
+        })).unwrap();
+        let profile = super::super::profile::build_task_profile(None, &request, None);
+        let candidate = |key: &str| AdaptiveCandidate {
+            provider:"loopback".into(), model:"fixture".into(), api_key:Some(key.into()),
+            tier:CandidateTier::Free, supports_vision:None, supports_tools:None,
+            supports_reasoning:None, context_window:None, recent_successes:0,
+            recent_errors:0, recent_429s:0, recent_timeouts:0, quota_headroom:None,
+            quota:Default::default(), provider_priority:0, prompt_price:None,
+            runtime:Default::default(),
+        };
+        let mut a = candidate("fake-a");
+        a.recent_successes = 10000;
+        let mut b = candidate("fake-b");
+        b.recent_errors = 10000;
+        let mut exhausted = a.clone();
+        exhausted.quota.remaining_rpd = Some(0);
+        let mut unsupported = b.clone();
+        unsupported.supports_tools = Some(false);
+        let mut paid = a.clone();
+        paid.tier = CandidateTier::Paid;
+        let missing = candidate("fake-removed");
+        let ranked = || {
+            let live = hub.dispatch_load_by_provider("loopback");
+            realtime_candidates(&profile,
+                vec![a.clone(), b.clone(), exhausted.clone(), unsupported.clone(), paid.clone(), missing.clone()],
+                &RouteConstraints {allow_paid: true, ..Default::default()},
+                |c| live.get(&crate::keyhub::key_fingerprint(c.api_key.as_deref()?)).copied())
+                .into_iter().map(|c| { assert_eq!(c.score, 0); c.candidate.api_key.unwrap() }).collect::<Vec<_>>()
+        };
+        assert_eq!(ranked(), ["fake-a", "fake-b"]);
+        let active = hub.reserve_key_with_tokens("loopback", "fake-a", 1).unwrap();
+        assert_eq!(ranked(), ["fake-b", "fake-a"]);
+        drop(active);
+        assert_eq!(ranked(), ["fake-a", "fake-b"]);
+    }
+
+    #[test]
     fn unknown_quota_is_not_full_or_empty() {
         assert_eq!(quota_headroom_points(None), 5);
         assert_eq!(quota_headroom_points(Some(100)), 10);

@@ -582,7 +582,7 @@ pub(super) fn rank_candidates(
     constraints: &RouteConstraints,
     exact_model: Option<&str>,
 ) -> Vec<scoring::ScoredCandidate> {
-    let mut ranked = if std::env::var("HARBOR_REALTIME_PREVIEW").as_deref() == Ok("1") {
+    let mut ranked = if matches!(std::env::var("HARBOR_REALTIME_PREVIEW").as_deref(), Ok("1")) {
         let mut leases = std::collections::HashMap::new();
         scoring::realtime_candidates(profile, candidates, constraints, |candidate| {
             let key = candidate.api_key.as_deref()?;
