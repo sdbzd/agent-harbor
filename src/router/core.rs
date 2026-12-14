@@ -1003,10 +1003,13 @@ pub fn report_real_model_key_cooldown_with(
         // on their existing paths.
         if reason == "rate_limit" && error.is_key_attributable_failure()
             && honor_retry_after
-            && let Some(delay) = error.retry_after_seconds().filter(|delay| *delay > 0)
+            && let GatewayError::HttpError {
+                status: 429, retry_after_seconds: Some(delay), ..
+            } = error
+            && *delay > 0
         {
-            keyhub.report_failure_with_retry_after(provider, key, 429, Some(delay));
-            return Some(delay);
+            keyhub.report_failure_with_retry_after(provider, key, 429, Some(*delay));
+            return Some(*delay);
         }
         use crate::error_classifier::classify_error;
         let classified = classify_error(
@@ -1039,6 +1042,9 @@ mod tests {
         assert_eq!(report_real_model_key_cooldown_with(&hub, "loopback", "fake-a", "m", &local, true), Some(10));
         let shared = GatewayError::http_error(429, "upstream_provider_shared_pool: Rate limited", Some(10));
         assert_eq!(report_real_model_key_cooldown_with(&hub, "loopback", "fake-b", "m", &shared, true), None);
+        let text_hint = GatewayError::http_error(429, "Rate limited; retry-after: 10", None);
+        report_real_model_key_cooldown_with(&hub, "loopback", "fake-b", "m", &text_hint, true);
+        report_real_model_key_cooldown_with(&hub, "loopback", "fake-b", "m", &local, false);
         let snapshot = hub.snapshot();
         let keys = &snapshot[0].1;
         let a = keys.iter().find(|key| key.key == "fake-a").unwrap();
