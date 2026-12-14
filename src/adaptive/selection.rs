@@ -572,9 +572,9 @@ pub(super) fn collect_candidates(
     candidates
 }
 
-/// Apply explicit provider/group preference AFTER scoring. Both the live
-/// path and diagnostics use this function; stable sorting preserves score
-/// and KeyHub ordering within each preference partition.
+/// Apply explicit provider/group preference after selecting the dispatch policy.
+/// Diagnostics use the same order. The Preview has no score-based selection;
+/// its zero-valued score fields remain only for compatibility.
 pub(super) fn rank_candidates(
     state: &AppState,
     profile: &profile::TaskProfile,
@@ -582,14 +582,24 @@ pub(super) fn rank_candidates(
     constraints: &RouteConstraints,
     exact_model: Option<&str>,
 ) -> Vec<scoring::ScoredCandidate> {
-    // One estimate per provider/model per selection pass, not per credential.
-    let mut estimates = std::collections::HashMap::new();
-    for candidate in &mut candidates {
-        candidate.runtime = *estimates.entry((candidate.provider.clone(), candidate.model.clone()))
-            .or_insert_with(|| state.scoring.adaptive_learning.estimate(
-                &candidate.provider, &candidate.model, profile));
-    }
-    let mut ranked = score_candidates(profile, candidates, constraints);
+    let mut ranked = if std::env::var("HARBOR_REALTIME_PREVIEW").as_deref() == Ok("1") {
+        let mut leases = std::collections::HashMap::new();
+        scoring::realtime_candidates(profile, candidates, constraints, |candidate| {
+            let key = candidate.api_key.as_deref()?;
+            leases.entry(candidate.provider.clone()).or_insert_with(||
+                state.keyhub.dispatch_load_by_provider(&candidate.provider))
+                .get(&key_fingerprint(key)).copied()
+        })
+    } else {
+        // One estimate per provider/model per selection pass, not per credential.
+        let mut estimates = std::collections::HashMap::new();
+        for candidate in &mut candidates {
+            candidate.runtime = *estimates.entry((candidate.provider.clone(), candidate.model.clone()))
+                .or_insert_with(|| state.scoring.adaptive_learning.estimate(
+                    &candidate.provider, &candidate.model, profile));
+        }
+        score_candidates(profile, candidates, constraints)
+    };
     let Some(requested) = exact_model else { return ranked; };
     let cfg = state.config.load();
     let routing = &cfg.adaptive_routing.model_routing;

@@ -658,6 +658,16 @@ impl KeyHub {
             .collect()
     }
 
+    /// In-flight leases for one provider. A snapshot orders work; the
+    /// existing atomic KeyHub reservation remains authoritative.
+    pub(crate) fn dispatch_load_by_provider(
+        &self, provider: &str,
+    ) -> std::collections::HashMap<String, u32> {
+        let Some(pool) = self.pools.get(provider) else { return Default::default(); };
+        let keys = pool.keys.read();
+        keys.iter().map(|k| (key_fingerprint(&k.key), k.in_flight.load(Ordering::Relaxed))).collect()
+    }
+
     /// Get raw-key route candidates for internal model selection.
     pub fn routing_candidate_infos(
         &self,

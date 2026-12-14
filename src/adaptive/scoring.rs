@@ -112,6 +112,36 @@ pub fn score_candidates(
     scored
 }
 
+/// Preview admission order. Only hard capability and local quota evidence
+/// can exclude a free candidate here. Historical points do not enter it.
+pub(super) fn realtime_candidates(
+    profile: &TaskProfile,
+    candidates: Vec<AdaptiveCandidate>,
+    constraints: &RouteConstraints,
+    mut in_flight: impl FnMut(&AdaptiveCandidate) -> Option<u32>,
+) -> Vec<ScoredCandidate> {
+    let mut admitted: Vec<_> = candidates.into_iter()
+        .filter(|c| c.tier == CandidateTier::Free
+            && route_allows(c, constraints)
+            && hard_capabilities_allow(profile, c))
+        .filter_map(|candidate| {
+            let slots = candidate.quota.request_slots(profile.reservation_tokens);
+            if slots == Some(0) { return None; }
+            let leases = in_flight(&candidate)?;
+            // Unknown is not exhausted and is not treated as infinite.
+            let order = (leases, slots == Some(1), candidate.provider_priority);
+            Some((order, candidate))
+        }).collect();
+    // Stable: honor the preexisting KeyHub tie order inside equal bands.
+    admitted.sort_by_key(|(order, _)| *order);
+    admitted.into_iter().map(|(_, candidate)| ScoredCandidate {
+        candidate, score: 0,
+        breakdown: ScoreBreakdown { capability_match: 0, reliability: 0, task_fit: 0,
+            performance: 0, quota: 0, provider_priority: 0, cost: 0, penalty: 0 },
+        rejection_reasons: Vec::new(),
+    }).collect()
+}
+
 fn route_allows(candidate: &AdaptiveCandidate, constraints: &RouteConstraints) -> bool {
     if let Some(provider) = &constraints.provider
         && &candidate.provider != provider
