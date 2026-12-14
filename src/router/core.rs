@@ -996,6 +996,18 @@ pub fn report_real_model_key_cooldown_with(
             let cooldown_s = keyhub.report_quota_exhausted(provider, key, error.http_status(), error.retry_after_seconds());
             return Some(cooldown_s);
         }
+        // Explicit upstream Key-local throttling must reach the same atomic
+        // KeyHub gate used by Standard. A diagnostic duration alone does not
+        // prevent another Auto request from immediately reserving this Key.
+        // Leave unknown delays, quota exhaustion and provider-wide throttling
+        // on their existing paths.
+        if reason == "rate_limit" && error.is_key_attributable_failure()
+            && honor_retry_after
+            && let Some(delay) = error.retry_after_seconds().filter(|delay| *delay > 0)
+        {
+            keyhub.report_failure_with_retry_after(provider, key, 429, Some(delay));
+            return Some(delay);
+        }
         use crate::error_classifier::classify_error;
         let classified = classify_error(
             error.http_status(),
@@ -1015,6 +1027,27 @@ pub fn report_real_model_key_cooldown_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_key_retry_after_updates_admission_without_cooling_sibling() {
+        let hub = KeyHub::new(crate::config::RoutingConfig::default());
+        hub.register_provider("loopback", vec![
+            serde_yaml::from_str("value: fake-a\ntier: free\n").unwrap(),
+            serde_yaml::from_str("value: fake-b\ntier: free\n").unwrap(),
+        ]);
+        let local = GatewayError::http_error(429, "Rate limited", Some(10));
+        assert_eq!(report_real_model_key_cooldown_with(&hub, "loopback", "fake-a", "m", &local, true), Some(10));
+        let shared = GatewayError::http_error(429, "upstream_provider_shared_pool: Rate limited", Some(10));
+        assert_eq!(report_real_model_key_cooldown_with(&hub, "loopback", "fake-b", "m", &shared, true), None);
+        let snapshot = hub.snapshot();
+        let keys = &snapshot[0].1;
+        let a = keys.iter().find(|key| key.key == "fake-a").unwrap();
+        let b = keys.iter().find(|key| key.key == "fake-b").unwrap();
+        assert_eq!(a.cooldown_source.as_deref(), Some("upstream_retry_after"));
+        assert_eq!(a.cooldown_until.unwrap() - a.status_updated_at.unwrap(), 10);
+        assert_eq!(a.fail_count, 1);
+        assert_eq!(b.cooldown_until, None);
+    }
 
     #[test]
     fn insufficient_balance_429_is_a_key_level_cooldown() {
