@@ -1,0 +1,86 @@
+name: Stage Harbor Core Preview 0.3.1-preview.1
+on:
+  push:
+    branches: ['release/core-preview-0.3.1-preview.1']
+permissions:
+  contents: read
+concurrency:
+  group: harbor-core-preview-031-stage
+  cancel-in-progress: true
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked --all-targets
+      - run: cargo test --locked --all-targets
+      - id: release_build
+        run: cargo build --locked --release
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify checked-in database templates against current migrations
+        shell: bash
+        run: |
+          cargo run --locked --example init_databases -- "$RUNNER_TEMP/ci-empty-gateway-db"
+          python scripts/verify_db_templates.py "$RUNNER_TEMP/ci-empty-gateway-db"
+      - name: Independent runtime smoke suites
+        shell: bash
+        env:
+          HARBOR_OFFLINE_PUBLIC_CATALOG: '1'
+          HTTP_PROXY: http://127.0.0.1:1
+          HTTPS_PROXY: http://127.0.0.1:1
+          ALL_PROXY: http://127.0.0.1:1
+          NO_PROXY: 127.0.0.1,localhost
+        run: |
+          exe=target/release/free-agent-gateway
+          if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
+          failed=0
+          for suite in smoke.py smoke_protocols.py smoke_responses_stateless.py smoke_stream.py smoke_reload.py smoke_runtime_model_toggle.py smoke_runtime_key_toggle.py smoke_quota_key_isolation.py smoke_normalized_free_route.py; do
+            echo "::group::$suite"
+            if ! python "scripts/$suite" "$exe"; then failed=1; fi
+            echo "::endgroup::"
+          done
+          exit "$failed"
+      - name: Distinguish upstream cooldown from local admission in SSE
+        shell: bash
+        run: |
+          exe=target/release/free-agent-gateway
+          if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
+          python scripts/smoke_cooldown_diagnostics.py "$exe"
+      - name: Build verified Windows Preview ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkg = 'agent-harbor-v0.3.1-preview.1-windows-x64-portable'
+          $stage = Join-Path $env:RUNNER_TEMP $pkg
+          $out = Join-Path $env:RUNNER_TEMP 'core-preview-artifact'
+          New-Item -ItemType Directory -Path $stage,$out | Out-Null
+          $exe = 'target/release/free-agent-gateway.exe'
+          $version = (& $exe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '(^|\s)0\.3\.1-preview\.1$') { throw "Unexpected Cargo executable identity: $version" }
+          Copy-Item $exe,LICENSE,README.zh-CN.md,docs/core-realtime-preview.md,scripts/start-realtime-preview.ps1,examples/config.local.yaml -Destination $stage
+          "$env:GITHUB_SHA" | Set-Content (Join-Path $stage 'SOURCE.txt') -Encoding ascii
+          $zip = Join-Path $out "$pkg.zip"
+          Compress-Archive -LiteralPath $stage -DestinationPath $zip
+          $sha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha  $pkg.zip" | Set-Content (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
+          $roundTrip = Join-Path $env:RUNNER_TEMP 'core-preview-round-trip'
+          Expand-Archive -LiteralPath $zip -DestinationPath $roundTrip
+          $restored = Join-Path $roundTrip "$pkg/free-agent-gateway.exe"
+          if ((Get-FileHash -LiteralPath $restored).Hash -ne (Get-FileHash -LiteralPath $exe).Hash) { throw 'Package changed the executable' }
+          if ((Get-Content (Join-Path $roundTrip "$pkg/SOURCE.txt") -Raw).Trim() -ne $env:GITHUB_SHA) { throw 'Package source mismatch' }
+          Write-Output "Staged $pkg.zip ($sha), source $env:GITHUB_SHA"
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: harbor-core-preview-031-windows-do-not-publish
+          path: ${{ runner.temp }}/core-preview-artifact/
+          if-no-files-found: error
