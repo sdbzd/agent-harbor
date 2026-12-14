@@ -1,0 +1,76 @@
+name: Repack already-tested Harbor Core Preview 0.3.1-preview.1
+on:
+  push:
+    branches: ['release/core-preview-repack-031-preview-1']
+    paths: ['.github/workflows/repack-core-preview-031.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  repack:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_SHA: '1001b123b925e94d1b11e5e57cf1ab2d6a4b3100'
+    steps:
+      - name: Verify the exact source and previously passed test gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/sdbzd/agent-harbor/actions/runs/49234702171 |
+            jq -e --arg sha "$SOURCE_SHA" '.head_sha==$sha and .status=="completed" and .path==".github/workflows/stage-core-preview-031.yml"' >/dev/null
+          gh api repos/sdbzd/agent-harbor/actions/runs/49234702171/jobs | jq -e '
+            def passed($n): [.steps[] | select(.name==$n and .conclusion=="success")] | length==1;
+            def expected_gates:
+              passed("Run cargo check --locked --all-targets") and
+              passed("Run cargo test --locked --all-targets") and
+              passed("Run cargo build --locked --release") and
+              passed("Verify checked-in database templates against current migrations") and
+              passed("Independent runtime smoke suites") and
+              passed("Distinguish upstream cooldown from local admission in SSE");
+            ([.jobs[] | select(.name=="test (ubuntu-latest)" and .conclusion=="success" and expected_gates)] | length==1) and
+            ([.jobs[] | select(.name=="test (windows-latest)" and expected_gates and
+              ([.steps[] | select(.conclusion=="failure") | .name]==["Build verified Windows Preview ZIP"]))] | length==1)
+          ' >/dev/null
+      - uses: actions/checkout@v4
+        with:
+          ref: '1001b123b925e94d1b11e5e57cf1ab2d6a4b3100'
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the original tested commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          cargo build --locked --release
+      - name: Build verified Windows Preview ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkg = 'agent-harbor-v0.3.1-preview.1-windows-x64-portable'
+          $stage = Join-Path $env:RUNNER_TEMP $pkg
+          $out = Join-Path $env:RUNNER_TEMP 'core-preview-artifact'
+          New-Item -ItemType Directory -Path $stage,$out | Out-Null
+          $exe = 'target/release/free-agent-gateway.exe'
+          $version = (& $exe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $version -cne "Agent Harbor 0.3.1-preview.1 ($env:SOURCE_SHA)") { throw "Unexpected Cargo executable identity: $version" }
+          Copy-Item $exe,LICENSE,README.zh-CN.md,docs/core-realtime-preview.md,scripts/start-realtime-preview.ps1,examples/config.local.yaml -Destination $stage
+          "$env:SOURCE_SHA" | Set-Content (Join-Path $stage 'SOURCE.txt') -Encoding ascii
+          $zip = Join-Path $out "$pkg.zip"
+          Compress-Archive -LiteralPath $stage -DestinationPath $zip
+          $sha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha  $pkg.zip" | Set-Content (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
+          $roundTrip = Join-Path $env:RUNNER_TEMP 'core-preview-round-trip'
+          Expand-Archive -LiteralPath $zip -DestinationPath $roundTrip
+          $restored = Join-Path $roundTrip "$pkg/free-agent-gateway.exe"
+          if ((Get-FileHash -LiteralPath $restored).Hash -ne (Get-FileHash -LiteralPath $exe).Hash) { throw 'Package changed the executable' }
+          if ((Get-Content (Join-Path $roundTrip "$pkg/SOURCE.txt") -Raw).Trim() -ne $env:SOURCE_SHA) { throw 'Package source mismatch' }
+          Write-Output "Staged $pkg.zip ($sha), source $env:SOURCE_SHA"
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: harbor-core-preview-031-windows-do-not-publish
+          path: ${{ runner.temp }}/core-preview-artifact/
+          if-no-files-found: error
