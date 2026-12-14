@@ -1047,8 +1047,10 @@ mod tests {
         report_real_model_key_cooldown_with(&hub, "loopback", "fake-b", "m", &local, false);
         let snapshot = hub.snapshot();
         let keys = &snapshot[0].1;
-        let a = keys.iter().find(|key| key.key == "fake-a").unwrap();
-        let b = keys.iter().find(|key| key.key == "fake-b").unwrap();
+        let a_id = crate::keyhub::key_fingerprint("fake-a");
+        let b_id = crate::keyhub::key_fingerprint("fake-b");
+        let a = keys.iter().find(|key| key.key_id == a_id).unwrap();
+        let b = keys.iter().find(|key| key.key_id == b_id).unwrap();
         assert_eq!(a.cooldown_source.as_deref(), Some("upstream_retry_after"));
         assert_eq!(a.cooldown_until.unwrap() - a.status_updated_at.unwrap(), 10);
         assert_eq!(a.fail_count, 1);
