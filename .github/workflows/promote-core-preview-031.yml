@@ -18,6 +18,7 @@ jobs:
       GH_REPO: sdbzd/agent-harbor
       STAGE_RUN: '49237175475'
       REPACK_WORKFLOW_SHA: 'ebe275ff5deb0931c47a6d99436d5739b0fe63aa'
+      EXPECTED_ZIP_SHA: '0fefeaf94d38570dff06fff43d9fc7ad05c8959910b2d19c7ebbd206032d9b46'
       SOURCE_SHA: '1001b123b925e94d1b11e5e57cf1ab2d6a4b3100'
       TAG: v0.3.1-preview.1
     steps:
@@ -47,7 +48,11 @@ jobs:
           set -euo pipefail
           pkg="agent-harbor-$TAG-windows-x64-portable"
           gh run download "$STAGE_RUN" -R "$GH_REPO" -n harbor-core-preview-031-windows-do-not-publish -D dist
-          (cd dist; test "$(wc -l < SHA256SUMS.txt)" -eq 1; grep -Ex "[a-f0-9]{64}  $pkg[.]zip" SHA256SUMS.txt; sha256sum --strict -c SHA256SUMS.txt)
+          (cd dist
+            printf '%s  %s.zip\n' "$EXPECTED_ZIP_SHA" "$pkg" > expected-sums.txt
+            sed 's/\r$//' SHA256SUMS.txt | diff -u expected-sums.txt -
+            sha256sum --strict -c expected-sums.txt
+          )
           python3 - "dist/$pkg.zip" "$pkg" "$SOURCE_SHA" <<'PY'
           import sys, zipfile
           filename, root, sha = sys.argv[1:]
