@@ -676,6 +676,14 @@ impl KeyHub {
         self.routing_candidate_infos_inner(allow_paid, false)
     }
 
+    /// Preview uses the current eligibility snapshot, never the legacy
+    /// strategy's historical Key order. Diagnostic reads remain read-only.
+    pub(crate) fn routing_candidate_infos_without_ranking(
+        &self, allow_paid: bool, diagnostic: bool,
+    ) -> Vec<(String, Vec<RouteKeyCandidate>)> {
+        self.routing_candidate_infos_inner(allow_paid, diagnostic)
+    }
+
     fn routing_candidate_infos_inner(&self, allow_paid: bool, preview: bool) -> Vec<(String, Vec<RouteKeyCandidate>)> {
         self.pools
             .iter()

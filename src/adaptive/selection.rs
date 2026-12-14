@@ -397,6 +397,10 @@ pub(super) fn gate_permits(
     }
 }
 
+fn realtime_preview_enabled() -> bool {
+    matches!(std::env::var("HARBOR_REALTIME_PREVIEW").as_deref(), Ok("1"))
+}
+
 pub(super) fn collect_candidates(
     state: &AppState,
     exact_model: Option<&str>,
@@ -426,9 +430,12 @@ pub(super) fn collect_candidates(
     let mut candidates = Vec::new();
     let mut metadata_cache = std::collections::HashMap::new();
 
-    let key_infos = if diagnostic {
-        state.keyhub.routing_candidate_infos_preview(constraints.allow_paid)
-    } else { state.keyhub.routing_candidate_infos_ordered(constraints.allow_paid) };
+    let key_infos = match (realtime_preview_enabled(), diagnostic) {
+        (true, true) => state.keyhub.routing_candidate_infos_without_ranking(false, true),
+        (true, false) => state.keyhub.routing_candidate_infos_without_ranking(false, false),
+        (false, true) => state.keyhub.routing_candidate_infos_preview(constraints.allow_paid),
+        (false, false) => state.keyhub.routing_candidate_infos_ordered(constraints.allow_paid),
+    };
     for (provider, keys) in key_infos {
         if !provider_allowed(&provider, constraints) {
             continue;
@@ -582,7 +589,7 @@ pub(super) fn rank_candidates(
     constraints: &RouteConstraints,
     exact_model: Option<&str>,
 ) -> Vec<scoring::ScoredCandidate> {
-    let mut ranked = if matches!(std::env::var("HARBOR_REALTIME_PREVIEW").as_deref(), Ok("1")) {
+    let mut ranked = if realtime_preview_enabled() {
         let mut leases = std::collections::HashMap::new();
         scoring::realtime_candidates(profile, candidates, constraints, |candidate| {
             let key = candidate.api_key.as_deref()?;
