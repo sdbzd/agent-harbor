@@ -56,6 +56,7 @@ jobs:
             if ! python "scripts/$suite" "$exe"; then failed=1; fi
             echo "::endgroup::"
           done
+          if ! python scripts/smoke_responses_stateless.py "$exe" --realtime-preview; then failed=1; fi
           exit "$failed"
       - name: Distinguish upstream cooldown from local admission in SSE
         shell: bash

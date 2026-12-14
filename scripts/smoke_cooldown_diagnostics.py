@@ -5,7 +5,7 @@ from threading import Thread
 from urllib.request import Request,urlopen
 from urllib.error import HTTPError,URLError
 exe=Path(sys.argv[1]).resolve()
-def case(mode, auto, stream):
+def case(mode, auto, stream, preview=False):
  calls=[]
  class Up(h.BaseHTTPRequestHandler):
   def log_message(self,*_): pass
@@ -58,6 +58,7 @@ providers:
   with (p/'trace').open('w+b') as trace:
    env={k:os.environ[k] for k in ('PATH','SYSTEMROOT','WINDIR','TMP','TEMP','TMPDIR') if k in os.environ}
    env.update({'NO_PROXY':'127.0.0.1,localhost','HTTP_PROXY':'http://127.0.0.1:9','HTTPS_PROXY':'http://127.0.0.1:9','ALL_PROXY':'http://127.0.0.1:9','HARBOR_OFFLINE_PUBLIC_CATALOG':'1','RUST_LOG':'debug','RUST_LOG_STYLE':'never'})
+   if preview: env['HARBOR_REALTIME_PREVIEW']='1'
    with subprocess.Popen([str(exe)],cwd=p,env=env,stdout=trace,stderr=subprocess.STDOUT) as app:
     try:
      for _ in range(120):
@@ -73,7 +74,7 @@ providers:
      assert c[0]==200 and b'pong' in c[2] and (not stream or final in c[2]) and len(calls)==2,(c,calls)
      trace.seek(0);log=trace.read()
      assert b'local_quota_window_exhausted' not in log and b'OccupiedUnchecked' not in log
-     print(('Auto' if auto else 'Standard'),mode,('SSE' if stream else 'JSON'),'exact 1/0/1 business dispatch; recovered after explicit 10s cooldown',flush=True)
+     print(('Preview Auto' if preview else 'Auto' if auto else 'Standard'),mode,('SSE' if stream else 'JSON'),'exact 1/0/1 business dispatch; recovered after explicit 10s cooldown',flush=True)
     except BaseException:
      trace.seek(0);print(trace.read()[-6000:].decode('ascii',errors='backslashreplace'));raise
     finally:
@@ -82,3 +83,145 @@ for auto in (False,True):
  for mode in ('chat','responses'):
   for stream in (False,True):
    case(mode,auto,stream)
+
+def compare_scheduler(preview):
+ from collections import Counter
+ from concurrent.futures import ThreadPoolExecutor
+ from threading import Barrier, Event, Lock
+ from smoke_runtime_model_toggle import Upstream, ask, attempt, fetch, wait_ready
+
+ class SchedulingMock(Upstream):
+  def do_POST(self):
+   req=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+   key=self.headers.get('Authorization','').removeprefix('Bearer ')
+   label=req['messages'][-1]['content']
+   with self.server.lock:
+    self.server.calls.append((label,key))
+    self.server.active[key]+=1
+    self.server.peak[key]=max(self.server.peak[key],self.server.active[key])
+   try:
+    self.send_response(200)
+    self.send_header('Content-Type','text/event-stream')
+    self.end_headers()
+    def chunk(delta, reason=None):
+     event={'id':'chatcmpl-probe','object':'chat.completion.chunk','created':1700000000,
+            'model':req['model'],'choices':[{'index':0,'delta':delta,'finish_reason':reason}]}
+     self.wfile.write(('data: '+json.dumps(event)+'\n\n').encode())
+     self.wfile.flush()
+    chunk({'role':'assistant','content':'begin'})
+    if label=='hold':
+     if not self.server.release.wait(6):
+      return
+    elif label.startswith('burst-'):
+     time.sleep(.15)
+    chunk({'content':'end'})
+    with self.server.lock:
+     self.server.active[key]-=1
+    key=None
+    chunk({},'stop')
+    self.wfile.write(b'data: [DONE]\n\n')
+    self.wfile.flush()
+   finally:
+    if key is not None:
+     with self.server.lock:
+      self.server.active[key]-=1
+
+ with h.ThreadingHTTPServer(('127.0.0.1',0),SchedulingMock) as up,tempfile.TemporaryDirectory(prefix='harbor-preview-') as td:
+  up.lock,up.release=Lock(),Event()
+  up.calls,up.active,up.peak=[],Counter(),Counter()
+  Thread(target=up.serve_forever,daemon=True).start()
+  with socket.socket() as sock:
+   sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+  root=Path(td)
+  (root/'config.yaml').write_text(f"""server: {{host: 127.0.0.1, port: {port}}}
+keys_file: ''
+auth: {{management_token: admin-test, inference_token: client-test, allow_loopback_anonymous: false}}
+watcher: {{enabled: false, startup_check: true}}
+routing:
+  max_key_concurrency: 2
+  confirmed_free_models: {{local: [mock-model]}}
+  quality_guard: {{enabled: false}}
+adaptive_routing: {{enabled: true}}
+models:
+  mock-model: {{provider: local, model: mock-model}}
+providers:
+  local:
+    type: openai_compatible
+    base_url: http://127.0.0.1:{up.server_port}/v1
+    keys: [{{value: credential-alpha, tier: free}}, {{value: credential-beta, tier: free}}]
+""",encoding='utf-8')
+  (root/'state.json').write_text(json.dumps({'version':1,'providers':{},'provider_gates':{'local':['mock-model']},'updated_at':0}),encoding='utf-8')
+  base=f'http://127.0.0.1:{port}'
+  normal='/v1/chat/completions'
+  auto='/auto/v1/chat/completions'
+  def payload(label,history=()):
+   body=ask('mock-model')
+   body['messages']=[*history,{'role':'user','content':label}]
+   return body
+  def succeeded(raw):
+   return all(x in raw for x in (b'"begin"',b'"end"')) and raw.count(b'data: [DONE]')==1
+
+  env={k:os.environ[k] for k in ('PATH','SYSTEMROOT','WINDIR','TMP','TEMP','TMPDIR') if k in os.environ}
+  env.update({'NO_PROXY':'127.0.0.1,localhost','HTTP_PROXY':'http://127.0.0.1:9',
+              'HTTPS_PROXY':'http://127.0.0.1:9','ALL_PROXY':'http://127.0.0.1:9',
+              'HARBOR_OFFLINE_PUBLIC_CATALOG':'1','RUST_LOG':'info','RUST_LOG_STYLE':'never'})
+  if preview:
+   env['HARBOR_REALTIME_PREVIEW']='1'
+  policy='preview' if preview else 'legacy'
+  path=root/'gateway.log'
+  with path.open('w+b') as log,subprocess.Popen([str(exe)],cwd=root,env=env,stdout=log,stderr=subprocess.STDOUT) as proc:
+   try:
+    wait_ready(base,proc)
+    with fetch(base,normal,payload('hold')) as held:
+     first=next(line for line in held if b'"begin"' in line)
+     assert first and len(up.calls)==1 and up.calls[0][0]=='hold',up.calls
+     code,raw=attempt(base,auto,payload('while-held'))
+     assert code==200 and succeeded(raw) and len(up.calls)==2,(code,raw,up.calls)
+     assert up.calls[1][0]=='while-held'
+     sibling=up.calls[0][1]!=up.calls[1][1]
+     assert sibling or not preview,up.calls
+     assert not up.release.is_set()
+     up.release.set()
+     assert held.read().count(b'data: [DONE]')==1
+    print(policy,'idle sibling selected=',sibling,'held stream completed=1',flush=True)
+    for n in (8,32):
+     start=Barrier(n,timeout=8)
+     before=len(up.calls)
+     def agent(index):
+      history=[]
+      start.wait()
+      results=[]
+      for turn in range(3):
+       label=f'burst-{n}-{index}-{turn}'
+       code,raw=attempt(base,auto,payload(label,history))
+       assert code==200 or code==503,(label,code,raw)
+       if code==200:
+        assert succeeded(raw),(label,raw)
+        history.extend(({'role':'user','content':label},{'role':'assistant','content':'beginend'}))
+       results.append((label,code))
+       if code!=200:
+        break
+      return results
+     with ThreadPoolExecutor(max_workers=n) as pool:
+      rows=list(pool.map(agent,range(n)))
+     success={label for row in rows for label,code in row if code==200}
+     counts=Counter(label for label,key in up.calls[before:])
+     assert counts==Counter({label:1 for label in success}),(policy,n,counts,success)
+     complete=sum(len(row)==3 and all(code==200 for _,code in row) for row in rows)
+     assert set(up.peak)<={'credential-alpha','credential-beta'} and max(up.peak.values())<=2,up.peak
+     print(policy,'agents=',n,'completed=',complete,'dispatches=',len(success),
+           'capacity_rejects=',sum(code==503 for row in rows for _,code in row),
+           'peak_per_key=',sorted(up.peak.values()),flush=True)
+   except BaseException:
+    log.seek(0);print(log.read()[-8000:].decode('utf-8',errors='replace'));raise
+   finally:
+    up.release.set()
+    proc.terminate()
+    proc.wait(timeout=8)
+    up.shutdown()
+
+for preview in (False,True):
+ compare_scheduler(preview)
+for mode in ('chat','responses'):
+ for stream in (False,True):
+  case(mode,True,stream,preview=True)

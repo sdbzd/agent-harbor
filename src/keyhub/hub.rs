@@ -658,12 +658,30 @@ impl KeyHub {
             .collect()
     }
 
+    /// In-flight leases for one provider. A snapshot orders work; the
+    /// existing atomic KeyHub reservation remains authoritative.
+    pub(crate) fn dispatch_load_by_provider(
+        &self, provider: &str,
+    ) -> std::collections::HashMap<String, u32> {
+        let Some(pool) = self.pools.get(provider) else { return Default::default(); };
+        let keys = pool.keys.read();
+        keys.iter().map(|k| (key_fingerprint(&k.key), k.in_flight.load(Ordering::Relaxed))).collect()
+    }
+
     /// Get raw-key route candidates for internal model selection.
     pub fn routing_candidate_infos(
         &self,
         allow_paid: bool,
     ) -> Vec<(String, Vec<RouteKeyCandidate>)> {
         self.routing_candidate_infos_inner(allow_paid, false)
+    }
+
+    /// Preview uses the current eligibility snapshot, never the legacy
+    /// strategy's historical Key order. Diagnostic reads remain read-only.
+    pub(crate) fn routing_candidate_infos_without_ranking(
+        &self, allow_paid: bool, diagnostic: bool,
+    ) -> Vec<(String, Vec<RouteKeyCandidate>)> {
+        self.routing_candidate_infos_inner(allow_paid, diagnostic)
     }
 
     fn routing_candidate_infos_inner(&self, allow_paid: bool, preview: bool) -> Vec<(String, Vec<RouteKeyCandidate>)> {

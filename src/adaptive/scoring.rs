@@ -112,6 +112,36 @@ pub fn score_candidates(
     scored
 }
 
+/// Preview admission order. Only hard capability and local quota evidence
+/// can exclude a free candidate here. Historical points do not enter it.
+pub(super) fn realtime_candidates(
+    profile: &TaskProfile,
+    candidates: Vec<AdaptiveCandidate>,
+    constraints: &RouteConstraints,
+    mut in_flight: impl FnMut(&AdaptiveCandidate) -> Option<u32>,
+) -> Vec<ScoredCandidate> {
+    let mut admitted: Vec<_> = candidates.into_iter()
+        .filter(|c| c.tier == CandidateTier::Free
+            && route_allows(c, constraints)
+            && hard_capabilities_allow(profile, c))
+        .filter_map(|candidate| {
+            let slots = candidate.quota.request_slots(profile.reservation_tokens);
+            if slots == Some(0) { return None; }
+            let leases = in_flight(&candidate)?;
+            // Unknown is not exhausted and is not treated as infinite.
+            let order = (leases, slots == Some(1), candidate.provider_priority);
+            Some((order, candidate))
+        }).collect();
+    // Stable: honor the preexisting KeyHub tie order inside equal bands.
+    admitted.sort_by_key(|(order, _)| *order);
+    admitted.into_iter().map(|(_, candidate)| ScoredCandidate {
+        candidate, score: 0,
+        breakdown: ScoreBreakdown { capability_match: 0, reliability: 0, task_fit: 0,
+            performance: 0, quota: 0, provider_priority: 0, cost: 0, penalty: 0 },
+        rejection_reasons: Vec::new(),
+    }).collect()
+}
+
 fn route_allows(candidate: &AdaptiveCandidate, constraints: &RouteConstraints) -> bool {
     if let Some(provider) = &constraints.provider
         && &candidate.provider != provider
@@ -269,6 +299,53 @@ fn quota_headroom_points(headroom: Option<u32>) -> i32 {
 #[cfg(test)]
 mod kernel_foundation_tests {
     use super::*;
+
+    #[test]
+    fn realtime_preview_uses_live_leases_and_keeps_hard_guards() {
+        let hub = crate::keyhub::KeyHub::new(crate::config::RoutingConfig {
+            max_key_concurrency: 2, ..Default::default()
+        });
+        hub.register_provider("loopback", ["a", "b"].into_iter().map(|key| {
+            serde_yaml::from_str(&format!("value: fake-{key}\ntier: free")).unwrap()
+        }).collect());
+        let request = serde_json::from_value(serde_json::json!({
+            "model":"fixture", "messages":[{"role":"user","content":"test"}],
+            "tools":[{"type":"function","function":{"name":"fixture"}}]
+        })).unwrap();
+        let profile = super::super::profile::build_task_profile(None, &request, None);
+        let candidate = |key: &str| AdaptiveCandidate {
+            provider:"loopback".into(), model:"fixture".into(), api_key:Some(key.into()),
+            tier:CandidateTier::Free, supports_vision:None, supports_tools:None,
+            supports_reasoning:None, context_window:None, recent_successes:0,
+            recent_errors:0, recent_429s:0, recent_timeouts:0, quota_headroom:None,
+            quota:Default::default(), provider_priority:0, prompt_price:None,
+            runtime:Default::default(),
+        };
+        let mut a = candidate("fake-a");
+        a.recent_successes = 10000;
+        let mut b = candidate("fake-b");
+        b.recent_errors = 10000;
+        let mut exhausted = a.clone();
+        exhausted.quota.remaining_rpd = Some(0);
+        let mut unsupported = b.clone();
+        unsupported.supports_tools = Some(false);
+        let mut paid = a.clone();
+        paid.tier = CandidateTier::Paid;
+        let missing = candidate("fake-removed");
+        let ranked = || {
+            let live = hub.dispatch_load_by_provider("loopback");
+            realtime_candidates(&profile,
+                vec![a.clone(), b.clone(), exhausted.clone(), unsupported.clone(), paid.clone(), missing.clone()],
+                &RouteConstraints {allow_paid: true, ..Default::default()},
+                |c| live.get(&crate::keyhub::key_fingerprint(c.api_key.as_deref()?)).copied())
+                .into_iter().map(|c| { assert_eq!(c.score, 0); c.candidate.api_key.unwrap() }).collect::<Vec<_>>()
+        };
+        assert_eq!(ranked(), ["fake-a", "fake-b"]);
+        let active = hub.reserve_key_with_tokens("loopback", "fake-a", 1).unwrap();
+        assert_eq!(ranked(), ["fake-b", "fake-a"]);
+        drop(active);
+        assert_eq!(ranked(), ["fake-a", "fake-b"]);
+    }
 
     #[test]
     fn unknown_quota_is_not_full_or_empty() {
