@@ -228,6 +228,29 @@ async fn parse_json_body(
     }
 }
 
+// Keep only the recognized scope marker when the JSON adapter extracts a
+// human-readable message. Do not forward the full upstream metadata.
+fn json_http_error(status: u16, body: &Value, retry_after: Option<u64>) -> GatewayError {
+    let message = body["error"]["metadata"]["raw"]
+        .as_str()
+        .and_then(|raw| {
+            serde_json::from_str::<Value>(raw)
+                .ok()
+                .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
+        })
+        .or_else(|| body["error"]["message"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| body.to_string());
+    const SHARED_POOL: &str = "upstream_provider_shared_pool";
+    let message = if status == 429
+        && body["error"]["metadata"]["limit_source"].as_str() == Some(SHARED_POOL)
+    {
+        format!("{SHARED_POOL}: {message}")
+    } else {
+        message
+    };
+    GatewayError::http_error(status, message, retry_after)
+}
+
 fn preview_body(body: &str) -> String {
     const LIMIT: usize = 240;
     let compact = body.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -361,17 +384,7 @@ impl Provider for OpenAiCompatibleProvider {
         let (status, is_success, retry_after_seconds, body) =
             parse_json_body(resp, &self.name, "chat/completions").await?;
         if !is_success {
-            // Extract error message, preferring nested details from OpenRouter-style errors
-            let msg = body["error"]["metadata"]["raw"]
-                .as_str()
-                .and_then(|raw| {
-                    serde_json::from_str::<serde_json::Value>(raw)
-                        .ok()
-                        .and_then(|v| v["error"]["message"].as_str().map(|s| s.to_string()))
-                })
-                .or_else(|| body["error"]["message"].as_str().map(|s| s.to_string()))
-                .unwrap_or_else(|| body.to_string());
-            return Err(GatewayError::http_error(status, msg, retry_after_seconds));
+            return Err(json_http_error(status, &body, retry_after_seconds));
         }
 
         Ok(ChatResponse::new(body, status, Some(rate_limits)))
@@ -460,16 +473,7 @@ impl Provider for OpenAiCompatibleProvider {
         let (status, is_success, retry_after_seconds, body) =
             parse_json_body(resp, &self.name, endpoint).await?;
         if !is_success {
-            let msg = body["error"]["metadata"]["raw"]
-                .as_str()
-                .and_then(|raw| {
-                    serde_json::from_str::<serde_json::Value>(raw)
-                        .ok()
-                        .and_then(|v| v["error"]["message"].as_str().map(|s| s.to_string()))
-                })
-                .or_else(|| body["error"]["message"].as_str().map(|s| s.to_string()))
-                .unwrap_or_else(|| body.to_string());
-            return Err(GatewayError::http_error(status, msg, retry_after_seconds));
+            return Err(json_http_error(status, &body, retry_after_seconds));
         }
 
         Ok(ChatResponse::new(body, status, Some(rate_limits)))
@@ -607,6 +611,51 @@ fn cloudflare_requires_paid_plan(model: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn json_chat_and_responses_keep_shared_429_scope_and_retry_after() {
+        let mut server = mockito::Server::new_async().await;
+        let config: ProviderConfig = serde_yaml::from_str(&format!(
+            "type: openai_compatible\nbase_url: {}\n", server.url()
+        )).unwrap();
+        let provider = OpenAiCompatibleProvider::new("local", &config);
+        let response = json!({"error": {"message": "Rate limited", "metadata": {
+            "limit_source": "upstream_provider_shared_pool",
+            "raw": r#"{"error":{"message":"Try later"}}"#,
+            "private_metadata": "not forwarded"
+        }}});
+        let chat = server.mock("POST", "/chat/completions").with_status(429)
+            .with_header("Retry-After", "10").with_body(response.to_string())
+            .expect(1).create_async().await;
+        let responses = server.mock("POST", "/responses").with_status(429)
+            .with_header("Retry-After", "10").with_body(response.to_string())
+            .expect(1).create_async().await;
+        let request = serde_json::from_value(json!({
+            "model": "fixture", "messages": [{"role":"user","content":"test"}]
+        })).unwrap();
+        for result in [
+            provider.chat("mock-key", request).await,
+            provider.post_json("mock-key", "responses", json!({"model":"fixture","input":"test"})).await,
+        ] {
+            let error = match result { Err(e) => e, Ok(_) => panic!("expected 429") };
+            assert_eq!(error.http_status(), 429);
+            assert_eq!(error.retry_after_seconds(), Some(10));
+            assert!(!error.is_key_attributable_failure());
+            assert!(error.to_string().contains("Try later"));
+            assert!(!error.to_string().contains("not forwarded"));
+        }
+        chat.assert_async().await;
+        responses.assert_async().await;
+    }
+
+    #[test]
+    fn json_429_without_shared_scope_remains_key_attributable() {
+        let body = json!({"error":{"message":"Rate limited","metadata":{"limit_source":"key"}}});
+        let error = json_http_error(429, &body, Some(10));
+        assert!(error.is_key_attributable_failure());
+        assert_eq!(error.retry_after_seconds(), Some(10));
+    }
+
 
     #[tokio::test]
     async fn openrouter_blocks_paid_model_and_fallback_before_network() {
