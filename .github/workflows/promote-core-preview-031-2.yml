@@ -1,0 +1,101 @@
+name: Promote verified Harbor Core Preview v0.3.1-preview.2
+on:
+  push:
+    branches: ['release/core-preview-promote-031-preview-2']
+    paths: ['.github/workflows/promote-core-preview-031-2.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: harbor-promote-core-preview-031-2
+  cancel-in-progress: false
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: sdbzd/agent-harbor
+      STAGE_RUN: '49746353771'
+      STAGE_SOURCE_SHA: 'ae6dc57ac39c2378eee2bd9a5b2e0298b2a939ca'
+      EXPECTED_ZIP_SHA: '9fb7ae223dd29819844b9f62d03c438c47838a737b3ae5cff8cff715bb145e83'
+      EXPECTED_PE_SHA: '191ef5b715f79562e707cd17bf034285bcf676f87fe0f78772c95b1aa512d2db'
+      SOURCE_SHA: 'ae6dc57ac39c2378eee2bd9a5b2e0298b2a939ca'
+      TAG: v0.3.1-preview.2
+    steps:
+      - name: Require the exact staging run and both tested platforms
+        shell: bash
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 45); do
+            run=$(gh api "repos/$GH_REPO/actions/runs/$STAGE_RUN")
+            jq -e --arg source "$STAGE_SOURCE_SHA" '.head_sha==$source and .event=="push" and .head_branch=="release/core-preview-0.3.1-preview.2-candidate" and .path==".github/workflows/stage-core-preview-031-2.yml"' <<< "$run" >/dev/null
+            if [ "$(jq -r .status <<< "$run")" = completed ]; then break; fi
+            sleep 20
+          done
+          jq -e '.status=="completed" and .conclusion=="success"' <<< "$run" >/dev/null
+          gh api "repos/$GH_REPO/actions/runs/$STAGE_RUN/jobs" | jq -e '
+            ([.jobs[] | select(.conclusion=="success" and (.name=="test (windows-latest)" or .name=="test (ubuntu-latest)"))] | length==2 and all(
+              [.steps[] | select(.conclusion=="success" and
+                (.name=="Independent runtime smoke suites" or .name=="Distinguish upstream cooldown from local admission in SSE"))] | length==2))
+            and ([.jobs[] | select(.name=="test (windows-latest)") | .steps[] |
+              select(.name=="Build verified Windows Preview ZIP" and .conclusion=="success")] | length==1)
+          ' >/dev/null
+          gh api "repos/$GH_REPO/actions/runs/$STAGE_RUN/artifacts" | jq -e '
+            [.artifacts[] | select(.name=="harbor-core-preview-031-2-windows-do-not-publish" and .expired==false)] |
+            length==1
+          ' >/dev/null
+      - name: Download exact artifact and verify package
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg="agent-harbor-$TAG-windows-x64-portable"
+          gh run download "$STAGE_RUN" -R "$GH_REPO" -n harbor-core-preview-031-2-windows-do-not-publish -D dist
+          (cd dist
+            printf '%s  %s.zip\n' "$EXPECTED_ZIP_SHA" "$pkg" > expected-sums.txt
+            sed 's/\r$//' SHA256SUMS.txt | diff -u expected-sums.txt -
+            sha256sum --strict -c expected-sums.txt
+          )
+          python3 - "dist/$pkg.zip" "$pkg" "$SOURCE_SHA" "$EXPECTED_PE_SHA" <<'PY'
+          import hashlib, sys, zipfile
+          filename, root, sha, pe_sha = sys.argv[1:]
+          with zipfile.ZipFile(filename) as z:
+              expected = {"free-agent-gateway.exe","LICENSE","README.zh-CN.md",
+                          "core-realtime-preview.md","start-realtime-preview.ps1",
+                          "config.local.yaml","SOURCE.txt"}
+              files = [n for n in z.namelist() if not n.endswith("/")]
+              assert sorted(files) == sorted(root+"/"+n for n in expected), files
+              assert z.testzip() is None
+              assert z.read(root+"/SOURCE.txt").decode("ascii").strip() == sha
+              exe = z.read(root+"/free-agent-gateway.exe")
+              assert exe[:2] == b"MZ" and hashlib.sha256(exe).hexdigest() == pe_sha
+          PY
+      - name: Verify draft and publish Preview only
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg="agent-harbor-$TAG-windows-x64-portable"
+          expected=$(sha256sum "dist/$pkg.zip" | cut -d ' ' -f 1)
+          if gh release view "$TAG" -R "$GH_REPO" >/dev/null 2>&1; then
+            echo 'Version already exists; refusing to alter existing releases or tags.'
+            exit 1
+          fi
+          if gh api "repos/$GH_REPO/git/ref/tags/$TAG" > /dev/null 2>&1; then
+            echo 'Tag already exists; refusing to reuse it.'
+            exit 1
+          fi
+          gh release create "$TAG" -R "$GH_REPO" --target "$SOURCE_SHA" --draft --prerelease --latest=false \
+            --title "Agent Harbor Core $TAG" "dist/$pkg.zip" dist/SHA256SUMS.txt \
+            --notes "Windows portable Preview: preserves an explicit upstream Retry-After on the initial HTTP 429. Does not add a guessed hint, change defaults, or modify routing/throughput policy. Console RC3: Preview → Check for updates → Harbor Core → Download and verify. Extract into a separate folder and use a separate port, config and database. Existing gateway is not replaced. Without opt-in, the executable uses legacy selection. Verified with synthetic loopback and Windows/Linux regression tests; not a production capacity guarantee."
+          release=$(gh api "repos/$GH_REPO/releases?per_page=30" | jq -ce --arg tag "$TAG" 'map(select(.tag_name==$tag)) | if length==1 then .[0] else error("release identity") end')
+          jq -e --arg pkg "$pkg.zip" --arg digest "sha256:$expected" --arg sha "$SOURCE_SHA" '
+            .draft and .prerelease and .target_commitish==$sha and
+            ([.assets[] | select(.name==$pkg and .digest==$digest and .size>0)] | length==1)
+          ' <<< "$release" >/dev/null
+          gh release edit "$TAG" -R "$GH_REPO" --draft=false --prerelease --latest=false
+          gh api "repos/$GH_REPO/releases/tags/$TAG" | jq -e --arg pkg "$pkg.zip" --arg digest "sha256:$expected" '
+            .draft==false and .prerelease and
+            ([.assets[] | select(.name==$pkg and .digest==$digest and .size>0)] | length==1)
+          ' >/dev/null
+          gh api "repos/$GH_REPO/git/ref/tags/$TAG" | jq -e --arg sha "$SOURCE_SHA" '.object.type=="commit" and .object.sha==$sha' >/dev/null
+          echo "Published exact Preview $TAG. SHA256: $expected"
