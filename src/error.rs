@@ -255,6 +255,13 @@ impl IntoResponse for GatewayError {
                 retry_after_seconds,
                 ..
             } => Some(*retry_after_seconds),
+            // Forward only the explicitly supplied 429 delay. Do not infer one
+            // from the diagnostic text or change routing/cooldown policy.
+            Self::HttpError {
+                status: 429,
+                retry_after_seconds,
+                ..
+            } => *retry_after_seconds,
             Self::QualityRejected(_) => Some(5),
             _ => None,
         };
@@ -746,6 +753,29 @@ mod tests {
 
     use super::GatewayError;
     use super::sanitize_diagnostic;
+
+    #[tokio::test]
+    async fn upstream_rate_limit_forwards_only_explicit_retry_after() {
+        for (status, supplied, expected) in [
+            (429, Some(3), Some(3u64)),
+            (429, None, None),
+            (502, Some(3), None),
+        ] {
+            let response = GatewayError::http_error(status, "retry in 9 seconds", supplied)
+                .into_response();
+            assert_eq!(response.status().as_u16(), status);
+            let header = response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok());
+            assert_eq!(header, expected);
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["error"]["code"], "http_error");
+            assert_eq!(json["error"].get("retry_after").and_then(|n| n.as_u64()), expected);
+        }
+    }
 
     #[tokio::test]
     async fn error_response_uses_openai_compatible_envelope() {
