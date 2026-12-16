@@ -65,7 +65,7 @@ jobs:
           New-Item -ItemType Directory -Path $stage,$out | Out-Null
           $exe = 'target/release/free-agent-gateway.exe'
           $version = (& $exe --version | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0 -or $version -notmatch '(^|\s)0\.3\.1-preview\.2$') { throw "Unexpected Cargo executable identity: $version" }
+          if ($LASTEXITCODE -ne 0 -or $version -cne "Agent Harbor 0.3.1-preview.2 ($env:GITHUB_SHA)") { throw "Unexpected Cargo executable identity: $version" }
           Copy-Item $exe,LICENSE,README.zh-CN.md,docs/core-realtime-preview.md,scripts/start-realtime-preview.ps1,examples/config.local.yaml -Destination $stage
           "$env:GITHUB_SHA" | Set-Content (Join-Path $stage 'SOURCE.txt') -Encoding ascii
           $zip = Join-Path $out "$pkg.zip"
