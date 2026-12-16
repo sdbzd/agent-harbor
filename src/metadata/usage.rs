@@ -3,6 +3,19 @@ use rusqlite::params;
 use crate::error::GatewayResult;
 use super::*;
 
+/// Provenance of each counter; an explicitly reported zero is still reported.
+#[derive(Clone, Copy, Debug)]
+pub struct TokenSources {
+    pub prompt_reported: bool,
+    pub completion_reported: bool,
+}
+
+impl From<bool> for TokenSources {
+    fn from(reported: bool) -> Self {
+        Self { prompt_reported: reported, completion_reported: reported }
+    }
+}
+
 impl ModelMetaStore {
     // ─── Usage tracking ──────────────────────────────────────────────
 
@@ -18,7 +31,7 @@ impl ModelMetaStore {
         success: bool,
         prompt_tokens: Option<i64>,
         completion_tokens: Option<i64>,
-        tokens_reported: bool,
+        token_sources: impl Into<TokenSources>,
         latency_ms: i64,
     ) -> GatewayResult<()> {
         let now = std::time::SystemTime::now()
@@ -29,19 +42,12 @@ impl ModelMetaStore {
         let hour = chrono::Local::now().format("%Y-%m-%d %H:00:00").to_string();
         let prompt_tokens = prompt_tokens.unwrap_or(0).max(0);
         let completion_tokens = completion_tokens.unwrap_or(0).max(0);
-        let token_reported = if tokens_reported { 1 } else { 0 };
-        let reported_prompt_tokens = if tokens_reported { prompt_tokens } else { 0 };
-        let reported_completion_tokens = if tokens_reported {
-            completion_tokens
-        } else {
-            0
-        };
-        let estimated_prompt_tokens = if tokens_reported { 0 } else { prompt_tokens };
-        let estimated_completion_tokens = if tokens_reported {
-            0
-        } else {
-            completion_tokens
-        };
+        let TokenSources { prompt_reported, completion_reported } = token_sources.into();
+        let token_reported = i64::from(prompt_reported && completion_reported);
+        let reported_prompt_tokens = if prompt_reported { prompt_tokens } else { 0 };
+        let reported_completion_tokens = if completion_reported { completion_tokens } else { 0 };
+        let estimated_prompt_tokens = if prompt_reported { 0 } else { prompt_tokens };
+        let estimated_completion_tokens = if completion_reported { 0 } else { completion_tokens };
         let success_inc = if success { 1 } else { 0 };
         let error_inc = if success { 0 } else { 1 };
 
@@ -1035,6 +1041,28 @@ mod atomic_usage_regression {
             assert_eq!(count, 0, "{table}");
         }
     }
+    #[test]
+    fn partial_token_sources_preserve_totals_and_full_reporting_coverage() {
+        for (prompt, completion, sources, expected) in [
+            (37, 53, TokenSources::from(true), [37, 53, 37, 53, 0, 0, 1]),
+            (37, 5, TokenSources { prompt_reported: true, completion_reported: false }, [37, 5, 37, 0, 0, 5, 0]),
+            (7, 53, TokenSources { prompt_reported: false, completion_reported: true }, [7, 53, 0, 53, 7, 0, 0]),
+            (7, 5, TokenSources::from(false), [7, 5, 0, 0, 7, 5, 0]),
+            (0, 53, TokenSources::from(true), [0, 53, 0, 53, 0, 0, 1]),
+        ] {
+            let store = ModelMetaStore::open(":memory:").unwrap();
+            store.record_usage("test", "model", true, Some(prompt), Some(completion), sources, 20).unwrap();
+            let db = store.db.lock();
+            for table in ["model_usage", "model_usage_hourly", "usage_lifetime"] {
+                let actual: [i64; 7] = db.query_row(&format!(
+                    "SELECT prompt_tokens, completion_tokens, reported_prompt_tokens, reported_completion_tokens,
+                            estimated_prompt_tokens, estimated_completion_tokens, token_reported_requests FROM {table}"
+                ), [], |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?])).unwrap();
+                assert_eq!(actual, expected, "{table}");
+            }
+        }
+    }
+
     #[test]
     fn request_write_lock_has_bounded_wait() {
         let store = ModelMetaStore::open(":memory:").unwrap();

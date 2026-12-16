@@ -226,7 +226,7 @@ impl ModelMetaStore {
         success: bool,
         prompt_tokens: Option<i64>,
         completion_tokens: Option<i64>,
-        tokens_reported: bool,
+        tokens_reported: impl Into<super::usage::TokenSources>,
         latency_ms: i64,
     ) {
         if let Err(e) = self.record_usage(

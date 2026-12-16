@@ -1076,7 +1076,11 @@ impl crate::Router {
                     record_model_usage(
                         &model_meta, &provider_name, &route_model, true,
                         usage_final.0, usage_final.1,
-                        last_usage.0.is_some() && last_usage.1.is_some(), Some(attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64),
+                        crate::metadata::usage::TokenSources {
+                            prompt_reported: last_usage.0.is_some(),
+                            completion_reported: last_usage.1.is_some(),
+                        },
+                        Some(attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64),
                     );
                     keyhub.report_reserved_success(
                         &provider_name,
