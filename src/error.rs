@@ -365,15 +365,8 @@ impl GatewayError {
         match self {
             Self::AuthFailed => true,
             Self::HttpError { status: 401, .. } => true,
-            Self::HttpError {
-                status: 403,
-                message,
-                ..
-            } => {
-                !is_cloudflare_or_waf_block(message)
-                    && !is_model_or_region_forbidden(message)
-                    && !is_generic_forbidden(message)
-                    && !is_quota_exhausted(message)
+            Self::HttpError { status: 403, message, .. } => {
+                classify_forbidden(message) == ForbiddenKind::Credential
             }
             _ => false,
         }
@@ -408,16 +401,10 @@ impl GatewayError {
         match self {
             Self::AuthFailed => true,
             Self::HttpError { status: 401, .. } => true,
-            Self::HttpError {
-                status: 403,
-                message,
-                ..
-            } => {
-                !is_cloudflare_or_waf_block(message)
-                    && !is_model_or_region_forbidden(message)
-                    && !is_generic_forbidden(message)
-                    && (is_quota_exhausted(message) || looks_like_auth_forbidden(message))
-            }
+            Self::HttpError { status: 403, message, .. } => matches!(
+                classify_forbidden(message),
+                ForbiddenKind::Credential | ForbiddenKind::Quota
+            ),
             // A 429 normally means this key's own quota is spent — unless the
             // provider is throttling its *shared pool*, in which case the key
             // is blameless and must stay in rotation.
@@ -461,32 +448,14 @@ impl GatewayError {
             } if is_quota_exhausted(message) => "quota_exhausted",
             Self::HttpError { status: 429, .. } => "rate_limited",
             Self::HttpError { status: 401, .. } => "auth_failed",
-            Self::HttpError {
-                status: 403,
-                message,
-                ..
-            } if is_cloudflare_or_waf_block(message) => "waf_blocked",
-            Self::HttpError {
-                status: 403,
-                message,
-                ..
-            } if is_quota_exhausted(message) => "quota_exhausted",
-            Self::HttpError {
-                status: 403,
-                message,
-                ..
-            } if is_generic_forbidden(message) => "provider_forbidden",
-            Self::HttpError {
-                status: 403,
-                message,
-                ..
-            } if is_region_forbidden(message) => "region_forbidden",
-            Self::HttpError {
-                status: 403,
-                message,
-                ..
-            } if is_model_forbidden(message) => "model_forbidden",
-            Self::HttpError { status: 403, .. } => "auth_failed",
+            Self::HttpError { status: 403, message, .. } => match classify_forbidden(message) {
+                ForbiddenKind::Credential => "auth_failed",
+                ForbiddenKind::Quota => "quota_exhausted",
+                ForbiddenKind::Waf => "waf_blocked",
+                ForbiddenKind::Region => "region_forbidden",
+                ForbiddenKind::Model => "model_forbidden",
+                ForbiddenKind::Unattributed => "provider_forbidden",
+            },
             Self::HttpError {
                 status: 400,
                 message,
@@ -596,16 +565,73 @@ pub fn is_empty_response_error(message: &str) -> bool {
         || lower.contains("empty upstream response")
 }
 
-fn looks_like_auth_forbidden(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    lower.contains("invalid api key")
-        || lower.contains("invalid token")
-        || lower.contains("unauthorized")
-        || lower.contains("authentication")
-        || lower.contains("permission denied")
-        || lower.contains("forbidden")
-        || lower.contains("insufficient")
-        || lower.contains("quota")
+/// 403 alone is not credential evidence. Keep KeyHub, diagnostics and
+/// breaker scope aligned so a healthy key cannot be retired by an ambiguous refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForbiddenKind {
+    Credential,
+    Quota,
+    Waf,
+    Region,
+    Model,
+    Unattributed,
+}
+
+pub(crate) fn classify_forbidden(body: &str) -> ForbiddenKind {
+    let lower = body.to_ascii_lowercase();
+    if is_region_forbidden(&lower)
+        || lower.contains("not available in your country")
+        || lower.contains("regionerror")
+    {
+        ForbiddenKind::Region
+    } else if is_model_forbidden(&lower)
+        || crate::error_classifier::is_model_entitlement_denied(&lower)
+    {
+        ForbiddenKind::Model
+    } else if is_cloudflare_or_waf_block(&lower) {
+        ForbiddenKind::Waf
+    } else if is_quota_exhausted(&lower) {
+        ForbiddenKind::Quota
+    } else if lower.contains("invalid api key")
+        || lower.starts_with("invalid upstream credential: ")
+        || lower.contains("incorrect api key")
+        || lower.contains("invalid bearer token")
+        || lower.contains("expired bearer token")
+        || lower.contains("api key has expired")
+        || lower.contains("api key was revoked")
+        || lower.contains("api key is invalid")
+        || lower.contains("api key is expired")
+        || lower.contains("api key is revoked")
+        || is_standalone_invalid_token(&lower)
+        || (lower.trim_start().starts_with('{')
+            && serde_json::from_str::<serde_json::Value>(body).is_ok_and(|value| {
+                has_explicit_credential_code(&value)
+                    || value["error"]["message"].as_str().is_some_and(|message| {
+                        is_standalone_invalid_token(&message.to_ascii_lowercase())
+                    })
+            }))
+    {
+        ForbiddenKind::Credential
+    } else {
+        ForbiddenKind::Unattributed
+    }
+}
+
+fn is_standalone_invalid_token(message_lower: &str) -> bool {
+    message_lower.trim().trim_end_matches(['.', '!']) == "invalid token"
+}
+
+pub(crate) fn has_explicit_credential_code(body: &serde_json::Value) -> bool {
+    fn matches_code(code: &serde_json::Value) -> bool {
+        code.as_str().is_some_and(|s| matches!(
+            s.to_ascii_lowercase().as_str(),
+            "invalid_api_key" | "api_key_invalid" | "incorrect_api_key" | "invalid_key"
+                | "invalid_token" | "expired_token" | "token_expired" | "api_key_expired"
+                | "api_key_revoked" | "revoked_api_key"
+        ))
+    }
+    matches_code(&body["error"]["code"]) || matches_code(&body["error"]["type"])
+        || matches_code(&body["code"]) || matches_code(&body["type"])
 }
 
 /// Convenient Result alias.
@@ -876,7 +902,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_403_remains_auth_failure() {
+    fn explicit_403_remains_auth_failure() {
         let error = GatewayError::http_error(403, "invalid api key", None);
 
         assert_eq!(error.category(), "auth_failed");
@@ -916,4 +942,35 @@ mod tests {
         assert!(!error.is_auth_failure());
         assert!(!error.is_key_attributable_failure());
     }
+    #[test]
+    fn forbidden_scope_matches_raw_and_router_error_paths() {
+        use crate::error_classifier::{ErrorKind, FailureScope, classify_error};
+        use ErrorKind::*;
+        use FailureScope::{Key, None as NoPenalty, Provider};
+
+        for (body, kind, scope, category) in [
+            (r#"{"error":{"message":"Forbidden"}}"#, RequestInvalid, NoPenalty, "provider_forbidden"),
+            ("Forbidden: this route is temporarily restricted", RequestInvalid, NoPenalty, "provider_forbidden"),
+            ("authentication service temporarily unavailable", RequestInvalid, NoPenalty, "provider_forbidden"),
+            ("Permission denied", RequestInvalid, NoPenalty, "provider_forbidden"),
+            ("Invalid token count", RequestInvalid, NoPenalty, "provider_forbidden"),
+            ("Access denied | Cloudflare Error code: 1009", RequestInvalid, NoPenalty, "waf_blocked"),
+            ("This model is not available in your region.", ModelNotEntitled, Provider, "region_forbidden"),
+            ("You do not have access to this model", ModelNotEntitled, Provider, "model_forbidden"),
+            ("Your account balance is insufficient", QuotaExhausted, Key, "quota_exhausted"),
+            ("Invalid API key", AuthenticationFailed, Key, "auth_failed"),
+            (r#"{"error":{"code":"invalid_token","message":"Forbidden"}}"#, AuthenticationFailed, Key, "auth_failed"),
+            (r#"{"error":{"message":"Invalid token."}}"#, AuthenticationFailed, Key, "auth_failed"),
+        ] {
+            let error = GatewayError::http_error(403, body, None);
+            let headers = reqwest::header::HeaderMap::new();
+            assert_eq!(classify_error(403, &headers, body), kind, "{body}");
+            assert_eq!(classify_error(403, &headers, &error.to_string()), kind, "{body}");
+            assert_eq!(error.category(), category, "{body}");
+            assert_eq!(error.is_key_attributable_failure(), scope == Key, "{body}");
+            assert_eq!(error.is_auth_failure(), kind == AuthenticationFailed, "{body}");
+            assert_eq!(kind.failure_scope(), scope, "{body}");
+        }
+    }
+
 }
