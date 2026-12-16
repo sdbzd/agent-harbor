@@ -401,6 +401,11 @@ fn realtime_preview_enabled() -> bool {
     matches!(std::env::var("HARBOR_REALTIME_PREVIEW").as_deref(), Ok("1"))
 }
 
+pub(super) fn realtime_throughput_guard_enabled() -> bool {
+    realtime_preview_enabled()
+        && matches!(std::env::var("HARBOR_REALTIME_THROUGHPUT_GUARD").as_deref(), Ok("1"))
+}
+
 pub(super) fn collect_candidates(
     state: &AppState,
     exact_model: Option<&str>,
@@ -589,15 +594,10 @@ pub(super) fn rank_candidates(
     constraints: &RouteConstraints,
     exact_model: Option<&str>,
 ) -> Vec<scoring::ScoredCandidate> {
-    let mut ranked = if realtime_preview_enabled() {
-        let mut leases = std::collections::HashMap::new();
-        scoring::realtime_candidates(profile, candidates, constraints, |candidate| {
-            let key = candidate.api_key.as_deref()?;
-            leases.entry(candidate.provider.clone()).or_insert_with(||
-                state.keyhub.dispatch_load_by_provider(&candidate.provider))
-                .get(&key_fingerprint(key)).copied()
-        })
-    } else {
+    let realtime = realtime_preview_enabled();
+    let guard = realtime && profile.streaming && exact_model.is_none()
+        && realtime_throughput_guard_enabled();
+    if !realtime || guard {
         // One estimate per provider/model per selection pass, not per credential.
         let mut estimates = std::collections::HashMap::new();
         for candidate in &mut candidates {
@@ -605,6 +605,16 @@ pub(super) fn rank_candidates(
                 .or_insert_with(|| state.scoring.adaptive_learning.estimate(
                     &candidate.provider, &candidate.model, profile));
         }
+    }
+    let mut ranked = if realtime {
+        let mut leases = std::collections::HashMap::new();
+        scoring::realtime_candidates(profile, candidates, constraints, guard, |candidate| {
+            let key = candidate.api_key.as_deref()?;
+            let (cap, live) = leases.entry(candidate.provider.clone()).or_insert_with(||
+                state.keyhub.dispatch_load_by_provider(&candidate.provider));
+            live.get(&key_fingerprint(key)).map(|leases| (*leases, *cap))
+        })
+    } else {
         score_candidates(profile, candidates, constraints)
     };
     let Some(requested) = exact_model else { return ranked; };

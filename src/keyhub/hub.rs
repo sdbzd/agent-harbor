@@ -658,14 +658,16 @@ impl KeyHub {
             .collect()
     }
 
-    /// In-flight leases for one provider. A snapshot orders work; the
-    /// existing atomic KeyHub reservation remains authoritative.
+    /// Snapshot the same local per-key concurrency cap used by reservation
+    /// along with live leases. Zero means no configured cap, not proof of
+    /// upstream spare capacity. The atomic KeyHub reservation is authoritative.
     pub(crate) fn dispatch_load_by_provider(
         &self, provider: &str,
-    ) -> std::collections::HashMap<String, u32> {
+    ) -> (u32, std::collections::HashMap<String, u32>) {
         let Some(pool) = self.pools.get(provider) else { return Default::default(); };
         let keys = pool.keys.read();
-        keys.iter().map(|k| (key_fingerprint(&k.key), k.in_flight.load(Ordering::Relaxed))).collect()
+        let leases = keys.iter().map(|k| (key_fingerprint(&k.key), k.in_flight.load(Ordering::Relaxed))).collect();
+        (pool.max_key_concurrency, leases)
     }
 
     /// Get raw-key route candidates for internal model selection.

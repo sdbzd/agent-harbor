@@ -19,5 +19,10 @@ pub(super) fn record_success(state: &AppState, scope: &AdaptiveScope, profile: &
     record_request_attempt(&state.model_meta, request_id, dispatch_id, &selection.provider,
         &selection.model, &selection.api_key, true, "success", Some(status), None, None, dispatch_id > 1);
     state.scoring.adaptive_learning.observe_success(&selection.provider, &selection.model, profile,
-        elapsed, first_usable, usage.1);
+        elapsed, first_usable, usage.1,
+        if reported && profile.streaming && super::selection::realtime_throughput_guard_enabled() {
+            usage.1
+        } else {
+            None
+        });
 }
