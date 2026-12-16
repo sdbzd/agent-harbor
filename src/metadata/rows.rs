@@ -43,7 +43,7 @@ pub struct UsageSummaryRow {
     pub last_used_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct UsageDailyRow {
     pub date: String,
     pub total_requests: i64,
@@ -57,6 +57,15 @@ pub struct UsageDailyRow {
     pub total_errors: i64,
     pub token_reported_requests: i64,
     pub token_reporting_coverage: Option<f64>,
+}
+
+/// A persisted usage row for the actual provider/model on a gateway-local date.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct UsageModelDailyRow {
+    pub provider: String,
+    pub model_id: String,
+    #[serde(flatten)]
+    pub usage: UsageDailyRow,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
