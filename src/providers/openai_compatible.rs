@@ -245,6 +245,13 @@ fn json_http_error(status: u16, body: &Value, retry_after: Option<u64>) -> Gatew
         && body["error"]["metadata"]["limit_source"].as_str() == Some(SHARED_POOL)
     {
         format!("{SHARED_POOL}: {message}")
+    } else if status == 403
+        && crate::error::classify_forbidden(&message) == crate::error::ForbiddenKind::Unattributed
+        && crate::error::has_explicit_credential_code(body)
+    {
+        // The existing JSON adapter keeps only the message. Preserve known,
+        // positive credential codes without leaking arbitrary upstream fields.
+        format!("Invalid upstream credential: {message}")
     } else {
         message
     };
