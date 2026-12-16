@@ -529,14 +529,19 @@ pub async fn admin_metadata_usage(
     }
 }
 
-/// GET /admin/metadata/tasks — Adaptive routing task performance summary.
 /// GET /admin/metadata/usage/daily — Dense daily usage buckets.
+/// Pass `by_model=true` to include sparse provider/model rows from the daily ledger.
 pub async fn admin_metadata_usage_daily(
     State(state): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Json<serde_json::Value> {
+    let by_model = query.get("by_model").is_some_and(|value| value == "true");
     let Some(ref meta) = state.model_meta else {
-        return Json(json!({ "days": [], "total": 0 }));
+        return if by_model {
+            Json(json!({ "error": "metadata store unavailable" }))
+        } else {
+            Json(json!({ "days": [], "total": 0 }))
+        };
     };
 
     let days = query
@@ -544,6 +549,22 @@ pub async fn admin_metadata_usage_daily(
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(7)
         .clamp(1, 366);
+
+    if by_model {
+        return match meta.get_usage_daily_with_models(days) {
+            Ok((daily, models)) => Json(json!({
+                "total": daily.len(),
+                "days": daily,
+                "models": models,
+                "window_days": days,
+                "date_basis": "gateway_local",
+            })),
+            Err(e) => {
+                tracing::warn!(error = %e, "Could not read daily model usage ledger");
+                Json(json!({ "error": "daily model usage unavailable" }))
+            }
+        };
+    }
 
     match meta.get_usage_daily_summary(days) {
         Ok(rows) => Json(json!({

@@ -435,6 +435,95 @@ impl ModelMetaStore {
         Ok(result)
     }
 
+    /// Read daily totals and sparse provider/model detail from the same ledger snapshot.
+    pub fn get_usage_daily_with_models(
+        &self,
+        days: i64,
+    ) -> GatewayResult<(Vec<UsageDailyRow>, Vec<UsageModelDailyRow>)> {
+        self.get_usage_daily_with_models_on(days, chrono::Local::now().date_naive())
+    }
+
+    fn get_usage_daily_with_models_on(
+        &self,
+        days: i64,
+        today: chrono::NaiveDate,
+    ) -> GatewayResult<(Vec<UsageDailyRow>, Vec<UsageModelDailyRow>)> {
+        let days = days.clamp(1, 366) as u64;
+        let start_date = today
+            .checked_sub_days(chrono::Days::new(days - 1))
+            .unwrap_or(chrono::NaiveDate::MIN);
+        let mut daily = std::collections::BTreeMap::new();
+        for offset in 0..days {
+            let Some(day) = start_date.checked_add_days(chrono::Days::new(offset)) else {
+                break;
+            };
+            if day > today {
+                break;
+            }
+            let date = day.format("%Y-%m-%d").to_string();
+            daily.insert(date.clone(), UsageDailyRow { date, ..UsageDailyRow::default() });
+        }
+
+        let from = start_date.format("%Y-%m-%d").to_string();
+        let to = today.format("%Y-%m-%d").to_string();
+        let models = {
+            let db = self.report_read_lock();
+            let mut stmt = db.prepare_cached(
+                "SELECT date, provider, model_id, request_count, prompt_tokens, completion_tokens,
+                        COALESCE(success_count, 0), COALESCE(error_count, 0),
+                        COALESCE(token_reported_requests, 0), COALESCE(reported_prompt_tokens, 0),
+                        COALESCE(reported_completion_tokens, 0), COALESCE(estimated_prompt_tokens, 0),
+                        COALESCE(estimated_completion_tokens, 0)
+                 FROM model_usage
+                 WHERE date BETWEEN ?1 AND ?2
+                 ORDER BY date, provider, model_id",
+            )?;
+            let rows = stmt.query_map(params![from, to], |row| {
+                let total_requests = row.get::<_, i64>(3)?;
+                let token_reported_requests = row.get::<_, i64>(8)?;
+                Ok(UsageModelDailyRow {
+                    provider: row.get(1)?,
+                    model_id: row.get(2)?,
+                    usage: UsageDailyRow {
+                        date: row.get(0)?,
+                        total_requests,
+                        total_prompt_tokens: row.get(4)?,
+                        total_completion_tokens: row.get(5)?,
+                        total_success: row.get(6)?,
+                        total_errors: row.get(7)?,
+                        token_reported_requests,
+                        reported_prompt_tokens: row.get(9)?,
+                        reported_completion_tokens: row.get(10)?,
+                        estimated_prompt_tokens: row.get(11)?,
+                        estimated_completion_tokens: row.get(12)?,
+                        token_reporting_coverage: coverage(token_reported_requests, total_requests),
+                    },
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        for model in &models {
+            let usage = &model.usage;
+            if let Some(day) = daily.get_mut(&usage.date) {
+                day.total_requests = day.total_requests.saturating_add(usage.total_requests);
+                day.total_prompt_tokens = day.total_prompt_tokens.saturating_add(usage.total_prompt_tokens);
+                day.total_completion_tokens = day.total_completion_tokens.saturating_add(usage.total_completion_tokens);
+                day.total_success = day.total_success.saturating_add(usage.total_success);
+                day.total_errors = day.total_errors.saturating_add(usage.total_errors);
+                day.token_reported_requests = day.token_reported_requests.saturating_add(usage.token_reported_requests);
+                day.reported_prompt_tokens = day.reported_prompt_tokens.saturating_add(usage.reported_prompt_tokens);
+                day.reported_completion_tokens = day.reported_completion_tokens.saturating_add(usage.reported_completion_tokens);
+                day.estimated_prompt_tokens = day.estimated_prompt_tokens.saturating_add(usage.estimated_prompt_tokens);
+                day.estimated_completion_tokens = day.estimated_completion_tokens.saturating_add(usage.estimated_completion_tokens);
+            }
+        }
+        for day in daily.values_mut() {
+            day.token_reporting_coverage = coverage(day.token_reported_requests, day.total_requests);
+        }
+        Ok((daily.into_values().collect(), models))
+    }
+
     /// Get dense hourly usage buckets for short-window trend displays.
     pub fn get_usage_hourly_summary(&self, hours: i64) -> GatewayResult<Vec<UsageHourlyRow>> {
         let hours = hours.clamp(1, 24 * 366);
@@ -847,6 +936,41 @@ impl ModelMetaStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_daily_uses_persisted_rows_with_date_and_source_boundaries() {
+        let store = ModelMetaStore::open(":memory:").unwrap();
+        store.db.lock().execute_batch(
+            "INSERT INTO model_usage (date, provider, model_id, request_count, prompt_tokens,
+                completion_tokens, token_reported_requests, reported_prompt_tokens,
+                reported_completion_tokens, estimated_prompt_tokens, estimated_completion_tokens)
+            VALUES ('2026-12-12','a','model',1,99,99,1,99,99,0,0),
+                ('2026-12-13','a','model',2,30,12,1,20,8,10,4),
+                ('2026-12-15','a','model',1,60,20,1,60,20,0,0),
+                ('2026-12-15','b','model',1,40,10,0,0,0,40,10),
+                ('2026-12-15','b','old-model',1,5,3,0,0,0,0,0),
+                ('2026-12-16','a','model',1,99,99,1,99,99,0,0);",
+        ).unwrap();
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let (days, models) = store.get_usage_daily_with_models_on(3, today).unwrap();
+        assert_eq!(days.iter().map(|x| x.date.as_str()).collect::<Vec<_>>(),
+            vec!["2026-12-13", "2026-12-14", "2026-12-15"]);
+        assert_eq!((days[1].total_requests, days[1].total_prompt_tokens), (0, 0));
+        assert_eq!(days[1].token_reporting_coverage, None);
+        assert_eq!((days[2].total_prompt_tokens, days[2].total_completion_tokens), (105, 33));
+        assert_eq!((days[2].reported_prompt_tokens, days[2].estimated_prompt_tokens), (60, 40));
+        assert_eq!(models.len(), 4);
+        assert_eq!((models[1].provider.as_str(), models[2].provider.as_str()), ("a", "b"));
+        let row = serde_json::to_value(&models[0]).unwrap();
+        assert_eq!(row["date"], "2026-12-13");
+        assert_eq!(row["model_id"], "model");
+        assert_eq!(row["reported_completion_tokens"], 8);
+        assert_eq!(row["estimated_completion_tokens"], 4);
+        assert_eq!(row["token_reporting_coverage"], 0.5);
+        let legacy = &models[3].usage;
+        assert_eq!((legacy.total_prompt_tokens, legacy.reported_prompt_tokens,
+            legacy.estimated_prompt_tokens), (5, 0, 0));
+    }
 
     // P0-1 回归：update_usage_tokens 的 lifetime 表必须真正累加。
     // 修复前 lifetime SQL 复用 10 参绑定，而 WHERE id=1 只需 7 参 → rusqlite
