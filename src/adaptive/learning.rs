@@ -11,6 +11,12 @@ const HALF_LIFE_SECS: f64 = 1800.0;
 const MAX_MODELS: usize = 2048;
 const MAX_EFFECTIVE: f64 = 32.0;
 const MIN_PERF_SAMPLES: f64 = 3.0;
+// The Preview guard needs short, per-cohort evidence rather than the
+// legacy blend's 30-minute history. No persistent writes or test calls.
+const PREVIEW_MAX_AGE: Duration = Duration::from_secs(60);
+const PREVIEW_HALF_LIFE_SECS: f64 = 20.0;
+const PREVIEW_MAX_SAMPLES: f64 = 8.0;
+const PREVIEW_MIN_SAMPLES: f64 = 3.0;
 
 fn decay(from: Instant, now: Instant) -> f64 {
     (-now.saturating_duration_since(from).as_secs_f64() / HALF_LIFE_SECS).exp2()
@@ -63,6 +69,42 @@ impl Performance {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct PreviewGoodput {
+    last_sample: Option<Instant>,
+    samples: f64,
+    completed_tokens: f64,
+    elapsed_secs: f64,
+}
+
+impl PreviewGoodput {
+    fn weight(self, now: Instant) -> f64 {
+        let Some(last) = self.last_sample else { return 0.0; };
+        let age = now.saturating_duration_since(last);
+        if age >= PREVIEW_MAX_AGE { return 0.0; }
+        (-age.as_secs_f64() / PREVIEW_HALF_LIFE_SECS).exp2()
+    }
+
+    fn observe(&mut self, now: Instant, elapsed: Duration, tokens: u32) {
+        if tokens == 0 || elapsed.is_zero() { return; }
+        let weight = self.weight(now);
+        let samples = self.samples * weight + 1.0;
+        let bound = (PREVIEW_MAX_SAMPLES / samples).min(1.0);
+        self.samples = samples * bound;
+        self.completed_tokens = (self.completed_tokens * weight + f64::from(tokens)) * bound;
+        self.elapsed_secs = (self.elapsed_secs * weight + elapsed.as_secs_f64()) * bound;
+        self.last_sample = Some(now);
+    }
+
+    fn estimate(self, now: Instant) -> Option<f64> {
+        if self.samples * self.weight(now) < PREVIEW_MIN_SAMPLES || self.elapsed_secs <= 0.0 {
+            return None;
+        }
+        let tps = self.completed_tokens / self.elapsed_secs;
+        (tps.is_finite() && tps > 0.0).then_some(tps)
+    }
+}
+
 #[derive(Debug)]
 struct ModelState {
     updated: Instant,
@@ -70,11 +112,14 @@ struct ModelState {
     quality: Evidence,
     tasks: [Evidence; 7],
     performance: [Performance; 8],
+    // Streaming only: prompt-size bucket × tool-context class.
+    preview: [PreviewGoodput; 8],
 }
 impl ModelState {
     fn new(now: Instant) -> Self {
         Self { updated: now, execution: Evidence::default(), quality: Evidence::default(),
-            tasks: [Evidence::default();7], performance: [Performance::default();8] }
+            tasks: [Evidence::default();7], performance: [Performance::default();8],
+            preview: [PreviewGoodput::default(); 8] }
     }
     fn age(&mut self, now: Instant) {
         let weight = decay(self.updated, now);
@@ -98,18 +143,24 @@ fn performance_bucket(profile: &TaskProfile) -> usize {
     size + if profile.streaming { 4 } else { 0 }
 }
 
+fn preview_bucket(profile: &TaskProfile) -> usize {
+    performance_bucket(profile) % 4 + if profile.needs_tools { 4 } else { 0 }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct RuntimeEstimate {
     execution: Evidence,
     quality: Evidence,
     task: Evidence,
     performance: Performance,
+    preview_goodput: Option<f64>,
     streaming: bool,
 }
 impl RuntimeEstimate {
     pub(crate) fn recent_samples(self) -> f64 { self.execution.count() }
     pub(crate) fn task_samples(self) -> f64 { self.task.count() }
     pub(crate) fn performance_samples(self) -> f64 { self.performance.samples }
+    pub(crate) fn preview_goodput(self) -> Option<f64> { self.preview_goodput }
     pub(crate) fn blended_reliability(self, baseline: f64) -> f64 {
         let n = self.execution.count();
         // Convex combination, not additive pseudo-counts (history may overlap).
@@ -180,25 +231,35 @@ impl RuntimeLearning {
         f(state);
     }
     pub(crate) fn observe_success(&self, provider: &str, model: &str, profile: &TaskProfile,
-        elapsed: Duration, first_usable: Option<Duration>, tokens: Option<u32>) {
-        self.update(provider, model, Instant::now(), |s| {
+        elapsed: Duration, first_usable: Option<Duration>, tokens: Option<u32>, preview_tokens: Option<u32>) {
+        let now = Instant::now();
+        self.update(provider, model, now, |s| {
             s.execution.observe(true); s.quality.observe(true);
             s.tasks[task_bucket(profile)].observe(true);
             s.performance[performance_bucket(profile)].observe(elapsed, first_usable, tokens);
+            if profile.streaming && let Some(tokens) = preview_tokens {
+                s.preview[preview_bucket(profile)].observe(now, elapsed, tokens);
+            }
         });
     }
     pub(crate) fn observe_quality_failure(&self, provider: &str, model: &str, profile: &TaskProfile) {
         self.update(provider, model, Instant::now(), |s| {
             s.execution.observe(false); s.quality.observe(false);
             s.tasks[task_bucket(profile)].observe(false);
+            if profile.streaming { s.preview[preview_bucket(profile)] = PreviewGoodput::default(); }
         });
     }
-    pub(crate) fn observe_error(&self, provider: &str, model: &str, _profile: &TaskProfile, error: &GatewayError) {
+    pub(crate) fn observe_error(&self, provider: &str, model: &str, profile: &TaskProfile, error: &GatewayError) {
         if error.is_client_disconnect() { return; }
         let kind = classify_error(error.http_status(), &reqwest::header::HeaderMap::new(), &error.to_string());
         // Key capacity/auth and incompatible requests are not model execution evidence.
         if matches!(kind, ErrorKind::ServerError | ErrorKind::Timeout | ErrorKind::ConnectionError) {
-            self.update(provider, model, Instant::now(), |s| s.execution.observe(false));
+            self.update(provider, model, Instant::now(), |s| {
+                s.execution.observe(false);
+                // A survivor-only speed estimate must not boost a route that
+                // just failed. Failures have no independent priority weight.
+                if profile.streaming { s.preview[preview_bucket(profile)] = PreviewGoodput::default(); }
+            });
         }
     }
     pub(crate) fn estimate(&self, provider: &str, model: &str, profile: &TaskProfile) -> RuntimeEstimate {
@@ -210,7 +271,8 @@ impl RuntimeLearning {
         let w = decay(state.updated, now);
         let mut e = RuntimeEstimate { execution: state.execution, quality: state.quality,
             task: state.tasks[task_bucket(profile)], performance: state.performance[performance_bucket(profile)],
-            streaming: profile.streaming };
+            preview_goodput: if profile.streaming { state.preview[preview_bucket(profile)].estimate(now) }
+                else { None }, streaming: profile.streaming };
         e.execution.scale(w); e.quality.scale(w); e.task.scale(w); e.performance.scale(w);
         e
     }
@@ -234,6 +296,33 @@ mod tests {
         assert!(old.blended_reliability(0.9) > 0.89);
         assert_eq!(l.estimate_at("q","m",&p,now).blended_reliability(0.9),0.9);
     }
+    #[test]
+    fn preview_goodput_is_recent_and_scoped_to_successful_compatible_streams() {
+        let learning = RuntimeLearning::default();
+        let mut p = profile(true, "coding");
+        let now = Instant::now();
+        for _ in 0..5 {
+            learning.observe_success("p", "m", &p, Duration::from_secs(2), None, Some(120), Some(120));
+        }
+        let goodput = learning.estimate("p", "m", &p).preview_goodput().unwrap();
+        assert!((goodput - 60.0).abs() < 0.1);
+        p.needs_tools = true;
+        assert_eq!(learning.estimate("p", "m", &p).preview_goodput(), None);
+        for _ in 0..5 {
+            learning.observe_success("p", "m", &p, Duration::from_secs(2), None, Some(120), None);
+        }
+        assert_eq!(learning.estimate("p", "m", &p).preview_goodput(), None, "estimated tokens are not speed evidence");
+        p.needs_tools = false;
+        assert_eq!(learning.estimate_at("p", "m", &p, now + Duration::from_secs(61)).preview_goodput(), None);
+        learning.observe_quality_failure("p", "m", &p);
+        assert_eq!(learning.estimate("p", "m", &p).preview_goodput(), None);
+        for _ in 0..5 {
+            learning.observe_success("p", "m", &p, Duration::from_secs(2), None, Some(120), Some(120));
+        }
+        learning.observe_error("p", "m", &p, &GatewayError::Timeout("fixture".into()));
+        assert_eq!(learning.estimate("p", "m", &p).preview_goodput(), None);
+    }
+
     #[test]
     fn performance_is_bucketed_and_unknown_until_supported() {
         let l = RuntimeLearning::default(); let p = profile(true,"coding"); let q = profile(false,"coding");
