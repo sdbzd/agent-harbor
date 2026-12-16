@@ -4,7 +4,7 @@ use super::*;
 pub(super) fn record_success(state: &AppState, scope: &AdaptiveScope, profile: &profile::TaskProfile,
     selection: &AdaptiveSelection, request_id: &str, dispatch_id: i64, status: u16,
     elapsed: std::time::Duration, first_usable: Option<std::time::Duration>,
-    usage: (Option<u32>, Option<u32>), reported: bool) {
+    usage: (Option<u32>, Option<u32>), reported: impl Into<crate::metadata::usage::TokenSources>) {
     let ms = elapsed.as_millis().min(i64::MAX as u128) as i64;
     state.keyhub.report_reserved_success(&selection.provider, &selection.api_key, usage.0, usage.1);
     if let Some(meta) = &state.model_meta {

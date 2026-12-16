@@ -235,7 +235,7 @@ pub fn record_model_usage(
     success: bool,
     prompt_tokens: Option<u32>,
     completion_tokens: Option<u32>,
-    tokens_reported: bool,
+    tokens_reported: impl Into<crate::metadata::usage::TokenSources>,
     latency_ms: Option<u64>,
 ) {
     if let Some(meta) = model_meta {

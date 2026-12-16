@@ -811,7 +811,11 @@ pub async fn chat_stream(
                     let completion_elapsed = started.elapsed();
                     super::outcome::record_success(&outcome_state, &outcome_scope, &outcome_profile,
                         &outcome_selection, &stream_request_id, dispatch_id, 200,
-                        completion_elapsed, first_answer.get().copied(), (final_prompt, final_completion), reported);
+                        completion_elapsed, first_answer.get().copied(), (final_prompt, final_completion),
+                        crate::metadata::usage::TokenSources {
+                            prompt_reported: last_usage.0.is_some(),
+                            completion_reported: last_usage.1.is_some(),
+                        });
                     probe_permits.0.success();
                     probe_permits.1.success();
                     let elapsed = started.elapsed();
