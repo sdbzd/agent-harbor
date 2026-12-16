@@ -12,6 +12,24 @@ use super::pool::KeyPool;
 use super::selection::*;
 use super::types::*;
 
+/// Recheck and clear the paired aggregate state while the same key-pool
+/// write lock used by success and failure reporting is held.
+fn provider_cooling_locked(
+    pool: &KeyPool,
+    _keys: &parking_lot::RwLockWriteGuard<'_, Vec<KeyState>>,
+    now: u64,
+) -> bool {
+    let deadline = pool.provider_cooldown_until.load(Ordering::Relaxed);
+    if deadline > now {
+        return true;
+    }
+    if deadline != 0 {
+        pool.provider_cooldown_until.store(0, Ordering::Relaxed);
+        pool.provider_fail_count.store(0, Ordering::Relaxed);
+    }
+    false
+}
+
 /// KeyHub: manages key pools for all providers.
 pub struct KeyHub {
     pools: DashMap<String, KeyPool>,
@@ -693,22 +711,20 @@ impl KeyHub {
                 let provider_name = entry.key().clone();
                 let pool = entry.value();
                 let now = chrono::Utc::now().timestamp() as u64;
-                let cooldown_until = pool.provider_cooldown_until.load(Ordering::Relaxed);
-                if cooldown_until > 0 {
-                    if now < cooldown_until {
-                        return (provider_name, Vec::new());
-                    }
-                    if !preview {
-                        pool.provider_cooldown_until.store(0, Ordering::Relaxed);
-                        pool.provider_fail_count.store(0, Ordering::Relaxed);
-                    }
+                if pool.provider_cooldown_until.load(Ordering::Relaxed) > now {
+                    return (provider_name, Vec::new());
                 }
 
                 // Diagnostic requests must not mutate live recovery state.
                 let mut preview_keys;
                 let mut live_keys;
                 let keys: &mut [crate::models::KeyState] = if preview {
-                    preview_keys = pool.keys.read().clone();
+                    let snapshot = pool.keys.read();
+                    if pool.provider_cooldown_until.load(Ordering::Relaxed) > now {
+                        return (provider_name, Vec::new());
+                    }
+                    preview_keys = snapshot.clone();
+                    drop(snapshot);
                     for key in &mut preview_keys {
                         if (key.status == KeyStatus::Probing && key.cooldown_until.is_none())
                             || (matches!(key.status, KeyStatus::Cooldown | KeyStatus::RateLimited)
@@ -719,6 +735,9 @@ impl KeyHub {
                     &mut preview_keys
                 } else {
                     live_keys = pool.keys.write();
+                    if provider_cooling_locked(pool, &live_keys, now) {
+                        return (provider_name, Vec::new());
+                    }
                     pool.recover_expired(&mut live_keys);
                     &mut live_keys
                 };
@@ -1428,21 +1447,18 @@ impl KeyHub {
             .map(|pool| {
                 // Provider-level cooldown check
                 let now = chrono::Utc::now().timestamp() as u64;
-                let cooldown_until = pool.provider_cooldown_until.load(Ordering::Relaxed);
-                if cooldown_until > 0 {
-                    if now < cooldown_until {
-                        tracing::debug!(
-                            provider = %provider_name,
-                            "Provider in cooldown, skipping candidate selection"
-                        );
-                        return vec![];
-                    }
-                    // Expired cooldown — reset
-                    pool.provider_cooldown_until.store(0, Ordering::Relaxed);
-                    pool.provider_fail_count.store(0, Ordering::Relaxed);
+                if pool.provider_cooldown_until.load(Ordering::Relaxed) > now {
+                    tracing::debug!(
+                        provider = %provider_name,
+                        "Provider in cooldown, skipping candidate selection"
+                    );
+                    return vec![];
                 }
 
                 let mut keys = pool.keys.write();
+                if provider_cooling_locked(&pool, &keys, now) {
+                    return vec![];
+                }
                 pool.recover_expired(&mut keys);
                 // Reset rate windows for all keys
                 for k in keys.iter_mut() {
@@ -1499,20 +1515,18 @@ impl KeyHub {
             .map(|pool| {
                 // Provider-level cooldown check
                 let now = chrono::Utc::now().timestamp() as u64;
-                let cooldown_until = pool.provider_cooldown_until.load(Ordering::Relaxed);
-                if cooldown_until > 0 {
-                    if now < cooldown_until {
-                        tracing::debug!(
-                            provider = %provider_name,
-                            "Provider in cooldown, skipping provider-level candidate selection"
-                        );
-                        return vec![];
-                    }
-                    pool.provider_cooldown_until.store(0, Ordering::Relaxed);
-                    pool.provider_fail_count.store(0, Ordering::Relaxed);
+                if pool.provider_cooldown_until.load(Ordering::Relaxed) > now {
+                    tracing::debug!(
+                        provider = %provider_name,
+                        "Provider in cooldown, skipping provider-level candidate selection"
+                    );
+                    return vec![];
                 }
 
                 let mut keys = pool.keys.write();
+                if provider_cooling_locked(&pool, &keys, now) {
+                    return vec![];
+                }
                 pool.recover_expired(&mut keys);
                 for key in keys.iter_mut() {
                     key.reset_rate_windows(now);
@@ -1537,21 +1551,18 @@ impl KeyHub {
         self.pools.get(provider_name).and_then(|pool| {
             // Provider-level cooldown check
             let now = chrono::Utc::now().timestamp() as u64;
-            let cooldown_until = pool.provider_cooldown_until.load(Ordering::Relaxed);
-            if cooldown_until > 0 {
-                if now < cooldown_until {
-                    tracing::debug!(
-                        provider = %provider_name,
-                        "Provider in cooldown, any_free_key returns None"
-                    );
-                    return None;
-                }
-                // Expired cooldown — reset
-                pool.provider_cooldown_until.store(0, Ordering::Relaxed);
-                pool.provider_fail_count.store(0, Ordering::Relaxed);
+            if pool.provider_cooldown_until.load(Ordering::Relaxed) > now {
+                tracing::debug!(
+                    provider = %provider_name,
+                    "Provider in cooldown, any_free_key returns None"
+                );
+                return None;
             }
 
             let mut keys = pool.keys.write();
+            if provider_cooling_locked(&pool, &keys, now) {
+                return None;
+            }
             pool.recover_expired(&mut keys);
             for k in keys.iter_mut() {
                 k.reset_rate_windows(now);
@@ -1572,20 +1583,18 @@ impl KeyHub {
         self.pools.get(provider_name).and_then(|pool| {
             // Provider-level cooldown check
             let now = chrono::Utc::now().timestamp() as u64;
-            let cooldown_until = pool.provider_cooldown_until.load(Ordering::Relaxed);
-            if cooldown_until > 0 {
-                if now < cooldown_until {
-                    tracing::debug!(
-                        provider = %provider_name,
-                        "Provider in cooldown, paid_candidate_for_model returns None"
-                    );
-                    return None;
-                }
-                pool.provider_cooldown_until.store(0, Ordering::Relaxed);
-                pool.provider_fail_count.store(0, Ordering::Relaxed);
+            if pool.provider_cooldown_until.load(Ordering::Relaxed) > now {
+                tracing::debug!(
+                    provider = %provider_name,
+                    "Provider in cooldown, paid_candidate_for_model returns None"
+                );
+                return None;
             }
 
             let mut keys = pool.keys.write();
+            if provider_cooling_locked(&pool, &keys, now) {
+                return None;
+            }
             pool.recover_expired(&mut keys);
             for k in keys.iter_mut() {
                 k.reset_rate_windows(now);
@@ -1786,5 +1795,70 @@ mod dual_constraint_sync_tests {
         assert_eq!(state.rpd_limit, Some(100));
         assert_eq!(state.tpm_limit, Some(100));
         assert_eq!(state.quota_constraints.tpm.official, Some(300));
+    }
+}
+
+#[cfg(test)]
+mod aggregate_expiry_tests {
+    use super::*;
+
+    #[test]
+    fn routing_expiry_rechecks_a_renewed_paired_state_under_key_lock() {
+        let pool = KeyPool::new("test", vec![KeyConfig::from("dummy")], RoutingConfig::default());
+        pool.provider_cooldown_until.store(9, Ordering::Relaxed);
+        assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), 9);
+        // Force the writer to win between the first observation and the
+        // candidate acquiring the existing lock.
+        {
+            let _writer = pool.keys.write();
+            pool.provider_cooldown_until.store(60, Ordering::Relaxed);
+            pool.provider_fail_count.store(4, Ordering::Relaxed);
+        }
+        let keys = pool.keys.write();
+        assert!(provider_cooling_locked(&pool, &keys, 10));
+        assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), 60);
+        assert_eq!(pool.provider_fail_count.load(Ordering::Relaxed), 4);
+        assert!(!provider_cooling_locked(&pool, &keys, 60));
+        assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.provider_fail_count.load(Ordering::Relaxed), 0);
+        pool.provider_fail_count.store(1, Ordering::Relaxed);
+        assert!(!provider_cooling_locked(&pool, &keys, 61));
+        assert_eq!(pool.provider_fail_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn all_live_candidate_paths_expire_but_diagnostics_leave_state_unchanged() {
+        let hub = KeyHub::new(RoutingConfig::default());
+        hub.register_provider("local", vec![KeyConfig::from("dummy")]);
+        let reset = |deadline, count| {
+            let pool = hub.pools.get("local").unwrap();
+            let _keys = pool.keys.write();
+            pool.provider_cooldown_until.store(deadline, Ordering::Relaxed);
+            pool.provider_fail_count.store(count, Ordering::Relaxed);
+        };
+        let state = || {
+            let pool = hub.pools.get("local").unwrap();
+            (pool.provider_cooldown_until.load(Ordering::Relaxed),
+             pool.provider_fail_count.load(Ordering::Relaxed))
+        };
+        reset(1, 4);
+        let _ = hub.routing_candidate_infos_inner(true, true);
+        assert_eq!(state(), (1, 4));
+        let paths: [fn(&KeyHub) -> bool; 5] = [
+            |h| h.routing_candidate_infos_inner(true, false).iter().all(|(_, ks)| ks.is_empty()),
+            |h| h.free_candidate_infos("local", "example").is_empty(),
+            |h| h.free_provider_candidate_infos("local").is_empty(),
+            |h| h.any_free_key("local").is_none(),
+            |h| h.paid_candidate_for_model("local", "example").is_none(),
+        ];
+        let future = chrono::Utc::now().timestamp() as u64 + 600;
+        for path in paths {
+            reset(future, 4);
+            assert!(path(&hub));
+            assert_eq!(state(), (future, 4));
+            reset(1, 4);
+            let _ = path(&hub);
+            assert_eq!(state(), (0, 0));
+        }
     }
 }
