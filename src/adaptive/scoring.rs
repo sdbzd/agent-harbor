@@ -119,7 +119,7 @@ pub(super) fn realtime_candidates(
     candidates: Vec<AdaptiveCandidate>,
     constraints: &RouteConstraints,
     guard: bool,
-    mut live_load: impl FnMut(&AdaptiveCandidate) -> Option<(u32, u32)>,
+    mut live_load: impl FnMut(&AdaptiveCandidate) -> Option<(u32, u32, PreviewCircuit)>,
 ) -> Vec<ScoredCandidate> {
     let mut admitted: Vec<_> = candidates.into_iter()
         .filter(|c| c.tier == CandidateTier::Free
@@ -128,13 +128,13 @@ pub(super) fn realtime_candidates(
         .filter_map(|candidate| {
             let slots = candidate.quota.request_slots(profile.reservation_tokens);
             if slots == Some(0) { return None; }
-            let (leases, cap) = live_load(&candidate)?;
-            Some(PreviewAdmission { candidate, slots, leases, cap })
+            let (leases, cap, circuit) = live_load(&candidate)?;
+            Some(PreviewAdmission { candidate, slots, leases, cap, circuit })
         }).collect();
     // Stable: honor the original KeyHub tie order. With the guard, a known
-    // full key cannot occupy the first slot before the deployment limit is
+    // full or circuit-blocked key cannot occupy the first slot before the deployment limit is
     // applied. Do not drop it: admission must still recheck atomically.
-    admitted.sort_by_key(|entry| (guard && entry.full(), entry.leases,
+    admitted.sort_by_key(|entry| (guard && entry.blocked(), entry.leases,
         entry.slots == Some(1), entry.candidate.provider_priority));
     if guard { prefer_recent_goodput(&mut admitted); }
     admitted.into_iter().map(|entry| ScoredCandidate {
@@ -145,19 +145,29 @@ pub(super) fn realtime_candidates(
     }).collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreviewCircuit {
+    Closed,
+    ProbeReady,
+    Blocked,
+}
+
 struct PreviewAdmission {
     candidate: AdaptiveCandidate,
     slots: Option<u64>,
     leases: u32,
     cap: u32,
+    circuit: PreviewCircuit,
 }
 
 impl PreviewAdmission {
-    fn full(&self) -> bool { self.cap != 0 && self.leases >= self.cap }
+    fn blocked(&self) -> bool {
+        (self.cap != 0 && self.leases >= self.cap) || self.circuit == PreviewCircuit::Blocked
+    }
 
     fn can_prefer(&self, min_leases: u32) -> bool {
         // Zero configured cap does not certify a busy Key has spare capacity.
-        !self.full() && (self.cap != 0 || self.leases == 0)
+        !self.blocked() && self.circuit == PreviewCircuit::Closed && (self.cap != 0 || self.leases == 0)
             && self.leases <= min_leases.saturating_add(1)
             && self.slots != Some(1)
             && self.candidate.recent_429s == 0
@@ -173,7 +183,7 @@ fn prefer_recent_goodput(admitted: &mut [PreviewAdmission]) {
     let swaps = {
         let mut cohorts: HashMap<&str, Vec<usize>> = HashMap::new();
         for (idx, entry) in admitted.iter().enumerate() {
-            if !entry.full() {
+            if !entry.blocked() {
                 cohorts.entry(&entry.candidate.model).or_default().push(idx);
             }
         }
@@ -193,6 +203,7 @@ fn prefer_recent_goodput(admitted: &mut [PreviewAdmission]) {
             let mut slower = Vec::new();
             for i in indexes {
                 let entry = &admitted[i];
+                if entry.circuit != PreviewCircuit::Closed { continue; }
                 let Some(rate) = entry.candidate.runtime.preview_goodput() else { continue; };
                 if entry.can_prefer(min_leases) && rate * FAST_RATIO >= best {
                     measured.push(i);
@@ -418,7 +429,7 @@ mod kernel_foundation_tests {
             realtime_candidates(&profile,
                 vec![a.clone(), b.clone(), exhausted.clone(), unsupported.clone(), paid.clone(), missing.clone()],
                 &RouteConstraints {allow_paid: true, ..Default::default()}, false,
-                |c| live.get(&crate::keyhub::key_fingerprint(c.api_key.as_deref()?)).map(|n| (*n, cap)))
+                |c| live.get(&crate::keyhub::key_fingerprint(c.api_key.as_deref()?)).map(|n| (*n, cap, PreviewCircuit::Closed)))
                 .into_iter().map(|c| { assert_eq!(c.score, 0); c.candidate.api_key.unwrap() }).collect::<Vec<_>>()
         };
         assert_eq!(ranked(), ["fake-a", "fake-b"]);
@@ -461,7 +472,8 @@ mod kernel_foundation_tests {
         let constraints = RouteConstraints::default();
         let rank = |items, guard, fast_leases, fast_cap| {
             realtime_candidates(&profile, items, &constraints, guard, |c| {
-                Some(if c.provider == "fast" { (fast_leases, fast_cap) } else { (0, 2) })
+                Some(if c.provider == "fast" { (fast_leases, fast_cap, PreviewCircuit::Closed) }
+                    else { (0, 2, PreviewCircuit::Closed) })
             }).into_iter().map(|c| c.candidate.provider).collect::<Vec<_>>()
         };
         let mixed = || vec![fast.clone(), unrelated.clone(), unknown.clone(), slow.clone()];
@@ -480,14 +492,22 @@ mod kernel_foundation_tests {
         let mut throttled = fast.clone();
         throttled.recent_429s = 1;
         assert_eq!(rank(vec![throttled, slow.clone()], true, 0, 4), ["slow", "fast"]);
-        let entries = realtime_candidates(&profile, vec![fast, slow], &constraints, true, |c| {
-            Some(if c.provider == "fast" { (1, 1) } else { (3, 4) })
+        for fast_state in [(1, 1, PreviewCircuit::Closed), (0, 4, PreviewCircuit::Blocked)] {
+            let entries = realtime_candidates(&profile, vec![fast.clone(), slow.clone()], &constraints, true, |c| {
+                Some(if c.provider == "fast" { fast_state } else { (3, 4, PreviewCircuit::Closed) })
+            });
+            assert_eq!(entries.len(), 2, "known blocked or full is order, not eligibility");
+            let limited = super::super::selection::dedupe_by_model(entries, 1, |entry| {
+                (entry.candidate.provider.clone(), entry.candidate.model.clone())
+            });
+            assert_eq!(limited[0].candidate.provider, "slow", "ready route wins before limit");
+        }
+        let probing = realtime_candidates(&profile, vec![fast, slow], &constraints, true, |c| {
+            Some(if c.provider == "fast" { (0, 4, PreviewCircuit::ProbeReady) }
+                else { (0, 4, PreviewCircuit::Closed) })
         });
-        assert_eq!(entries.len(), 2, "saturation is order, not eligibility");
-        let limited = super::super::selection::dedupe_by_model(entries, 1, |entry| {
-            (entry.candidate.provider.clone(), entry.candidate.model.clone())
-        });
-        assert_eq!(limited[0].candidate.provider, "slow", "ready route wins before limit");
+        assert_eq!(probing.len(), 2);
+        assert_eq!(probing[0].candidate.provider, "slow", "no old speed promotion for a half-open probe");
     }
 
     #[test]
