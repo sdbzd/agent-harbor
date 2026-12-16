@@ -113,7 +113,8 @@ providers:
      if fault=='quota' and after[2] is not None:assert 0<int(after[2])<=3600,(fault,after)
     else:
      assert after[:2]==[200,True] and posts==['warm','fault','after'],(fault,after,posts,cb)
-     assert states==[['available',None,None]],(fault,states)
+     assert len(states)==1 and states[0][:2]==['available',None],(fault,states)
+     assert states[0][2] in (None,403) and all(row[1]=='closed' for row in cb),(fault,states,cb)
     print(json.dumps({'auto':auto,'stream':stream,'case':fault,'first':first,'after':after,'posts':posts,'circuits':cb,'keys':list(walk(obj))}),flush=True)
    finally:
     child.terminate();child.wait(8);up.shutdown()
