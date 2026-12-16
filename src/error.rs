@@ -145,6 +145,10 @@ impl From<rusqlite::Error> for GatewayError {
 
 impl IntoResponse for GatewayError {
     fn into_response(self) -> Response {
+        // A full half-open probe window has no known recovery timestamp.
+        // The deadline may also have elapsed between refusal and inspection.
+        // Neither is an instruction for the client to retry immediately.
+        let recovery_pending = matches!(&self, Self::CircuitOpen { retry_after_seconds: 0, .. });
         let (status, error_type, message) = match &self {
             Self::Config(msg) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -174,7 +178,11 @@ impl IntoResponse for GatewayError {
             } => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "circuit_open",
-                format!("Circuit open for {circuit}; retry in {retry_after_seconds}s"),
+                if recovery_pending {
+                    format!("Circuit recovery pending for {circuit}; retry with backoff")
+                } else {
+                    format!("Circuit open for {circuit}; retry in {retry_after_seconds}s")
+                },
             ),
             Self::CatalogNotReady {
                 retry_after_seconds,
@@ -240,6 +248,7 @@ impl IntoResponse for GatewayError {
         };
 
         let retry_after = match &self {
+            Self::CircuitOpen { .. } if recovery_pending => None,
             // G1：全池冷却终局——有确切恢复时刻才发头（如实反映，不预判）。
             Self::NoAvailableKeys {
                 retry_after_seconds,
@@ -274,6 +283,9 @@ impl IntoResponse for GatewayError {
                 "code": error_type,
             }
         });
+        if recovery_pending {
+            body["error"]["reason"] = serde_json::json!("recovery_pending");
+        }
         if let Some(seconds) = retry_after {
             body["error"]["retry_after"] = serde_json::json!(seconds);
         }
@@ -787,6 +799,58 @@ mod tests {
         assert_eq!(json["error"]["code"], "model_not_found");
         assert!(json["error"]["param"].is_null());
         assert!(json["error"]["message"].is_string());
+    }
+
+    #[tokio::test]
+    async fn circuit_response_distinguishes_open_from_saturated_probes() {
+        use crate::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState};
+        use std::sync::Arc;
+
+        // A genuine cooldown is still communicated identically to clients.
+        let cooling = Arc::new(CircuitBreaker::new("mock::m", CircuitBreakerConfig {
+            timeout_seconds: 60, ..Default::default()
+        }));
+        cooling.force_open();
+        assert!(cooling.acquire().is_none());
+        let seconds = cooling.cooldown_remaining_secs();
+        assert!(seconds > 0);
+        let response = GatewayError::CircuitOpen {
+            circuit: "mock::m".into(), retry_after_seconds: seconds,
+        }.into_response();
+        assert_eq!(response.status(), 503);
+        assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], seconds.to_string());
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"]["code"], "circuit_open");
+        assert_eq!(json["error"]["retry_after"], seconds);
+        assert!(json["error"].get("reason").is_none());
+
+        // Expiry alone allows the first three probes. Only the fourth sees
+        // backpressure. Probe completion has no reliable wall-clock ETA.
+        let cb = Arc::new(CircuitBreaker::new("mock::m", CircuitBreakerConfig {
+            timeout_seconds: 0, half_open_max_requests: 3, ..Default::default()
+        }));
+        cb.force_open();
+        assert_eq!(cb.peek(), (true, CircuitState::Open));
+        let mut permits: Vec<_> = (0..3).map(|_| cb.acquire().unwrap()).collect();
+        assert_eq!(cb.peek(), (false, CircuitState::HalfOpen));
+        assert!(cb.acquire().is_none());
+        assert_eq!(cb.cooldown_remaining_secs(), 0);
+        let response = GatewayError::CircuitOpen {
+            circuit: "mock::m".into(), retry_after_seconds: cb.cooldown_remaining_secs(),
+        }.into_response();
+        assert_eq!(response.status(), 503);
+        assert!(!response.headers().contains_key(axum::http::header::RETRY_AFTER));
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"]["type"], "circuit_open");
+        assert_eq!(json["error"]["code"], "circuit_open");
+        assert_eq!(json["error"]["reason"], "recovery_pending");
+        assert!(json["error"].get("retry_after").is_none());
+        assert!(!json["error"]["message"].as_str().unwrap().contains("retry in 0s"));
+        assert!(cb.acquire().is_none());
+        drop(permits.pop());
+        assert!(cb.acquire().is_some());
     }
 
     #[tokio::test]
