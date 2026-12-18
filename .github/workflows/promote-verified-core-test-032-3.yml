@@ -56,9 +56,10 @@ jobs:
           assert sha(raw)==outer_sha
           with zipfile.ZipFile(io.BytesIO(raw)) as z:
               names = [n for n in z.namelist() if not n.endswith("/")]
-              assert len(names)==1 and names[0] in ("target/release/free-agent-gateway.exe","free-agent-gateway.exe"),names
+              exe_path = "target/release/free-agent-gateway.exe"
+              assert sorted(names)==sorted([exe_path,"db/templates/provider-rules.db","db/templates/state.db","db/templates/README.md"]),names
               assert z.testzip() is None
-              pe = z.read(names[0])
+              pe = z.read(exe_path)
           off = struct.unpack_from("<I",pe,0x3c)[0]
           assert sha(pe)==pe_sha and pe[:2]==b"MZ" and pe[off:off+6]==b"PE\0\0\x64\x86"
           root = pathlib.Path(e["RUNNER_TEMP"]) / "core-test3"; root.mkdir()
