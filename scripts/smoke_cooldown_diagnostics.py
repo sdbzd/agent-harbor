@@ -228,11 +228,15 @@ for mode in ('chat','responses'):
 
 # Known-busy admission is not a deadline from an unrelated key.
 import threading
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import ProxyHandler, build_opener
 
 def busy_standard_chat(arm, stream):
     posts=[]; release=threading.Event()
+    class LocalHTTPServer(ThreadingHTTPServer):
+        daemon_threads = False
+
     class Mock(BaseHTTPRequestHandler):
         def log_message(self,*args): pass
         def output(self,status,payload,hdr=None):
@@ -259,8 +263,12 @@ def busy_standard_chat(arm, stream):
                 except OSError: pass
             else:
                 self.output(200,{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"usable"},"finish_reason":"stop"}]})
-    with ThreadingHTTPServer(("127.0.0.1",0),Mock) as up,tempfile.TemporaryDirectory(prefix="harbor-standard-timer-") as dd:
-        threading.Thread(target=up.serve_forever,daemon=True).start()
+    with LocalHTTPServer(("127.0.0.1",0),Mock) as up, tempfile.TemporaryDirectory(prefix="harbor-standard-timer-") as dd, ExitStack() as upkeep:
+        serving = threading.Thread(target=up.serve_forever, kwargs={"poll_interval": 0.05})
+        serving.start()
+        # LIFO cleanup stops the selector before ContextManager closes its socket.
+        upkeep.callback(serving.join)
+        upkeep.callback(up.shutdown)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
         p=Path(dd)
@@ -329,7 +337,7 @@ providers:
                 recovered=read("only-a","next")
                 next_ms=round((time.monotonic()-t0)*1000,3)
                 assert recovered[0]==200 and posts.count(("only-a","fake-for-a","next"))==1,(recovered,posts)
-                print(json.dumps({"arm":arm,"header":denied[1],"body":denied[2]["error"].get("retry_after"),"next_ms":next_ms,"requests":posts}))
+                print(json.dumps({"arm":arm,"stream":stream,"header":denied[1],"body":denied[2]["error"].get("retry_after"),"next_ms":next_ms,"requests":posts}))
             except Exception:
                 print("fixture context",posts)
                 log.seek(0); print(log.read()[-3500:])
