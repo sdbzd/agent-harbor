@@ -38,7 +38,9 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         [flag] if flag == "--owned-drain-version" && cfg!(windows) => {
-            // Installer capability preflight: no config, state, tracing or listeners.
+            // Preflight only: no config, state, tracing or listeners. Version 1
+            // requires persisted config and SQLite to remain readable after restoring
+            // the previous executable. A breaking migration must use a new version.
             println!("1");
             return Ok(());
         }
