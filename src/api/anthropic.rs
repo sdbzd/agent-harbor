@@ -45,25 +45,9 @@ async fn anthropic_messages_non_stream_inner(
     request_id: String,
 ) -> Response {
 
-    // Transform Anthropic -> OpenAI
-    let mut req_headers = HashMap::new();
-    req_headers.insert("content-type".to_string(), "application/json".to_string());
-    let transform_req = TransformRequest {
-        headers: req_headers,
-        path: "/v1/messages".to_string(),
-        body: Bytes::from(serde_json::to_vec(&body).unwrap()),
-    };
-
-    let mut oai_req = match llm_transform::anthropic_to_openai(&transform_req) {
-        Ok(r) => match serde_json::from_slice::<ChatCompletionRequest>(&r.body) {
-            Ok(req) => req,
-            Err(e) => {
-                return native_error(GatewayError::InvalidRequest("Invalid Anthropic request".into()))
-            }
-        },
-        Err(e) => {
-            return native_error(GatewayError::InvalidRequest("Invalid Anthropic request".into()))
-        }
+    let mut oai_req = match translate_messages(body) {
+        Ok(request) => request,
+        Err(stage) => return messages_decode_error(stage, &request_id),
     };
 
     oai_req.request_id = Some(request_id.clone());
@@ -105,25 +89,9 @@ async fn anthropic_messages_stream_inner(
     body: Value,
     request_id: String,
 ) -> Response {
-    // Transform Anthropic -> OpenAI
-    let mut req_headers = HashMap::new();
-    req_headers.insert("content-type".to_string(), "application/json".to_string());
-    let transform_req = TransformRequest {
-        headers: req_headers,
-        path: "/v1/messages".to_string(),
-        body: Bytes::from(serde_json::to_vec(&body).unwrap()),
-    };
-
-    let mut oai_req = match llm_transform::anthropic_to_openai(&transform_req) {
-        Ok(r) => match serde_json::from_slice::<ChatCompletionRequest>(&r.body) {
-            Ok(req) => req,
-            Err(e) => {
-                return native_error(GatewayError::InvalidRequest("Invalid Anthropic request".into()))
-            }
-        },
-        Err(e) => {
-            return native_error(GatewayError::InvalidRequest("Invalid Anthropic request".into()))
-        }
+    let mut oai_req = match translate_messages(body) {
+        Ok(request) => request,
+        Err(stage) => return messages_decode_error(stage, &request_id),
     };
 
     oai_req.request_id = Some(request_id.clone());
@@ -138,6 +106,62 @@ async fn anthropic_messages_stream_inner(
     }
 }
 
+
+/// Decode before routing. Never include request data or parser error strings in diagnostics.
+fn translate_messages(body: Value) -> Result<ChatCompletionRequest, &'static str> {
+    let transform_req = TransformRequest {
+        headers: HashMap::from([("content-type".to_string(), "application/json".to_string())]),
+        path: "/v1/messages".to_string(),
+        body: Bytes::from(body.to_string()),
+    };
+    let translated = llm_transform::anthropic_to_openai(&transform_req)
+        .map_err(|_| "anthropic_request_conversion")?;
+    serde_json::from_slice(&translated.body).map_err(|_| "anthropic_translated_schema")
+}
+
+fn messages_decode_error(stage: &'static str, request_id: &str) -> Response {
+    // Only accept a UUID as a correlation ID; arbitrary client headers must not enter logs.
+    let id = request_id.strip_prefix("req-").unwrap_or(request_id);
+    let id = uuid::Uuid::parse_str(id).unwrap_or_else(|_| uuid::Uuid::new_v4());
+    let id = format!("req-{id}");
+    tracing::warn!(request_id = %id, stage, "Anthropic Messages request rejected before dispatch");
+    let mut response = native_error(GatewayError::InvalidRequest(format!(
+        "Invalid Anthropic request ({stage}; {id})"
+    )));
+    if let Ok(header) = axum::http::HeaderValue::from_str(&id) {
+        response.headers_mut().insert("x-request-id", header);
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_conversion_diagnostic_is_stage_only() {
+        let request = serde_json::json!({
+            "model": "mock-model", "max_tokens": 32,
+            "messages": [{"role": "user", "content": [{"text": "not for logs"}]}]
+        });
+        assert_eq!(translate_messages(request).unwrap_err(), "anthropic_request_conversion");
+        let response = messages_decode_error("anthropic_request_conversion", "untrusted-header");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let id = response.headers()["x-request-id"].to_str().unwrap();
+        assert!(uuid::Uuid::parse_str(id.strip_prefix("req-").unwrap()).is_ok());
+    }
+
+    #[test]
+    fn messages_conversion_preserves_valid_request() {
+        let request = serde_json::json!({
+            "model": "mock-model", "max_tokens": 32, "stream": true,
+            "messages": [{"role": "user", "content": "ping"}]
+        });
+        let translated = translate_messages(request).unwrap();
+        assert_eq!(translated.model, "mock-model");
+        assert_eq!(translated.stream, Some(true));
+    }
+}
 
 fn native_error(e:GatewayError)->Response{
     let (status,retry,message)=super::protocol_route::public_error(e);
