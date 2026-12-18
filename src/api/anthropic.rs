@@ -29,11 +29,20 @@ pub async fn anthropic_messages(
     // Check if streaming is requested
     let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
 
-    if is_stream {
-        anthropic_messages_stream_inner(state, scope, headers, body, request_id).await
-    } else {
-        anthropic_messages_non_stream_inner(state, scope, headers, body, request_id).await
-    }
+    crate::live_flow::with_request(async move {
+        let response = if is_stream {
+            anthropic_messages_stream_inner(state, scope, headers, body, request_id).await
+        } else {
+            anthropic_messages_non_stream_inner(state, scope, headers, body, request_id).await
+        };
+        // Successful SSE is finalized by the body, including on client drop.
+        if !response.status().is_success() {
+            crate::live_flow::finish("failed");
+        } else if !is_stream {
+            crate::live_flow::finish("finished");
+        }
+        response
+    }).await
 }
 
 /// Internal: non-streaming Anthropic Messages API
