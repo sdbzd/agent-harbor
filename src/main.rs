@@ -685,7 +685,9 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let shutdown_state = state.clone();
-    let app = api::routes::build(state, &config);
+    let owned_gate = (cfg!(windows) && std::env::var("HARBOR_LOCAL_DRAIN_PROTOTYPE").as_deref() == Ok("1"))
+        .then(api::routes::owned_drain::Gate::new);
+    let app = api::routes::build_with_owned_drain(state, &config, owned_gate.clone());
 
 
     // ─── Start server ─────────────────────────────────────────────
@@ -725,12 +727,21 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("🛑 Press Ctrl+C to stop the gateway gracefully",);
     tracing::info!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 
+    let owner_stop = owned_gate.map(spawn_owned_drain_prototype);
     // Connect info is required by the auth guard to recognise loopback callers.
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async {
+        let owned = async {
+            if let Some(rx) = owner_stop {
+                if rx.await.is_ok() { return; }
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! { _ = shutdown_signal() => {}, _ = owned => {} }
+    })
         .await?;
 
     shutdown_state.router.shutdown_tinybrain_shadow().await;
@@ -931,4 +942,55 @@ async fn shutdown_signal() {
             tracing::info!("SIGTERM received, shutting down gracefully...");
         }
     }
+}
+
+// Experimental fixture: caller owns the child and its private stdin. No HTTP entry.
+fn spawn_owned_drain_prototype(gate: std::sync::Arc<api::routes::owned_drain::Gate>) -> tokio::sync::oneshot::Receiver<()> {
+    use api::routes::owned_drain::Finish;
+    use std::{io::{BufRead, Read}, time::{Duration, Instant}};
+    let (stop, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut input = stdin.lock();
+        let mut pending = None;
+        eprintln!("OWNED_DRAIN ready {}", std::process::id());
+        loop {
+            let mut line = Vec::new();
+            let Ok(count) = input.by_ref().take(65).read_until(b'\n', &mut line) else { break };
+            if count == 0 || count > 64 || line.last() != Some(&b'\n') { break; }
+            let Ok(line) = std::str::from_utf8(&line) else { break };
+            let mut words = line.split_ascii_whitespace();
+            let cmd = words.next();
+            let id = words.next();
+            if words.next().is_some() { eprintln!("OWNED_DRAIN unknown"); continue; }
+            let now = Instant::now();
+            match (cmd,id) {
+                (Some("prepare"),None) => {
+                    if let Some(epoch) = gate.prepare(now, Duration::from_secs(3)) {
+                        pending = Some(epoch);
+                        eprintln!("OWNED_DRAIN prepared {epoch}");
+                    } else { eprintln!("OWNED_DRAIN rejected"); }
+                }
+                (Some("cancel"),Some(id)) => match id.parse::<u64>() {
+                    Ok(epoch) if gate.cancel(epoch, now) => {
+                        pending = None;
+                        eprintln!("OWNED_DRAIN cancelled {epoch}");
+                    }
+                    _ => eprintln!("OWNED_DRAIN stale"),
+                },
+                (Some("commit"),Some(id)) => match id.parse::<u64>().ok().map(|epoch| gate.commit(epoch, now)) {
+                    Some(Finish::Committed) => {
+                        eprintln!("OWNED_DRAIN committed");
+                        let _ = stop.send(());
+                        return;
+                    }
+                    Some(Finish::Busy) => eprintln!("OWNED_DRAIN busy"),
+                    _ => eprintln!("OWNED_DRAIN stale"),
+                },
+                _ => eprintln!("OWNED_DRAIN unknown"),
+            }
+        }
+        if let Some(epoch) = pending { gate.cancel(epoch, Instant::now()); }
+    });
+    rx
 }
