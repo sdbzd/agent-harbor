@@ -238,6 +238,7 @@ impl crate::Router {
         let mut last_error = None;
         // Circuits that blocked candidates, with their remaining cooldown.
         let mut blocked_circuits: Vec<(String, u64)> = Vec::new();
+        let mut saw_candidate_before_admission = false;
         for (attempt_index, provider_name) in provider_chain.iter().enumerate() {
             let provider = match self.providers.get(provider_name) {
                 Some(p) => p,
@@ -297,6 +298,7 @@ impl crate::Router {
                     keys.push(key);
                 }
             }
+            saw_candidate_before_admission |= !keys.is_empty();
             self.keyhub.retain_capacity(provider_name, &mut keys, crate::models::estimate_chat_reservation(request));
             // Cooldown is enforced at reservation even for model fallbacks.
             // Do not enqueue candidates already known to be rate limited.
@@ -606,7 +608,7 @@ impl crate::Router {
                     retry_after_seconds: *remaining,
                 }
             } else {
-                self.diagnose_empty_candidates(&route)
+                self.diagnose_empty_candidates(&route, saw_candidate_before_admission)
             }
         }))
     }
@@ -624,6 +626,7 @@ impl crate::Router {
     fn diagnose_empty_candidates(
         &self,
         route: &crate::router::resolution::ResolvedRoute,
+        saw_candidate_before_admission: bool,
     ) -> GatewayError {
         // Reachability first. If the resolved provider never managed a single model
         // lookup, nothing ever reached the host: the model cannot honestly be called
@@ -709,9 +712,14 @@ impl crate::Router {
         );
         GatewayError::NoAvailableKeys {
             provider: route.provider_name.clone(),
-            retry_after_seconds: self
-                .keyhub
-                .earliest_recovery_secs(&route.provider_name),
+            // A discovered candidate can fail admission for capacity or a
+            // reservation race. Another key's timer is not evidence of when
+            // this request can retry. Keep the existing cooldown-only path.
+            retry_after_seconds: if saw_candidate_before_admission {
+                None
+            } else {
+                self.keyhub.earliest_recovery_secs(&route.provider_name)
+            },
         }
     }
 
@@ -769,6 +777,7 @@ impl crate::Router {
         // Circuits that caused candidates to be skipped, with their remaining
         // cooldown. Used to report the *real* reason when nothing is left.
         let mut blocked_circuits: Vec<(String, u64)> = Vec::new();
+        let mut saw_candidate_before_admission = false;
         for (attempt_index, provider_name) in provider_chain.iter().enumerate() {
             let provider_cb_key = format!("{}::{}", provider_name, route.model);
             let provider_cb = self.circuit_breaker_registry.get_or_create(&provider_cb_key);
@@ -813,6 +822,7 @@ impl crate::Router {
                     keys.push(key);
                 }
             }
+            saw_candidate_before_admission |= !keys.is_empty();
             self.keyhub.retain_capacity(provider_name, &mut keys, crate::models::estimate_chat_reservation(request));
             // Cooldown is enforced at reservation even for model fallbacks.
             // Do not enqueue candidates already known to be rate limited.
@@ -884,7 +894,7 @@ impl crate::Router {
                     retry_after_seconds: *remaining,
                 });
             }
-            return Err(self.diagnose_empty_candidates(&route));
+            return Err(self.diagnose_empty_candidates(&route, saw_candidate_before_admission));
         }
 
         // Open a stream, transparently failing over between candidates until
