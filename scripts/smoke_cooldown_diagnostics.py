@@ -225,3 +225,131 @@ for preview in (False,True):
 for mode in ('chat','responses'):
  for stream in (False,True):
   case(mode,True,stream,preview=True)
+
+# Known-busy admission is not a deadline from an unrelated key.
+import threading
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.request import ProxyHandler, build_opener
+
+def busy_standard_chat(arm, stream):
+    posts=[]; release=threading.Event()
+    class LocalHTTPServer(ThreadingHTTPServer):
+        daemon_threads = False
+
+    class Mock(BaseHTTPRequestHandler):
+        def log_message(self,*args): pass
+        def output(self,status,payload,hdr=None):
+            self.send_response(status);self.send_header("Content-Type","application/json")
+            if hdr: self.send_header("Retry-After",str(hdr))
+            self.end_headers();self.wfile.write(json.dumps(payload).encode())
+        def do_GET(self):
+            key=self.headers.get("Authorization","").split(" ")[-1]
+            m={"fake-for-a":"only-a","fake-for-b":"only-b"}.get(key)
+            self.output(200,{"object":"list","data":[{"id":m,"object":"model"}] if m else []})
+        def do_POST(self):
+            key=self.headers.get("Authorization","").split(" ")[-1]
+            obj=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            m=obj["model"]; label=obj["messages"][-1]["content"];posts.append((m,key,label))
+            if (m,key) not in (("only-a","fake-for-a"),("only-b","fake-for-b")):
+                self.output(404,{"error":{"message":"unknown model for test identity"}});return
+            if label=="cool" and m=="only-b":
+                self.output(429,{"error":{"message":"Rate limit reached for this key","code":"rate_limit_exceeded"}},9);return
+            if obj.get("stream"):
+                self.send_response(200);self.send_header("Content-Type","text/event-stream");self.end_headers()
+                self.wfile.write(b'data: {"choices":[{"index":0,"delta":{"content":"usable"}}]}\n\n');self.wfile.flush()
+                release.wait(12)
+                try: self.wfile.write(b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+                except OSError: pass
+            else:
+                self.output(200,{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"usable"},"finish_reason":"stop"}]})
+    with LocalHTTPServer(("127.0.0.1",0),Mock) as up, tempfile.TemporaryDirectory(prefix="harbor-standard-timer-") as dd, ExitStack() as upkeep:
+        serving = threading.Thread(target=up.serve_forever, kwargs={"poll_interval": 0.05})
+        serving.start()
+        # LIFO cleanup stops the selector before ContextManager closes its socket.
+        upkeep.callback(serving.join)
+        upkeep.callback(up.shutdown)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
+        p=Path(dd)
+        (p/"config.yaml").write_text(f"""server: {{host: 127.0.0.1, port: {port}, request_timeout: 8, max_concurrent_requests: 8}}
+keys_file: ''
+watcher: {{enabled: false, startup_check: true}}
+routing:
+  max_key_concurrency: 1
+  fail_threshold: 1
+  transient_key_cooldown_seconds: 1
+  provider_aggregate_cooldown_seconds: 0
+  retry: {{attempts: 1, on_status_codes: []}}
+  circuit_breaker: {{failure_threshold: 8, success_threshold: 1}}
+  confirmed_free_models: {{mock: [only-a, only-b]}}
+models:
+  only-a: {{provider: mock, model: only-a}}
+  only-b: {{provider: mock, model: only-b}}
+providers:
+  mock:
+    type: openai_compatible
+    enabled: true
+    base_url: http://127.0.0.1:{up.server_port}/v1
+    keys: [{{value: fake-for-a, tier: free, tpd_limit: 100000}}, {{value: fake-for-b, tier: free, tpd_limit: 100000}}]
+""")
+        (p/"state.json").write_text(json.dumps({"version":1,"providers":{},"provider_gates":{"mock":["only-a","only-b"]},"updated_at":0}))
+        env={k:v for k,v in os.environ.items() if k.upper() in ("PATH","SYSTEMROOT","WINDIR","TEMP","TMP","COMSPEC")}
+        env.update(HARBOR_OFFLINE_PUBLIC_CATALOG="1", HTTP_PROXY="http://127.0.0.1:1",HTTPS_PROXY="http://127.0.0.1:1",ALL_PROXY="http://127.0.0.1:1",NO_PROXY="127.0.0.1,localhost")
+        def req(path,obj=None):
+            return build_opener(ProxyHandler({})).open(Request(f"http://127.0.0.1:{port}"+path,data=json.dumps(obj).encode() if obj is not None else None, headers={"Content-Type":"application/json"}),timeout=2)
+        def submit(m,label,stream=False):
+            return req("/v1/chat/completions",{"model":m,"stream":stream,"messages":[{"role":"user","content":label}]})
+        def read(m,label,stream=False):
+            try:
+                with submit(m,label,stream) as r: return [r.status,r.headers.get("Retry-After"),json.load(r)]
+            except HTTPError as e:
+                with e: return [e.code,e.headers.get("Retry-After"),json.load(e)]
+        with (p/"log.txt").open("w+",encoding="utf-8") as log:
+            proc=subprocess.Popen([str(exe)],cwd=dd,env=env,stdout=log,stderr=subprocess.STDOUT,creationflags=(subprocess.CREATE_NO_WINDOW if os.name=="nt" else 0))
+            try:
+                for _ in range(100):
+                    if proc.poll() is not None: raise RuntimeError("startup exit")
+                    try:
+                        with req("/v1/models") as r:
+                            if {x["id"] for x in json.load(r)["data"]}>={"only-a","only-b"}: break
+                    except OSError: pass
+                    time.sleep(.06)
+                else: raise AssertionError("independent catalogs unavailable")
+                assert read("only-a","warm-a")[0]==200
+                assert read("only-b","warm-b")[0]==200
+                with submit("only-a","hold",True) as h:
+                    for _ in range(8):
+                        if b"usable" in h.readline(): break
+                    else:raise AssertionError("hold did not start")
+                    if arm=="other-key-cooling":
+                        status,retry,_=read("only-b","cool")
+                        assert status==429 and retry=="9",(status,retry,posts)
+                        b=read("only-b","cool-control")
+                        assert b[0]==503 and not any(row[2]=="cool-control" for row in posts), (b,posts)
+                    denied=read("only-a","blocked",stream)
+                    assert denied[1] is None and denied[2]["error"].get("retry_after") is None, (denied,posts)
+                    assert denied[0]==503 and denied[2]["error"]["code"]=="no_keys", (denied,posts)
+                    assert not any(row[2]=="blocked" for row in posts)
+                    release.set()
+                    assert b"[DONE]" in h.read()
+                t0=time.monotonic()
+                recovered=read("only-a","next")
+                next_ms=round((time.monotonic()-t0)*1000,3)
+                assert recovered[0]==200 and posts.count(("only-a","fake-for-a","next"))==1,(recovered,posts)
+                print(json.dumps({"arm":arm,"stream":stream,"header":denied[1],"body":denied[2]["error"].get("retry_after"),"next_ms":next_ms,"requests":posts}))
+            except Exception:
+                print("fixture context",posts)
+                log.seek(0); print(log.read()[-3500:])
+                raise
+            finally:
+                release.set()
+                proc.terminate()
+                try:proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill();proc.wait(timeout=5)
+
+for _stream in (False, True):
+ for _arm in ("no-timer", "other-key-cooling"):
+  for _ in range(3):
+   busy_standard_chat(_arm, _stream)
