@@ -1,0 +1,105 @@
+name: Promote Agent Harbor Core v0.3.2-test.2
+on:
+  push:
+    branches: ['release/promote-verified-core-test-032-2']
+    paths: ['.github/workflows/promote-verified-core-test-032-2.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: promote-verified-core-test-032-2
+  cancel-in-progress: false
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: sdbzd/agent-harbor
+      STAGE_RUN: '49818356954'
+      STAGE_BRANCH: 'stage/daily-usage-core-test-032-2'
+      STAGE_PATH: '.github/workflows/stage-daily-core-test.yml'
+      SOURCE: '5ef0482bac1e85ffe28b1e3f4fabbaeeaf7598bd'
+      ARTIFACT: 'harbor-core-daily-test-032-2-windows-do-not-publish'
+      ARTIFACT_ID: '17011051478'
+      ARCHIVE_SHA: 'b16c89ffdfd609070ea7d3f151485aac66efa85be3e29c8411c6df51c7e654d5'
+      ASSET: 'agent-harbor-v0.3.2-test.2-windows-x64-portable.zip'
+      ASSET_SHA: 'a2a81711e940a3bb71706576efed137e230a2ddfae8d216d78033b51f376f947'
+      PE_SHA: 'dfcab8a8a38a8b7fc52cf0842674ad26396c33a18e423ef877aebcaec1375981'
+      TAG: 'v0.3.2-test.2'
+      RELEASE_TITLE: 'Agent Harbor Core v0.3.2-test.2'
+      RELEASE_NOTES: 'Windows portable Test release. Adds daily by-model token statistics and distinguishes reported from estimated streaming usage. Scheduler defaults and gateway configuration are unchanged. Console: select Test, check updates, and download and verify Core. Start from a separate directory and port for testing; the download does not replace a running gateway. Does not include the pending Standard retry-hint draft.'
+    steps:
+      - name: Require exact completed stage and inspect staged bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/runs/$STAGE_RUN" |
+            jq -e --arg s "$SOURCE" --arg b "$STAGE_BRANCH" --arg p "$STAGE_PATH" \
+              '.head_sha==$s and .head_branch==$b and .path==$p and .event=="push" and .status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GH_REPO/actions/runs/$STAGE_RUN/artifacts" |
+            jq -e --arg n "$ARTIFACT" --arg d "sha256:$ARCHIVE_SHA" --argjson id "$ARTIFACT_ID" \
+              '[.artifacts[]|select(.name==$n and .id==$id and .digest==$d and .expired==false)] | length==1' >/dev/null
+          gh api "repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID/zip" > staged.zip
+          printf '%s  staged.zip\n' "$ARCHIVE_SHA" | sha256sum --strict -c -
+          python3 - <<'PY'
+          import hashlib, os, pathlib, zipfile
+          env = os.environ
+          asset, source, tag = (env[k] for k in ("ASSET", "SOURCE", "TAG"))
+          hash_bytes = lambda b: hashlib.sha256(b).hexdigest()
+          with zipfile.ZipFile("staged.zip") as outer:
+              files = [n for n in outer.namelist() if not n.endswith("/")]
+              expected = {asset,"SHA256SUMS.txt"} if asset.endswith(".zip") else {asset,"SHA256SUMS.txt","SOURCE.txt","TAG.txt","LICENSE"}
+              assert sorted(files) == sorted(expected), files
+              assert outer.testzip() is None
+              payload = outer.read(asset)
+              assert hash_bytes(payload) == env["ASSET_SHA"]
+              sums = outer.read("SHA256SUMS.txt")
+              assert sums.decode("ascii").strip() == env["ASSET_SHA"] + "  " + asset
+              if asset.endswith(".zip"):
+                  import io
+                  with zipfile.ZipFile(io.BytesIO(payload)) as inner:
+                      root = asset.removesuffix(".zip") + "/"
+                      names = [n for n in inner.namelist() if not n.endswith("/")]
+                      assert sorted(names) == sorted(root+n for n in ("free-agent-gateway.exe","LICENSE","config.local.yaml","README-TEST.txt","SOURCE.txt"))
+                      assert inner.testzip() is None
+                      assert inner.read(root+"SOURCE.txt").decode("ascii").strip() == source
+                      pe = inner.read(root+"free-agent-gateway.exe")
+              else:
+                  assert outer.read("SOURCE.txt").decode("ascii").strip() == source
+                  assert outer.read("TAG.txt").decode("ascii").strip() == tag
+                  pe = payload
+              assert pe[:2] == b"MZ" and hash_bytes(pe) == env["PE_SHA"]
+          out = pathlib.Path("dist")
+          out.mkdir()
+          (out/asset).write_bytes(payload)
+          (out/"SHA256SUMS.txt").write_bytes(sums)
+          PY
+      - name: Publish immutable Test prerelease and verify public discovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" -R "$GH_REPO" >/dev/null 2>&1 ||
+             gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo 'Tag or release already exists; do not modify it.'
+            exit 1
+          fi
+          gh release create "$TAG" -R "$GH_REPO" --target "$SOURCE" --draft --prerelease --latest=false \
+            --title "$RELEASE_TITLE" --notes "$RELEASE_NOTES" "dist/$ASSET" dist/SHA256SUMS.txt
+          rel=$(gh api "repos/$GH_REPO/releases?per_page=30" | jq -ce --arg t "$TAG" '[.[]|select(.tag_name==$t)]|if length==1 then .[0] else error("identity") end')
+          jq -e --arg n "$ASSET" --arg d "sha256:$ASSET_SHA" --arg s "$SOURCE" \
+            '.draft and .prerelease and .target_commitish==$s and ([.assets[]|select(.name==$n and .digest==$d and .size>0)]|length==1)' <<< "$rel" >/dev/null
+          gh release edit "$TAG" -R "$GH_REPO" --draft=false --prerelease --latest=false
+          gh api "repos/$GH_REPO/git/ref/tags/$TAG" |
+            jq -e --arg s "$SOURCE" '.object.type=="commit" and .object.sha==$s' >/dev/null
+          for try in 1 2 3 4 5 6; do
+            if curl -fsS "https://api.github.com/repos/$GH_REPO/releases?per_page=30" |
+              jq -e --arg t "$TAG" --arg n "$ASSET" --arg d "sha256:$ASSET_SHA" \
+              '[.[]|select(.tag_name==$t and .draft==false and .prerelease) | .assets[] | select(.name==$n and .digest==$d and .size>0)]|length==1' >/dev/null; then
+              curl -fsSL "https://github.com/$GH_REPO/releases/download/$TAG/$ASSET" -o live
+              printf '%s  live\n' "$ASSET_SHA" | sha256sum --strict -c -
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
