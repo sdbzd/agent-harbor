@@ -1,0 +1,133 @@
+name: Promote verified Harbor Core v0.3.2-test.3 (Windows only)
+on:
+  push:
+    branches: ['release/promote-verified-core-test-032-2']
+    paths: ['.github/workflows/promote-verified-core-test-032-3.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: promote-verified-core-test-032-3
+  cancel-in-progress: false
+jobs:
+  promote:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: sdbzd/agent-harbor
+      SOURCE: '4eb41275e1ad80e24b96c2db419b9ad5b8163499'
+      CI_MERGE: '4e8c03849c766f9e2babfe4861abf760ef91b70a'
+      CI_RUN: '50267433559'
+      ARTIFACT_ID: '17215500789'
+      OUTER_SHA: '3e60de5d8397510776cd9dfbd98f59ba3c5879048c9b5d6d548c8d86b779ff21'
+      PE_SHA: '8e77f2a692eb4e1ea07b99bbc6e4ce958d584a1e14dddd5ec04f8f0e13d0735c'
+      TAG_NAME: 'v0.3.2-test.3'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '4eb41275e1ad80e24b96c2db419b9ad5b8163499'
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Package the exact Windows-tested binary
+        shell: pwsh
+        run: |
+          @'
+          import hashlib, io, json, os, pathlib, re, struct, subprocess as sp, zipfile
+          e = os.environ
+          repo, src, merge, run_id, artifact_id, outer_sha, pe_sha, tag = (e[k] for k in (
+              "GH_REPO", "SOURCE", "CI_MERGE", "CI_RUN", "ARTIFACT_ID", "OUTER_SHA", "PE_SHA", "TAG_NAME"))
+          sha = lambda b: hashlib.sha256(b).hexdigest()
+          api = lambda suffix: json.loads(sp.check_output(["gh", "api", f"repos/{repo}/{suffix}"]))
+          run = api(f"actions/runs/{run_id}")
+          assert run["head_sha"] == src and run["event"] == "pull_request" and run["head_branch"] == "test/windows-integration-20261218"
+          assert run["conclusion"] == "success" and run["path"] == ".github/workflows/ci.yml"
+          jobs = api(f"actions/runs/{run_id}/jobs?per_page=100")["jobs"]
+          assert len([j for j in jobs if j["name"] == "test (windows-latest)" and j["conclusion"] == "success"]) == 1
+          assert all(j["conclusion"] == "skipped" or j["name"] == "test (windows-latest)" for j in jobs)
+          comparison = api(f"compare/{src}...{merge}")
+          assert comparison["files"] == [] and comparison["merge_base_commit"]["sha"] == src
+          a = [a for a in api(f"actions/runs/{run_id}/artifacts")["artifacts"] if str(a["id"])==artifact_id]
+          assert len(a)==1 and not a[0]["expired"] and a[0]["digest"]=="sha256:"+outer_sha
+          assert a[0]["name"]==f"gateway-test-windows-latest-{merge}"
+          raw = sp.check_output(["gh", "api", f"repos/{repo}/actions/artifacts/{artifact_id}/zip"])
+          assert sha(raw)==outer_sha
+          with zipfile.ZipFile(io.BytesIO(raw)) as z:
+              names = [n for n in z.namelist() if not n.endswith("/")]
+              assert len(names)==1 and names[0] in ("target/release/free-agent-gateway.exe","free-agent-gateway.exe"),names
+              assert z.testzip() is None
+              pe = z.read(names[0])
+          off = struct.unpack_from("<I",pe,0x3c)[0]
+          assert sha(pe)==pe_sha and pe[:2]==b"MZ" and pe[off:off+6]==b"PE\0\0\x64\x86"
+          root = pathlib.Path(e["RUNNER_TEMP"]) / "core-test3"; root.mkdir()
+          exe = root / "free-agent-gateway.exe"; exe.write_bytes(pe)
+          clean_env = {k:v for k,v in e.items() if k.upper() in {"SYSTEMROOT","WINDIR","PATH","TEMP","TMP","COMSPEC"}}
+          ver = sp.check_output([str(exe), "--version"], cwd=root, env=clean_env, text=True, timeout=12).strip()
+          assert ver == f"Agent Harbor 0.3.2-test.3 ({merge})",ver
+          pkg = f"agent-harbor-{tag}-windows-x64-portable"
+          asset = root / (pkg+".zip")
+          config = pathlib.Path("examples/config.local.yaml").read_bytes().replace(b"\r\n",b"\n")
+          assert sha(config)=="4009a1f922adc5ad25f6ed66269de6f90875e1525e933a4708fb1b35688550f6"
+          with zipfile.ZipFile(asset,"x",zipfile.ZIP_DEFLATED) as z:
+              for n,b in {
+                  "free-agent-gateway.exe":pe,
+                  "LICENSE":pathlib.Path("LICENSE").read_bytes(),
+                  "config.local.yaml":config,
+                  "README-TEST.txt":b"Harbor Core Windows Test.3. Corrects rejection of qualified model IDs in the Anthropic interface. Use a separate directory and port. Console downloads and verifies but does not forcibly replace a running Core. Not a stable release.\n",
+                  "SOURCE.txt":(src+"\n").encode()
+              }.items():
+                  z.writestr(pkg+"/"+n,b)
+          with zipfile.ZipFile(asset) as z:
+              assert len(z.namelist())==5 and z.testzip() is None
+              assert sha(z.read(pkg+"/free-agent-gateway.exe"))==pe_sha
+          (root/"SHA256SUMS.txt").write_text(sha(asset.read_bytes())+"  "+asset.name+"\n",encoding="ascii")
+          print(ver, asset.name, sha(asset.read_bytes()))
+          '@ | python -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Publish the immutable Test prerelease and confirm its public asset
+        shell: pwsh
+        run: |
+          @'
+          import hashlib, json, os, pathlib, subprocess as sp, time
+          e=os.environ; repo=e["GH_REPO"]; tag=e["TAG_NAME"]; src=e["SOURCE"]
+          root=pathlib.Path(e["RUNNER_TEMP"])/"core-test3"
+          asset=root/f"agent-harbor-{tag}-windows-x64-portable.zip"; sums=root/"SHA256SUMS.txt"
+          digest=hashlib.sha256(asset.read_bytes()).hexdigest()
+          gh=lambda *args: sp.check_output(["gh",*args])
+          api=lambda suffix:json.loads(gh("api",f"repos/{repo}/{suffix}"))
+          for endpoint in (f"git/ref/tags/{tag}",f"releases/tags/{tag}"):
+              checked=sp.run(["gh","api",f"repos/{repo}/{endpoint}"],capture_output=True,text=True)
+              assert checked.returncode and "HTTP 404" in checked.stderr, "Tag/release exists or could not securely confirm absence"
+          notes=("Windows Test channel only. Fixes the Anthropic adapter rejecting Harbor model IDs "
+                 "containing slash namespaces and colon suffixes when manually switching in Claude Code. "
+                 "Selection and provider gates are preserved. The existing running Core is not replaced automatically.")
+          gh("release","create",tag,"-R",repo,"--target",src,"--draft","--prerelease","--latest=false","--title",f"Agent Harbor Core {tag}","--notes",notes,str(asset),str(sums))
+          draft=None
+          for i in range(8):
+              matches=[r for r in api("releases?per_page=50") if r["tag_name"]==tag]
+              if len(matches)==1: draft=matches[0];break
+              time.sleep(3)
+          assert draft and draft["draft"] and draft["prerelease"] and draft["target_commitish"]==src
+          items={a["name"]:a for a in draft["assets"]}
+          assert set(items)=={asset.name,sums.name}
+          assert items[asset.name]["digest"]=="sha256:"+digest and items[asset.name]["size"]==asset.stat().st_size
+          assert items[sums.name]["digest"]=="sha256:"+hashlib.sha256(sums.read_bytes()).hexdigest()
+          gh("release","edit",tag,"-R",repo,"--draft=false","--prerelease","--latest=false")
+          ref=api(f"git/ref/tags/{tag}")["object"]
+          assert ref["type"]=="commit" and ref["sha"]==src
+          url=f"https://github.com/{repo}/releases/download/{tag}/{asset.name}"
+          public=None
+          for i in range(12):
+              r=sp.run(["curl.exe","-fsSL","--max-time","20",f"https://api.github.com/repos/{repo}/releases/tags/{tag}"],capture_output=True)
+              if not r.returncode:
+                  public=json.loads(r.stdout);break
+              time.sleep(5)
+          assert public and not public["draft"] and public["prerelease"]
+          assert any(a["browser_download_url"]==url and a["digest"]=="sha256:"+digest for a in public["assets"])
+          live=sp.check_output(["curl.exe","-fsSL","--retry","2","--max-time","60",url])
+          assert hashlib.sha256(live).hexdigest()==digest
+          print("Verified public Test prerelease:",url,digest)
+          '@ | python -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
