@@ -954,11 +954,16 @@ fn spawn_owned_drain_prototype(gate: std::sync::Arc<api::routes::owned_drain::Ga
     use api::routes::owned_drain::Finish;
     use std::{io::{BufRead, Read}, time::{Duration, Instant}};
     let (stop, rx) = tokio::sync::oneshot::channel();
+    let prefix = match std::env::var("HARBOR_OWNED_DRAIN_NONCE") {
+        Ok(nonce) if nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit()) => format!("OWNED_DRAIN {nonce}"),
+        Err(std::env::VarError::NotPresent) => "OWNED_DRAIN".into(),
+        _ => return rx,
+    };
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let mut input = stdin.lock();
         let mut pending = None;
-        eprintln!("OWNED_DRAIN ready {}", std::process::id());
+        eprintln!("{prefix} ready {}", std::process::id());
         loop {
             let mut line = Vec::new();
             let Ok(count) = input.by_ref().take(65).read_until(b'\n', &mut line) else { break };
@@ -967,32 +972,32 @@ fn spawn_owned_drain_prototype(gate: std::sync::Arc<api::routes::owned_drain::Ga
             let mut words = line.split_ascii_whitespace();
             let cmd = words.next();
             let id = words.next();
-            if words.next().is_some() { eprintln!("OWNED_DRAIN unknown"); continue; }
+            if words.next().is_some() { eprintln!("{prefix} unknown"); continue; }
             let now = Instant::now();
             match (cmd,id) {
                 (Some("prepare"),None) => {
                     if let Some(epoch) = gate.prepare(now, Duration::from_secs(30)) {
                         pending = Some(epoch);
-                        eprintln!("OWNED_DRAIN prepared {epoch}");
-                    } else { eprintln!("OWNED_DRAIN rejected"); }
+                        eprintln!("{prefix} prepared {epoch}");
+                    } else { eprintln!("{prefix} rejected"); }
                 }
                 (Some("cancel"),Some(id)) => match id.parse::<u64>() {
                     Ok(epoch) if gate.cancel(epoch, now) => {
                         pending = None;
-                        eprintln!("OWNED_DRAIN cancelled {epoch}");
+                        eprintln!("{prefix} cancelled {epoch}");
                     }
-                    _ => eprintln!("OWNED_DRAIN stale"),
+                    _ => eprintln!("{prefix} stale"),
                 },
                 (Some("commit"),Some(id)) => match id.parse::<u64>().ok().map(|epoch| gate.commit(epoch, now)) {
                     Some(Finish::Committed) => {
-                        eprintln!("OWNED_DRAIN committed");
+                        eprintln!("{prefix} committed");
                         let _ = stop.send(());
                         return;
                     }
-                    Some(Finish::Busy) => eprintln!("OWNED_DRAIN busy"),
-                    _ => eprintln!("OWNED_DRAIN stale"),
+                    Some(Finish::Busy) => eprintln!("{prefix} busy"),
+                    _ => eprintln!("{prefix} stale"),
                 },
-                _ => eprintln!("OWNED_DRAIN unknown"),
+                _ => eprintln!("{prefix} unknown"),
             }
         }
         if let Some(epoch) = pending { gate.cancel(epoch, Instant::now()); }
