@@ -5,6 +5,7 @@ pub(super) fn record_success(state: &AppState, scope: &AdaptiveScope, profile: &
     selection: &AdaptiveSelection, request_id: &str, dispatch_id: i64, status: u16,
     elapsed: std::time::Duration, first_usable: Option<std::time::Duration>,
     usage: (Option<u32>, Option<u32>), reported: impl Into<crate::metadata::usage::TokenSources>) {
+    let reported = reported.into();
     let ms = elapsed.as_millis().min(i64::MAX as u128) as i64;
     state.keyhub.report_reserved_success(&selection.provider, &selection.api_key, usage.0, usage.1);
     if let Some(meta) = &state.model_meta {
@@ -19,5 +20,10 @@ pub(super) fn record_success(state: &AppState, scope: &AdaptiveScope, profile: &
     record_request_attempt(&state.model_meta, request_id, dispatch_id, &selection.provider,
         &selection.model, &selection.api_key, true, "success", Some(status), None, None, dispatch_id > 1);
     state.scoring.adaptive_learning.observe_success(&selection.provider, &selection.model, profile,
-        elapsed, first_usable, usage.1);
+        elapsed, first_usable, usage.1,
+        if reported.completion_reported && profile.streaming && super::selection::realtime_throughput_guard_enabled() {
+            usage.1
+        } else {
+            None
+        });
 }
