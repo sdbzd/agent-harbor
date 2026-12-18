@@ -37,6 +37,11 @@ async fn main() -> anyhow::Result<()> {
             println!("Agent Harbor {VERSION} ({BUILD_ID})");
             return Ok(());
         }
+        [flag] if flag == "--owned-drain-version" && cfg!(windows) => {
+            // Installer capability preflight: no config, state, tracing or listeners.
+            println!("1");
+            return Ok(());
+        }
         [flag] if flag == "--help" || flag == "-h" => {
             println!("Agent Harbor {VERSION}\nUsage: free-agent-gateway [--check-config [PATH] | --version | --help]\nRun from the directory containing config.yaml.");
             return Ok(());
@@ -966,7 +971,7 @@ fn spawn_owned_drain_prototype(gate: std::sync::Arc<api::routes::owned_drain::Ga
             let now = Instant::now();
             match (cmd,id) {
                 (Some("prepare"),None) => {
-                    if let Some(epoch) = gate.prepare(now, Duration::from_secs(3)) {
+                    if let Some(epoch) = gate.prepare(now, Duration::from_secs(30)) {
                         pending = Some(epoch);
                         eprintln!("OWNED_DRAIN prepared {epoch}");
                     } else { eprintln!("OWNED_DRAIN rejected"); }
