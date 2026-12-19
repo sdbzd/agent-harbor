@@ -533,12 +533,23 @@ impl ModelMetaStore {
 
     /// Get dense hourly usage buckets for short-window trend displays.
     pub fn get_usage_hourly_summary(&self, hours: i64) -> GatewayResult<Vec<UsageHourlyRow>> {
+        self.get_usage_hourly_summary_at(hours, chrono::Local::now())
+    }
+
+    fn get_usage_hourly_summary_at<Tz>(
+        &self, hours: i64, as_of: chrono::DateTime<Tz>,
+    ) -> GatewayResult<Vec<UsageHourlyRow>>
+    where
+        Tz: chrono::TimeZone,
+        Tz::Offset: std::fmt::Display,
+    {
         let hours = hours.clamp(1, 24 * 366);
-        let start_hour = chrono::Local::now()
+        // The query and dense buckets must agree even if the DB read crosses an hour.
+        let end_hour = as_of.format("%Y-%m-%d %H:00:00").to_string();
+        let first = as_of
             .checked_sub_signed(chrono::Duration::hours(hours - 1))
-            .unwrap_or_default()
-            .format("%Y-%m-%d %H:00:00")
-            .to_string();
+            .unwrap_or(as_of);
+        let start_hour = first.format("%Y-%m-%d %H:00:00").to_string();
 
         let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
@@ -554,11 +565,11 @@ impl ModelMetaStore {
                     SUM(estimated_prompt_tokens) as estimated_prompt,
                     SUM(estimated_completion_tokens) as estimated_completion
              FROM model_usage_hourly
-             WHERE hour >= ?1
+             WHERE hour >= ?1 AND hour <= ?2
              GROUP BY hour",
         )?;
 
-        let rows = stmt.query_map(params![start_hour], |row| {
+        let rows = stmt.query_map(params![start_hour, end_hour], |row| {
             let total_requests = row.get::<_, i64>(1)?;
             let token_reported_requests = row.get::<_, i64>(6)?;
             Ok(UsageHourlyRow {
@@ -583,14 +594,11 @@ impl ModelMetaStore {
             by_hour.insert(row.hour.clone(), row);
         }
 
-        let first = chrono::Local::now()
-            .checked_sub_signed(chrono::Duration::hours(hours - 1))
-            .unwrap_or_default();
         let mut result = Vec::new();
         for offset in 0..hours {
             let hour = first
                 .checked_add_signed(chrono::Duration::hours(offset))
-                .unwrap_or(first)
+                .unwrap_or_else(|| first.clone())
                 .format("%Y-%m-%d %H:00:00")
                 .to_string();
             result.push(by_hour.remove(&hour).unwrap_or(UsageHourlyRow {
@@ -1028,6 +1036,25 @@ mod tests {
 #[cfg(test)]
 mod atomic_usage_regression {
     use super::*;
+    #[test]
+    fn hourly_summary_honors_one_snapshot_across_midnight() {
+        let store = ModelMetaStore::open(":memory:").unwrap();
+        store.db.lock().execute_batch(
+            "INSERT INTO model_usage_hourly (provider, model_id, hour, prompt_tokens)
+             VALUES ('p', 'm', '2026-12-19 23:00:00', 7),
+                    ('p', 'm', '2026-12-20 00:00:00', 11),
+                    ('p', 'm', '2026-12-20 01:00:00', 29);"
+        ).unwrap();
+        let before = chrono::DateTime::parse_from_rfc3339("2026-12-19T23:59:59+09:00").unwrap();
+        let after = chrono::DateTime::parse_from_rfc3339("2026-12-20T00:00:00+09:00").unwrap();
+        let read = |at| {
+            store.get_usage_hourly_summary_at(2, at).unwrap().into_iter()
+                .map(|row| (row.hour, row.total_prompt_tokens)).collect::<Vec<_>>()
+        };
+        assert_eq!(read(before), vec![("2026-12-19 22:00:00".to_owned(), 0), ("2026-12-19 23:00:00".to_owned(), 7)]);
+        assert_eq!(read(after), vec![("2026-12-19 23:00:00".to_owned(), 7), ("2026-12-20 00:00:00".to_owned(), 11)]);
+    }
+
     #[test]
     fn usage_bucket_keys_agree_at_local_midnight() {
         for (iso, date, hour) in [
