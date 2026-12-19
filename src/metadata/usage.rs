@@ -16,6 +16,13 @@ impl From<bool> for TokenSources {
     }
 }
 
+// Derive all keys from one instant before enqueuing a telemetry write.
+fn usage_bucket_keys(at: chrono::DateTime<chrono::FixedOffset>) -> (i64, String, String) {
+    let date = at.format("%Y-%m-%d").to_string();
+    let hour = format!("{date} {}", at.format("%H:00:00"));
+    (at.timestamp(), date, hour)
+}
+
 impl ModelMetaStore {
     // ─── Usage tracking ──────────────────────────────────────────────
 
@@ -34,12 +41,7 @@ impl ModelMetaStore {
         token_sources: impl Into<TokenSources>,
         latency_ms: i64,
     ) -> GatewayResult<()> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let hour = chrono::Local::now().format("%Y-%m-%d %H:00:00").to_string();
+        let (now, date, hour) = usage_bucket_keys(chrono::Local::now().fixed_offset());
         let prompt_tokens = prompt_tokens.unwrap_or(0).max(0);
         let completion_tokens = completion_tokens.unwrap_or(0).max(0);
         let TokenSources { prompt_reported, completion_reported } = token_sources.into();
@@ -184,8 +186,7 @@ impl ModelMetaStore {
         completion_tokens: Option<i64>,
         tokens_reported: bool,
     ) {
-        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let hour = chrono::Local::now().format("%Y-%m-%d %H:00:00").to_string();
+        let (_, date, hour) = usage_bucket_keys(chrono::Local::now().fixed_offset());
         let prompt = prompt_tokens.unwrap_or(0).max(0);
         let completion = completion_tokens.unwrap_or(0).max(0);
         if prompt == 0 && completion == 0 {
@@ -1027,6 +1028,21 @@ mod tests {
 #[cfg(test)]
 mod atomic_usage_regression {
     use super::*;
+    #[test]
+    fn usage_bucket_keys_agree_at_local_midnight() {
+        for (iso, date, hour) in [
+            ("2026-12-19T23:59:59+09:00", "2026-12-19", "2026-12-19 23:00:00"),
+            ("2026-12-20T00:00:00+09:00", "2026-12-20", "2026-12-20 00:00:00"),
+        ] {
+            let at = chrono::DateTime::parse_from_rfc3339(iso).unwrap();
+            let timestamp = at.timestamp();
+            assert_eq!(
+                usage_bucket_keys(at),
+                (timestamp, date.to_owned(), hour.to_owned())
+            );
+        }
+    }
+
     #[test]
     fn failed_hourly_write_rolls_back_daily_and_lifetime() {
         let store = ModelMetaStore::open(":memory:").unwrap();
