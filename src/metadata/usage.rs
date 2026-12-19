@@ -547,6 +547,7 @@ impl ModelMetaStore {
         // The query and dense buckets must agree even if the DB read crosses an hour.
         let end_hour = as_of.format("%Y-%m-%d %H:00:00").to_string();
         let first = as_of
+            .clone()
             .checked_sub_signed(chrono::Duration::hours(hours - 1))
             .unwrap_or(as_of);
         let start_hour = first.format("%Y-%m-%d %H:00:00").to_string();
@@ -597,6 +598,7 @@ impl ModelMetaStore {
         let mut result = Vec::new();
         for offset in 0..hours {
             let hour = first
+                .clone()
                 .checked_add_signed(chrono::Duration::hours(offset))
                 .unwrap_or_else(|| first.clone())
                 .format("%Y-%m-%d %H:00:00")
