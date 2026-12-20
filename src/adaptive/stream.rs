@@ -438,8 +438,8 @@ pub async fn chat_stream(
             "Dispatch adaptive upstream stream");
         crate::live_flow::attempt(&selection.provider, &selection.model, dispatch_id, "waiting");
         in_flight_guard.mark_dispatched();
-        let opened = match tokio::time::timeout_at(
-            first_event_deadline, provider.chat_stream(&selection.api_key, attempt_request),
+        let (opened, observed_http_status) = match tokio::time::timeout_at(
+            first_event_deadline, crate::live_flow::observe_http_error(provider.chat_stream(&selection.api_key, attempt_request)),
         ).await {
             Ok(result) => result,
             Err(_) if tokio::time::Instant::now() >= deadline => {
@@ -456,7 +456,7 @@ pub async fn chat_stream(
                 );
                 return Err(adaptive_budget_error());
             }
-            Err(_) => Err(GatewayError::Timeout("adaptive stream open timed out".into())),
+            Err(_) => (Err(GatewayError::Timeout("adaptive stream open timed out".into())), None),
         };
         let headers_elapsed = started.elapsed();
         if opened.is_ok() && let Some(attempt) = &mut shadow_attempt {
@@ -494,7 +494,9 @@ pub async fn chat_stream(
                 )
                 .await;
                 plan.on_failure(&selection, &error);
-                crate::live_flow::attempt(&selection.provider, &selection.model, dispatch_id, error.category());
+                crate::live_flow::attempt_with_http_error(
+                    &selection.provider, &selection.model, dispatch_id, error.category(), observed_http_status,
+                );
                 last_error = Some(error);
                 continue;
             }

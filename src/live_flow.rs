@@ -448,3 +448,36 @@ async fn received_status_is_scoped_to_the_adapter_call() {
     assert_eq!(observe_http_error(async { received_http_error(429); }).await.1, Some(429));
     assert_eq!(observe_http_error(async {}).await.1, None);
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn observed_429_stays_on_failed_attempt_after_fallback() {
+    let (_, rejected) = observe_http_error(async { received_http_error(429); }).await;
+    let (_, fallback) = observe_http_error(async {}).await;
+    assert_eq!(rejected, Some(429));
+    assert_eq!(fallback, None);
+
+    // A cancelled opening future may have held a marker, but no result is
+    // published and subsequent adapter calls must start with an empty scope.
+    assert!(tokio::time::timeout(std::time::Duration::ZERO, observe_http_error(async {
+        received_http_error(502);
+        std::future::pending::<()>().await;
+    })).await.is_err());
+    assert_eq!(observe_http_error(async {}).await.1, None);
+
+    let mut rows = VecDeque::new();
+    let meter = Arc::new(Meter::default());
+    for (index, status, evidence) in [(1, "waiting", None), (1, "rate_limited", rejected),
+                                      (2, "waiting", None), (2, "upstream_ready", fallback)] {
+        apply_observation(&mut rows, Observation {
+            id: "fixture-flow".into(), meter: Arc::clone(&meter),
+            kind: EventKind::Attempt(Attempt {
+                provider: "same-provider".into(), model: "same-model".into(),
+                status: status.into(), index, upstream_response_status: evidence,
+            }),
+        });
+    }
+    let attempts = serde_json::to_value(&rows[0].attempts).unwrap();
+    assert_eq!(attempts[0]["upstream_response_status"], 429);
+    assert!(attempts[1].get("upstream_response_status").is_none());
+}
