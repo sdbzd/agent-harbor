@@ -314,8 +314,32 @@ mod tests {
     use crate::state::PersistedState;
     use std::collections::HashSet;
 
-    #[derive(Debug)]
-    struct SlowProvider;
+    #[derive(Debug, Default)]
+    struct SlowProvider {
+        unpolled: Option<Arc<UnpolledProbe>>,
+    }
+
+    #[derive(Debug, Default)]
+    struct UnpolledProbe {
+        dispatches: ParkingMutex<Vec<String>>,
+        tail_polls: AtomicU64,
+        tail_drops: AtomicU64,
+    }
+
+    struct HeldTail(Arc<UnpolledProbe>);
+
+    impl HeldTail {
+        fn poll(&self) -> std::task::Poll<Option<GatewayResult<bytes::Bytes>>> {
+            self.0.tail_polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::task::Poll::Pending
+        }
+    }
+
+    impl Drop for HeldTail {
+        fn drop(&mut self) {
+            self.0.tail_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 
     #[async_trait]
     impl Provider for SlowProvider {
@@ -346,10 +370,39 @@ mod tests {
 
         async fn chat_stream(
             &self,
-            _api_key: &str,
-            _request: ChatCompletionRequest,
+            api_key: &str,
+            request: ChatCompletionRequest,
         ) -> GatewayResult<StreamResponse> {
-            unreachable!()
+            use bytes::Bytes;
+            use futures::{StreamExt, stream};
+
+            let probe = self.unpolled.as_ref().expect("not a streaming fixture");
+            assert_eq!(api_key, "slow-key");
+            assert_eq!(request.stream, Some(true));
+            let label = crate::models::content_to_text(&request.messages[0].content);
+            let text = match label.as_str() {
+                "hold" => "held-useful-token",
+                "next" => "next-useful-token",
+                _ => panic!("unexpected upstream dispatch: {label}"),
+            };
+            probe.dispatches.lock().push(label.clone());
+            let start = serde_json::json!({
+                "id":"chatcmpl-fixture", "object":"chat.completion.chunk",
+                "created":1, "model":"slow-model",
+                "choices":[{"index":0,"delta":{"role":"assistant","content":text},"finish_reason":null}]
+            });
+            let first = Ok(Bytes::from(format!("data: {start}\n\n")));
+            if label == "hold" {
+                let tail = HeldTail(probe.clone());
+                return Ok(Box::pin(stream::iter([first]).chain(
+                    stream::poll_fn(move |_| tail.poll()),
+                )));
+            }
+            Ok(Box::pin(stream::iter([
+                first,
+                Ok(Bytes::from_static(b"data: {\"id\":\"chatcmpl-fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"slow-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")),
+                Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+            ])))
         }
 
         async fn health_check(&self, _api_key: &str) -> GatewayResult<u64> {
@@ -369,8 +422,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn non_stream_request_honors_gateway_timeout() {
+    fn fixture(provider: SlowProvider, max_concurrent_requests: usize) -> (AppState, Arc<Config>) {
         let provider_config = ProviderConfig {
             provider_type: ProviderType::OpenaiCompatible,
             enabled: true,
@@ -398,7 +450,7 @@ mod tests {
                 request_timeout: 1,
                 sse_keepalive: 15,
                 max_request_body_bytes: 4 * 1024 * 1024,
-                max_concurrent_requests: 64,
+                max_concurrent_requests,
             },
             routing: RoutingConfig {
                 strategy: RoutingStrategy::LeastFailed,
@@ -429,7 +481,7 @@ mod tests {
         let providers = Arc::new(DashMap::new());
         providers.insert(
             "slow".into(),
-            Box::new(SlowProvider) as crate::providers::BoxedProvider,
+            Box::new(provider) as crate::providers::BoxedProvider,
         );
         let keyhub = Arc::new(KeyHub::new(config.routing.clone()));
         keyhub.register_provider("slow", config.providers["slow"].keys.clone());
@@ -498,9 +550,15 @@ let provider_gates = Arc::new(parking_lot::RwLock::new(std::collections::HashMap
                 crate::circuit_breaker::CircuitBreakerConfig::default(),
             )),
             hot_reloader: None,
-            request_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+            request_semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent_requests)),
             _sync_handle: Arc::new(ParkingMutex::new(None)),
         };
+        (state, config)
+    }
+
+    #[tokio::test]
+    async fn non_stream_request_honors_gateway_timeout() {
+        let (state, _) = fixture(SlowProvider::default(), 64);
         let request = ChatCompletionRequest {
             model: "slow".into(),
             messages: vec![ChatMessage {
@@ -531,5 +589,89 @@ let provider_gates = Arc::new(parking_lot::RwLock::new(std::collections::HashMap
             matches!(result, Err(GatewayError::Timeout(_))),
             "expected a gateway timeout, got {result:?}"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unpolled_responses_body_releases_owned_drain_and_admission() {
+        use crate::api::routes::{build_with_owned_drain, owned_drain::{Finish, Gate}};
+        use axum::{body::{Body, to_bytes}, extract::ConnectInfo, http::Request};
+        use std::{net::SocketAddr, sync::atomic::Ordering};
+        use tower::Service;
+
+        async fn dispatch(mut app: axum::Router, label: &str) -> axum::response::Response {
+            let body = serde_json::json!({
+                "model":"slow", "input":label, "stream":true, "store":false
+            });
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string())).unwrap();
+            req.extensions_mut().insert(ConnectInfo(
+                "127.0.0.1:49999".parse::<SocketAddr>().unwrap(),
+            ));
+            tokio::time::timeout(Duration::from_secs(3), async {
+                std::future::poll_fn(|cx|
+                    <axum::Router as Service<Request<Body>>>::poll_ready(&mut app, cx),
+                ).await.unwrap();
+                <axum::Router as Service<Request<Body>>>::call(&mut app, req).await.unwrap()
+            }).await.expect("fixture router did not return headers")
+        }
+
+        let probe = Arc::new(UnpolledProbe::default());
+        let (state, config) = fixture(SlowProvider { unpolled: Some(probe.clone()) }, 1);
+        let gate = Gate::new();
+        let app = build_with_owned_drain(state.clone(), &config, Some(gate.clone()));
+        let in_flight = || state.keyhub.snapshot()[0].1[0].in_flight.load(Ordering::Relaxed);
+
+        let held = dispatch(app.clone(), "hold").await;
+        assert_eq!(held.status(), axum::http::StatusCode::OK);
+        assert_eq!(held.headers()["content-type"], "text/event-stream");
+        assert_eq!(probe.dispatches.lock().join(","), "hold");
+        assert_eq!(state.request_semaphore.available_permits(), 0);
+        assert_eq!(in_flight(), 1);
+        assert_eq!(probe.tail_polls.load(Ordering::Relaxed), 0);
+        assert_eq!(probe.tail_drops.load(Ordering::Relaxed), 0);
+
+        // No other writer or background task exists. Cancel this probe before
+        // issuing the next read so a queued writer is not the blocking cause.
+        let mut write = Box::pin(state.config.runtime_write());
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        drop(write);
+
+        let blocked = dispatch(app, "blocked").await;
+        assert_eq!(blocked.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(to_bytes(blocked.into_body(), 1024).await.unwrap().as_ref(), b"Gateway busy");
+        assert_eq!(probe.dispatches.lock().join(","), "hold");
+        let now = Instant::now();
+        let epoch = gate.prepare(now, Duration::from_secs(10)).unwrap();
+        assert_eq!(gate.commit(epoch, now), Finish::Busy);
+
+        // Deliberately do not call into_body, poll_frame, or any reader on held.
+        drop(held);
+        assert_eq!(probe.tail_polls.load(Ordering::Relaxed), 0);
+        assert_eq!(probe.tail_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(probe.dispatches.lock().join(","), "hold");
+        assert_eq!(state.request_semaphore.available_permits(), 1);
+        assert_eq!(in_flight(), 0);
+        assert_eq!(gate.commit(epoch, now), Finish::Committed);
+        {
+            let _exclusive = tokio::time::timeout(Duration::from_secs(1), state.config.runtime_write())
+                .await.expect("unpolled response retained runtime read lease").unwrap();
+        }
+
+        // A committed gate intentionally rejects new work. Pair a fresh gate
+        // with the same runtime, KeyHub and semaphore for the recovery check.
+        let recovery_app = build_with_owned_drain(state.clone(), &config, Some(Gate::new()));
+        let next = dispatch(recovery_app, "next").await;
+        assert_eq!(next.status(), axum::http::StatusCode::OK);
+        let body = tokio::time::timeout(Duration::from_secs(3), to_bytes(next.into_body(), 32768))
+            .await.unwrap().unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("next-useful-token"));
+        assert_eq!(body.lines().filter(|l| *l == "event: response.completed").count(), 1);
+        assert!(!body.lines().any(|l| matches!(l,
+            "event: error" | "event: response.failed" | "event: response.incomplete")));
+        assert_eq!(probe.dispatches.lock().join(","), "hold,next");
     }
 }
