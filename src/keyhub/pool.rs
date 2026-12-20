@@ -927,8 +927,10 @@ impl KeyPool {
         if let Some(k) = keys.iter_mut().find(|k| k.key == key) {
             if Self::preserve_key_state(k, now, http_status) { return; }
             self.record_general_failure(k, http_status, now);
+        } else {
+            return;
         }
-        self.record_provider_failure(keys.len() as u64, now);
+        self.record_provider_failure(&keys, now);
     }
 
     /// F1（11-14 复盘）：登记一次「内容废」——HTTP 200 但正文不可用
@@ -973,8 +975,10 @@ impl KeyPool {
                     "Key entering cooldown due to consecutive content-waste (HTTP 200 unusable)"
                 );
             }
+        } else {
+            return;
         }
-        self.record_provider_failure(keys.len() as u64, now);
+        self.record_provider_failure(&keys, now);
     }
 
     /// Count a failed attempt against a key **without** benching it.
@@ -1022,8 +1026,10 @@ impl KeyPool {
                 reason = %reason,
                 "Key entering cooldown due to stream body failure"
             );
+        } else {
+            return;
         }
-        self.record_provider_failure(keys.len() as u64, now);
+        self.record_provider_failure(&keys, now);
     }
 
     /// Place a key into recovery cooldown after a failure from a real requested model.
@@ -1213,7 +1219,7 @@ impl KeyPool {
             // Provider-level failure tracking.
             // If aggregate failures across all keys exceed threshold,
             // enter provider cooldown.
-            self.record_provider_failure(keys.len() as u64, now);
+            self.record_provider_failure(&keys, now);
         }
     }
 
@@ -1296,21 +1302,36 @@ impl KeyPool {
         }
     }
 
-    fn record_provider_failure(&self, key_count: u64, now: u64) {
+    fn record_provider_failure(&self, keys: &[KeyState], now: u64) {
         let prev_fails = self.provider_fail_count.fetch_add(1, Ordering::Relaxed);
-        let threshold = key_count * self.routing.fail_threshold as u64;
-        if prev_fails + 1 >= threshold {
-            let cooldown_until = now + self.routing.provider_aggregate_cooldown_seconds;
-            self.provider_cooldown_until
-                .store(cooldown_until, Ordering::Relaxed);
-            tracing::warn!(
-                provider = %self.provider_name,
-                fail_count = prev_fails + 1,
-                threshold = threshold,
-                cooldown_s = self.routing.provider_aggregate_cooldown_seconds,
-                "Provider entering cooldown due to aggregate failures"
-            );
+        let threshold = keys.len() as u64 * self.routing.fail_threshold as u64;
+        if prev_fails + 1 < threshold {
+            return;
         }
+        // A raw count can all belong to one key, including repeated failures
+        // across that key's recovery windows. Do not stop a sibling without
+        // current independent transient-cooldown evidence. Keep the existing
+        // policy when there is only one active credential and no sibling to harm.
+        let mut active = keys.iter().filter(|key| key.effective_status() != KeyStatus::Disabled);
+        let Some(first) = active.next() else { return; };
+        if let Some(second) = active.next() {
+            let cooling = |key: &KeyState| {
+                key.status == KeyStatus::Cooldown && key.cooldown_until.is_some_and(|until| until > now)
+            };
+            if !cooling(first) || !cooling(second) || !active.all(cooling) {
+                return;
+            }
+        }
+        let cooldown_until = now + self.routing.provider_aggregate_cooldown_seconds;
+        self.provider_cooldown_until
+            .store(cooldown_until, Ordering::Relaxed);
+        tracing::warn!(
+            provider = %self.provider_name,
+            fail_count = prev_fails + 1,
+            threshold = threshold,
+            cooldown_s = self.routing.provider_aggregate_cooldown_seconds,
+            "Provider entering cooldown after all active keys cooled"
+        );
     }
 
     /// Get the number of available keys.
@@ -1661,6 +1682,98 @@ mod state_precedence_tests {
         assert_eq!(snapshot[0].quota_constraints.tpd.configured, Some(1000));
         assert!(pool.reserve_key_with_tokens("dummy", 21).is_none());
         assert!(pool.reserve_key_with_tokens("dummy", 20).is_some());
+    }
+}
+
+#[cfg(test)]
+mod provider_aggregate_scope_tests {
+    use super::*;
+
+    fn pool() -> KeyPool {
+        let pool = KeyPool::new("loopback", ["fake-a", "fake-b"].into_iter().map(|key| {
+            serde_yaml::from_str(&format!("value: {key}\ntier: free\n")).unwrap()
+        }).collect(), RoutingConfig {
+            fail_threshold: 3,
+            transient_key_cooldown_seconds: 3_600,
+            provider_aggregate_cooldown_seconds: 3_600,
+            ..RoutingConfig::default()
+        });
+        for key in pool.keys.write().iter_mut() { key.models.push("eligible".into()); }
+        pool
+    }
+
+    #[test]
+    fn two_cooldown_cycles_on_a_do_not_close_healthy_b() {
+        let pool = pool();
+        for round in 0..2 {
+            for _ in 0..3 {
+                pool.report_transient_failure("fake-a", 504);
+            }
+            assert_eq!(pool.snapshot()[0].status, KeyStatus::Cooldown);
+            if round == 0 {
+                // Expire A's local cooldown without sleeping. The same real
+                // reservation path used by the router performs its recovery.
+                pool.keys.write()[0].cooldown_until = Some(0);
+                drop(pool.reserve_key_guard("fake-a").expect("A's cooldown ended"));
+                assert_eq!(pool.snapshot()[0].status, KeyStatus::Available);
+            }
+        }
+        let keys = pool.snapshot();
+        assert_eq!(keys[1].status, KeyStatus::Available);
+        assert_eq!(keys[1].total_fail_count, 0);
+        assert_eq!(pool.provider_fail_count.load(Ordering::Relaxed), 6);
+        assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.reserve_key_with_provenance("fake-a", 0, Some("eligible")).err(),
+            Some(AdmissionDenial::KeyCooldown));
+        let lease = pool.reserve_key_with_provenance("fake-b", 0, Some("eligible"))
+            .expect("the innocent released free key is admitted");
+        pool.report_reserved_success("fake-b", Some(1), Some(1));
+        drop(lease);
+        assert_eq!(pool.snapshot()[1].success_count, 1);
+    }
+
+    #[test]
+    fn independently_cooling_a_and_b_still_allow_aggregate_protection() {
+        let pool = pool();
+        for key in ["fake-a", "fake-b"] {
+            for _ in 0..3 {
+                pool.report_transient_failure(key, 504);
+            }
+        }
+        assert!(pool.snapshot().iter().all(|k| k.status == KeyStatus::Cooldown));
+        assert!(pool.provider_cooldown_until.load(Ordering::Relaxed)
+            > chrono::Utc::now().timestamp() as u64);
+        assert_eq!(pool.reserve_key_with_provenance("fake-b", 0, Some("eligible")).err(),
+            Some(AdmissionDenial::ProviderCooldown));
+    }
+
+    #[test]
+    fn sole_active_key_keeps_existing_aggregate_policy() {
+        let mut pool = pool();
+        pool.keys.write().retain(|key| key.key == "fake-a");
+        pool.routing.quality_threshold = 5;
+        for _ in 0..3 {
+            pool.report_quality_failure("fake-a", "synthetic");
+        }
+        // On a single key the configured aggregate threshold can be reached
+        // before the separate quality threshold. Preserve that behavior.
+        assert_eq!(pool.snapshot()[0].status, KeyStatus::Available);
+        assert_eq!(pool.reserve_key_with_provenance("fake-a", 0, Some("eligible")).err(),
+            Some(AdmissionDenial::ProviderCooldown));
+    }
+
+    #[test]
+    fn late_error_from_a_removed_key_is_not_provider_evidence() {
+        let pool = pool();
+        pool.keys.write().retain(|key| key.key != "fake-a");
+        for _ in 0..3 {
+            pool.report_transient_failure("fake-a", 504);
+            pool.report_quality_failure("fake-a", "synthetic");
+            pool.force_transient_cooldown("fake-a", 504, "synthetic");
+        }
+        assert_eq!(pool.provider_fail_count.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), 0);
+        assert!(pool.reserve_key_guard("fake-b").is_some());
     }
 }
 
