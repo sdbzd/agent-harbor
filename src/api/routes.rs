@@ -292,6 +292,10 @@ pub fn build_with_owned_drain(state: AppState, config: &Config, gate: Option<Arc
         // 控制台「请求轨迹」页数据面(㉕)
         .route("/admin/metadata/attempts/recent", get(admin_metadata_request_traces))
         .route(
+            "/admin/metadata/request-traces/by-observation/{id}",
+            get(crate::api::admin::metadata::admin_metadata_observed_request_trace),
+        )
+        .route(
             "/admin/metadata/attempts/analyze",
             get(admin_metadata_attempts_analyze),
         )

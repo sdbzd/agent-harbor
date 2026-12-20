@@ -410,6 +410,14 @@ impl ModelMetaStore {
                 ON deployment_state(cooldown_until);
             ",
         )?;
+        let has_observation_id: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('request_attempts') WHERE name = 'observation_id')",
+            [], |row| row.get(0),
+        )?;
+        if !has_observation_id {
+            db.execute("ALTER TABLE request_attempts ADD COLUMN observation_id TEXT", [])?;
+        }
+        db.execute_batch("CREATE INDEX IF NOT EXISTS idx_request_attempts_observation ON request_attempts(observation_id, id) WHERE observation_id IS NOT NULL;")?;
         let _ = db.execute(
             "ALTER TABLE model_usage ADD COLUMN token_reported_requests INTEGER DEFAULT 0",
             [],
