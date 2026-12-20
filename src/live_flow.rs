@@ -55,6 +55,8 @@ struct Attempt {
     model: String,
     status: String,
     index: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upstream_response_status: Option<u16>,
 }
 #[derive(Clone)]
 struct Flow {
@@ -115,7 +117,11 @@ fn apply_observation(rows: &mut VecDeque<Flow>, event: Observation) {
         EventKind::Attempt(attempt) => {
             if let Some(a) = row.attempts.iter_mut().rev().find(|a|
                 a.index == attempt.index && a.provider == attempt.provider && a.model == attempt.model) {
-                if attempt.status != "waiting" { a.status = attempt.status; return; }
+                if attempt.status != "waiting" {
+                    a.status = attempt.status;
+                    a.upstream_response_status = attempt.upstream_response_status;
+                    return;
+                }
             }
             if row.attempts.len() == ATTEMPTS { row.attempts.pop_front(); }
             row.attempts.push_back(attempt);
@@ -269,9 +275,33 @@ fn mark_terminal(r: &mut Flow, status: &str) {
         }
     }
 }
+tokio::task_local! {
+    static HTTP_RESPONSE_STATUS: std::cell::Cell<Option<u16>>;
+}
+
+/// Scope response evidence to exactly one adapter invocation.
+pub(crate) async fn observe_http_error<F: Future>(fut: F) -> (F::Output, Option<u16>) {
+    HTTP_RESPONSE_STATUS.scope(std::cell::Cell::new(None), async {
+        let result = fut.await;
+        (result, HTTP_RESPONSE_STATUS.with(std::cell::Cell::get))
+    }).await
+}
+
+/// Call only on a received response (never on a synthesized error).
+pub(crate) fn received_http_error(status: u16) {
+    let _ = HTTP_RESPONSE_STATUS.try_with(|value| value.set(Some(status)));
+}
+
 pub fn attempt(provider: &str, model: &str, index: i64, status: &str) {
+    attempt_with_http_error(provider, model, index, status, None);
+}
+
+pub(crate) fn attempt_with_http_error(
+    provider: &str, model: &str, index: i64, status: &str, upstream_response_status: Option<u16>,
+) {
     let _ = CURRENT.try_with(|flow| observe(&flow.id, &flow.meter, EventKind::Attempt(Attempt {
         provider: bounded(provider), model: bounded(model), status: bounded(status), index,
+        upstream_response_status,
     })));
 }
 pub async fn snapshot() -> axum::Json<serde_json::Value> {
@@ -401,4 +431,20 @@ mod tests {
         assert!(snap["counters"]["cancelled"].as_u64().unwrap() >= 1);
         assert!(snap["counters"]["downstream_bytes"].as_u64().unwrap() >= 12);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn received_status_is_scoped_to_the_adapter_call() {
+    let (real, absent) = tokio::join!(
+        observe_http_error(async {
+            received_http_error(502);
+            tokio::task::yield_now().await;
+        }),
+        observe_http_error(async { tokio::task::yield_now().await; }),
+    );
+    assert_eq!(real.1, Some(502));
+    assert_eq!(absent.1, None);
+    assert_eq!(observe_http_error(async { received_http_error(429); }).await.1, Some(429));
+    assert_eq!(observe_http_error(async {}).await.1, None);
 }

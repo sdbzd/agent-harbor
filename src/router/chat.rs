@@ -398,7 +398,9 @@ impl crate::Router {
                 // looks exactly like success — so it is surfaced as an upstream failure and
                 // the request fails over instead.
                 in_flight_guard.mark_dispatched();
-                let response = match tokio::time::timeout_at(budget.deadline(), provider.chat(api_key, request.clone())).await {
+                let (response, observed_http_status) = match tokio::time::timeout_at(
+                    budget.deadline(), crate::live_flow::observe_http_error(provider.chat(api_key, request.clone())),
+                ).await {
                     Ok(result) => result,
                     Err(_) => {
                         crate::tinybrain::finish(&mut shadow_attempt, false);
@@ -477,7 +479,7 @@ impl crate::Router {
                     }
                     Err(error) => {
                         in_flight_guard.mark_if_rejected(&error);
-                        crate::live_flow::attempt(provider_name, &route.model, dispatch_id, error.category());
+                        crate::live_flow::attempt_with_http_error(provider_name, &route.model, dispatch_id, error.category(), observed_http_status);
                         // 非流式失败也落 attempt 账本：否则 429/404 等
                         // 首轮失败在 UI 的请求轨迹里完全不可见（用户只看到
                         // 成功请求，误以为失败没发生）。流式路径已在

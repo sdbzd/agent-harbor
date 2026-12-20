@@ -391,6 +391,7 @@ impl Provider for OpenAiCompatibleProvider {
         let (status, is_success, retry_after_seconds, body) =
             parse_json_body(resp, &self.name, "chat/completions").await?;
         if !is_success {
+            crate::live_flow::received_http_error(status);
             return Err(json_http_error(status, &body, retry_after_seconds));
         }
 
@@ -427,6 +428,7 @@ impl Provider for OpenAiCompatibleProvider {
             let status = resp.status().as_u16();
             let retry_after_seconds = retry_after_seconds(resp.headers());
             let body = resp.text().await.unwrap_or_default();
+            crate::live_flow::received_http_error(status);
             return Err(GatewayError::http_error(status, body, retry_after_seconds));
         }
 

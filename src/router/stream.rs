@@ -153,8 +153,8 @@ pub(super) async fn open_failover_stream(
             stage = "attempt_start", route = "standard", stream = true, "Dispatch upstream stream");
         crate::live_flow::attempt(&candidate.provider_name, &candidate.model, candidate.attempt_index, "waiting");
         in_flight_guard.mark_dispatched();
-        let result = match tokio::time::timeout_at(candidate_deadline,
-            provider.chat_stream(&candidate.api_key, attempt_request)).await {
+        let (result, observed_http_status) = match tokio::time::timeout_at(candidate_deadline,
+            crate::live_flow::observe_http_error(provider.chat_stream(&candidate.api_key, attempt_request))).await {
             Ok(result) => result,
             Err(_) if tokio::time::Instant::now() >= budget.deadline() => {
                 crate::tinybrain::finish(&mut shadow_attempt, false);
@@ -167,7 +167,7 @@ pub(super) async fn open_failover_stream(
                 record_attempt_failure(model_meta, request_id, candidate, &error);
                 return OpenedStream::Failed(error);
             }
-            Err(_) => Err(GatewayError::Timeout("upstream stream open timed out".into())),
+            Err(_) => (Err(GatewayError::Timeout("upstream stream open timed out".into())), None),
         };
 
         let headers_elapsed = attempt_started.elapsed();
@@ -193,7 +193,7 @@ pub(super) async fn open_failover_stream(
                 // 连接失败这类错误在 UI 的请求轨迹里完全不可见（用户只看到
                 // 成功请求，误以为「失败没发生」）。流中途失败走
                 // record_stream_failure，这里补首块前失败，二者不重复。
-                crate::live_flow::attempt(&candidate.provider_name, &candidate.model, candidate.attempt_index, error.category());
+                crate::live_flow::attempt_with_http_error(&candidate.provider_name, &candidate.model, candidate.attempt_index, error.category(), observed_http_status);
                 record_attempt_failure(model_meta, request_id, candidate, &error);
                 // Connection attempt failed.
                 let error_kind = classify_error(
