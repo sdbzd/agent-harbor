@@ -14,6 +14,7 @@ import zipfile
 from verify_db_templates import inspect
 
 ROOT = Path(__file__).resolve().parents[1]
+OWNED_DRAIN_TEST_VERSION = "0.3.2-test.5"
 EXPECTED_CONFIG_SHA256 = "4009a1f922adc5ad25f6ed66269de6f90875e1525e933a4708fb1b35688550f6"
 ALLOWED = (
     "free-agent-gateway.exe",
@@ -36,7 +37,7 @@ def exact_version():
     with (ROOT / "Cargo.lock").open("rb") as file:
         locked = tomllib.load(file)["package"]
     version = manifest["version"]
-    require(re.fullmatch(r"0\.3\.0-test\.[1-9][0-9]*", version), f"not a Core test version: {version}")
+    require(version == OWNED_DRAIN_TEST_VERSION or re.fullmatch(r"0\.3\.0-test\.[1-9][0-9]*", version), f"not a Core test version: {version}")
     require([p["version"] for p in locked if p["name"] == manifest["name"]] == [version], "manifest/lock discrepancy")
     return version
 
@@ -71,6 +72,10 @@ def main(exe, out):
     version = exact_version()
     require(exe.name == ALLOWED[0], "unexpected executable name")
     require_x64_pe(exe)
+    commit, tree = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], cwd=ROOT, text=True).splitlines()
+    if version == OWNED_DRAIN_TEST_VERSION:
+        require(re.fullmatch(r"[0-9a-f]{40}", commit) and os.environ.get("HARBOR_CORE_STAGE_SOURCE") == commit,
+                "Core Test.5 packaging requires the validated exact checkout")
     tag = f"v{version}"  # proposed artifact label, not a repository tag
     prefix = f"agent-harbor-{tag}-windows-x64-portable"
     out.mkdir(parents=True, exist_ok=False)
@@ -101,6 +106,11 @@ def main(exe, out):
             inspect(expanded / name)
         found = subprocess.check_output([str(expanded / ALLOWED[0]), "--version"], cwd=d, text=True, timeout=15).strip()
         require(re.fullmatch(rf"Agent Harbor {re.escape(version)} \([^)]+\)", found), f"staged binary version mismatch: {found}")
+        if version == OWNED_DRAIN_TEST_VERSION:
+            require(found == f"Agent Harbor {version} ({commit})", "Core Test.5 executable source does not match checkout")
+            protocol = subprocess.check_output([str(expanded / ALLOWED[0]), "--owned-drain-version"],
+                                               cwd=d, text=True, timeout=15).strip()
+            require(protocol == "1", "Core Test.5 executable does not support owned drain v1")
         # Only loopback placeholder values are passed to config validation;
         # no real Key or runtime state is read or placed in the ZIP.
         env = {k:v for k,v in os.environ.items() if k.upper() in {"PATH","SYSTEMROOT","WINDIR","TEMP","TMP","COMSPEC"}}
@@ -108,7 +118,6 @@ def main(exe, out):
                    HARBOR_OFFLINE_PUBLIC_CATALOG="1")
         subprocess.run([str(expanded / ALLOWED[0]), "--check-config", str(expanded / "examples/config.local.yaml")],
                        cwd=d, env=env, check=True, timeout=15)
-    commit, tree = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], cwd=ROOT, text=True).splitlines()
     checksum = digest(archive)
     (out / "SHA256SUMS.txt").write_text(f"{checksum}  {archive.name}\n", encoding="ascii")
     (out / "artifact.json").write_text(json.dumps({"version":version,"label":tag,"built_commit":commit,

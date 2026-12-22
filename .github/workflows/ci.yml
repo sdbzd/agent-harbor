@@ -26,20 +26,62 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 42 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' && '3' || '1' }}
+      - name: Bind the validated Windows Core tree to the Test.5 staging identity
+        if: runner.os == 'Windows' && github.event_name == 'pull_request' && github.event.pull_request.number == 42 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218'
+        shell: pwsh
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $head = (git rev-parse --verify "${env:EXPECTED_HEAD}^{commit}").Trim()
+          if ($head -cne $env:EXPECTED_HEAD) { throw 'Candidate source is not the exact PR head' }
+          $validated = 'c6016186c703a9270e44b04f61d96c67b0997f48'
+          $parent = (git rev-parse "${head}^").Trim()
+          if ($parent -ceq $validated) {
+            $changed = @(git diff --name-only $validated $head)
+            $expectedBlobs = @{
+              'Cargo.lock' = 'a31ec4df3e3747b342c6779d87efc64b2bb356f6'
+              'Cargo.toml' = 'cea71a4f121ded3122fbdaf7e0d106debf211d40'
+              'scripts/pack_test_windows.py' = 'ea68d4ea2fc6c34c20ec804776a8d6d26ce26ac2'
+            }
+            $expectedPaths = @('.github/workflows/ci.yml') + @($expectedBlobs.Keys)
+            $matches = $changed.Count -eq $expectedPaths.Count -and !(Compare-Object $changed $expectedPaths -CaseSensitive)
+            if ($matches) {
+              foreach ($item in $expectedBlobs.GetEnumerator()) {
+                $actual = (git rev-parse "$($head):$($item.Key)").Trim()
+                if ($actual -cne $item.Value) { $matches = $false; break }
+              }
+            }
+            if ($matches) {
+              git checkout --detach $head
+              if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $head) { throw 'Cannot check out the audited PR head' }
+              "HARBOR_CORE_STAGE_SOURCE=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
+              "HARBOR_BUILD_ID=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
+              'Exact identity-only child. Full Windows parent CI: https://github.com/sdbzd/agent-harbor/actions/runs/50938466459' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+            } else {
+              Write-Host 'Not the audited identity-only child; use normal full Windows CI without paired staging.'
+            }
+          }
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check --locked --all-targets
-      - run: cargo test --locked --all-targets
+      - if: env.HARBOR_CORE_STAGE_SOURCE == ''
+        run: cargo check --locked --all-targets
+      - if: env.HARBOR_CORE_STAGE_SOURCE == ''
+        run: cargo test --locked --all-targets
       - id: release_build
         run: cargo build --locked --release
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Verify checked-in database templates against current migrations
+        if: env.HARBOR_CORE_STAGE_SOURCE == ''
         shell: bash
         run: |
           cargo run --locked --example init_databases -- "$RUNNER_TEMP/ci-empty-gateway-db"
           python scripts/verify_db_templates.py "$RUNNER_TEMP/ci-empty-gateway-db"
       - name: Independent runtime smoke suites
+        if: env.HARBOR_CORE_STAGE_SOURCE == ''
         shell: bash
         env:
           HARBOR_OFFLINE_PUBLIC_CATALOG: '1'
@@ -58,6 +100,7 @@ jobs:
           done
           exit "$failed"
       - name: Distinguish upstream cooldown from local admission in SSE
+        if: env.HARBOR_CORE_STAGE_SOURCE == ''
         shell: bash
         run: |
           exe=target/release/free-agent-gateway
@@ -73,10 +116,30 @@ jobs:
           name: harbor-core-v0.3.0-test.20261211143028-windows-portable
           path: ${{ runner.temp }}/harbor-portable-test/
           if-no-files-found: error
+      - name: Smoke exact Windows Core Test.5 release executable
+        if: runner.os == 'Windows' && env.HARBOR_CORE_STAGE_SOURCE != ''
+        shell: bash
+        env:
+          HARBOR_OFFLINE_PUBLIC_CATALOG: '1'
+          HTTP_PROXY: http://127.0.0.1:1
+          HTTPS_PROXY: http://127.0.0.1:1
+          ALL_PROXY: http://127.0.0.1:1
+          NO_PROXY: 127.0.0.1,localhost
+        run: python scripts/smoke.py target/release/free-agent-gateway.exe
+      - name: Stage exact Windows Core Test.5 without publishing
+        if: runner.os == 'Windows' && env.HARBOR_CORE_STAGE_SOURCE != ''
+        shell: bash
+        run: python scripts/pack_test_windows.py target/release/free-agent-gateway.exe "$RUNNER_TEMP/harbor-core-test5"
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows' && env.HARBOR_CORE_STAGE_SOURCE != ''
+        with:
+          name: harbor-core-v0.3.2-test.5-windows-x64-staging
+          path: ${{ runner.temp }}/harbor-core-test5/
+          if-no-files-found: error
       # A successful compilation is useful for manual testing even when smoke fails.
       # The workflow still fails on any validation error; this is not a release.
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && steps.release_build.outcome == 'success' }}
+        if: ${{ !cancelled() && env.HARBOR_CORE_STAGE_SOURCE == '' && steps.release_build.outcome == 'success' }}
         with:
           name: gateway-test-${{ matrix.os }}-${{ github.sha }}
           path: |
