@@ -205,7 +205,7 @@ pub(super) async fn open_failover_stream(
                     provider_cb.record_failure_with_retry_after(error_kind, error.retry_after_seconds());
                 }
                 if error_kind.penalizes_key() {
-                    key_cb.record_key_failure(error_kind, &error, true);
+                    key_cb.record_key_failure(error_kind, &error, true, &candidate.provider_name, &candidate.api_key);
                 }
 
                 if error_kind.penalizes_key() {

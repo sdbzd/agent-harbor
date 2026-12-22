@@ -36,7 +36,7 @@ pub(crate) fn record_stream_failure(
     if error_kind.penalizes_key() {
         cb_registry
             .get_or_create(key_cb_key)
-            .record_key_failure(error_kind, error, honor_retry_after);
+            .record_key_failure(error_kind, error, honor_retry_after, provider_name, api_key);
 
         // Feed key state machine (per-key 429/auth handling, cooldowns).
         keyhub.report_gateway_error(provider_name, api_key, error);

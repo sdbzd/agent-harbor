@@ -536,7 +536,7 @@ impl crate::Router {
                             circuit_breaker.record_failure_with_retry_after(error_kind, error.retry_after_seconds());
                         }
                         if error_kind.penalizes_key() {
-                            key_circuit_breaker.record_key_failure(error_kind, &error, true);
+                            key_circuit_breaker.record_key_failure(error_kind, &error, true, provider_name, api_key);
                         }
 
                         // A failure the provider owns (5xx, timeout, connection) must not

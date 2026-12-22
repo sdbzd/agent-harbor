@@ -10,8 +10,15 @@ pub async fn admin_provider_key_restore(
     State(state): State<AppState>,
     Path((provider_name, key_id)): Path<(String, String)>,
 ) -> Json<serde_json::Value> {
+    let auth_restore = state.circuit_breaker_registry.begin_key_auth_restore(&provider_name, &key_id);
     match state.keyhub.restore_key(&provider_name, &key_id) {
         Ok(key) => {
+            // The explicit restore permits only this credential's stale
+            // authentication-only gates to be cleared. An operator/YAML stop
+            // remains stronger, as do newer or non-authentication circuits.
+            let auth_circuit_resets = if key.status == crate::models::KeyStatus::Available {
+                auth_restore.complete()
+            } else { 0 };
             let _ = state.sse_tx.send(
                 json!({
                     "type": "key_restore",
@@ -29,6 +36,7 @@ pub async fn admin_provider_key_restore(
                 "success": true,
                 "provider": provider_name,
                 "key_id": key_id,
+                "auth_circuit_resets": auth_circuit_resets,
                 "key": {
                     "key_id": key.key_id,
                     "key": key.masked_key(),
