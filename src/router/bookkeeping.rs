@@ -17,6 +17,7 @@ pub(crate) fn record_stream_failure(
     request_id: &str,
     error: &GatewayError,
     honor_retry_after: bool,
+    reported_usage: (Option<u32>, Option<u32>),
 ) {
     if error.is_client_disconnect() { return; }
     let error_kind = classify_error(
@@ -45,11 +46,12 @@ pub(crate) fn record_stream_failure(
     // Provider/model learning is only meaningful for failures they own.
     if error_kind.failure_scope() != FailureScope::None {
         if let Some(meta) = model_meta {
-            meta.learn_from_failure(
+            meta.learn_from_failure_with_reported_usage(
                 provider_name,
                 model,
                 &error.to_string(),
                 error.http_status(),
+                reported_usage,
             );
         }
 

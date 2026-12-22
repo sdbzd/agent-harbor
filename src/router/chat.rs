@@ -1057,7 +1057,7 @@ impl crate::Router {
                                     &cb_registry, &keyhub, &model_meta, &route_learning,
                                     &disabled_models, &provider_cb_key, &key_cb_key,
                                     &provider_name, &api_key, &route_model, &request_id,
-                                    &error, true,
+                                    &error, true, last_usage,
                                 );
                                 // The stream is already committed; never splice another model into it.
 

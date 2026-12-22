@@ -41,6 +41,25 @@ impl ModelMetaStore {
         token_sources: impl Into<TokenSources>,
         latency_ms: i64,
     ) -> GatewayResult<()> {
+        self.record_usage_with_speed_exclusion(provider, model_id, success, prompt_tokens,
+            completion_tokens, token_sources, latency_ms, false)
+    }
+
+    /// Only the newly observed completion usage of an unmeasured failed
+    /// stream is excluded from legacy throughput. Its quota/usage counters
+    /// and failure request count are still recorded normally.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_usage_with_speed_exclusion(
+        &self,
+        provider: &str,
+        model_id: &str,
+        success: bool,
+        prompt_tokens: Option<i64>,
+        completion_tokens: Option<i64>,
+        token_sources: impl Into<TokenSources>,
+        latency_ms: i64,
+        exclude_unmeasured_failure_completion: bool,
+    ) -> GatewayResult<()> {
         let (now, date, hour) = usage_bucket_keys(chrono::Local::now().fixed_offset());
         let prompt_tokens = prompt_tokens.unwrap_or(0).max(0);
         let completion_tokens = completion_tokens.unwrap_or(0).max(0);
@@ -52,6 +71,10 @@ impl ModelMetaStore {
         let estimated_completion_tokens = if completion_reported { 0 } else { completion_tokens };
         let success_inc = if success { 1 } else { 0 };
         let error_inc = if success { 0 } else { 1 };
+        let unmeasured_failure_completion_tokens =
+            if exclude_unmeasured_failure_completion && !success && latency_ms == 0 && completion_reported {
+                completion_tokens
+            } else { 0 };
 
         let provider = provider.to_owned();
         let model_id = model_id.to_owned();
@@ -62,8 +85,8 @@ impl ModelMetaStore {
                 completion_tokens, reported_prompt_tokens, reported_completion_tokens,
                 estimated_prompt_tokens, estimated_completion_tokens,
                 token_reported_requests, success_count, error_count, last_used_at,
-                total_latency_ms)
-            VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                total_latency_ms, unmeasured_failure_completion_tokens)
+            VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
             ON CONFLICT(provider, model_id, date) DO UPDATE SET
                 request_count     = request_count + 1,
                 prompt_tokens     = prompt_tokens + COALESCE(?4, 0),
@@ -76,7 +99,8 @@ impl ModelMetaStore {
                 success_count     = success_count + ?11,
                 error_count       = error_count + ?12,
                 last_used_at      = ?13,
-                total_latency_ms  = total_latency_ms + ?14",
+                total_latency_ms  = total_latency_ms + ?14,
+                unmeasured_failure_completion_tokens = unmeasured_failure_completion_tokens + ?15",
         )?;
 
         stmt.execute(params![
@@ -94,6 +118,7 @@ impl ModelMetaStore {
             error_inc,
             now,
             latency_ms,
+            unmeasured_failure_completion_tokens,
         ])?;
 
         let mut stmt = db.prepare_cached(
@@ -840,6 +865,9 @@ impl ModelMetaStore {
     /// `model_usage` 是请求级：`/v1` 走 `record_model_usage`（成功）+
     /// `learn_from_failure`（失败），`/auto` 走 `record_model_usage`（成功）+
     /// `record_usage_failure`（失败，含质量闸门拒稿）。
+    /// Keep legacy speed semantics: newly recorded failed-stream reported
+    /// completion tokens have no measured latency in this ledger and must
+    /// not improve its throughput score. Usage reports retain the full total.
     pub fn get_model_performance_summary(
         &self,
         days: i64,
@@ -854,7 +882,8 @@ impl ModelMetaStore {
         let mut stmt = db.prepare_cached(
             "SELECT provider, model_id,
                     SUM(request_count), SUM(success_count),
-                    SUM(total_latency_ms), SUM(completion_tokens)
+                    SUM(total_latency_ms),
+                    SUM(completion_tokens - unmeasured_failure_completion_tokens)
              FROM model_usage
              WHERE date >= ?1
              GROUP BY provider, model_id

@@ -664,13 +664,14 @@ pub async fn chat_stream(
             // A complete upstream usage pair can settle the reservation.
             // Without it, keep the existing uncertain hold (do not charge
             // observed estimates on top of the same reservation).
-            if precommit_usage.0.is_some() && precommit_usage.1.is_some() {
+            let settled_usage = if precommit_usage.0.is_some() && precommit_usage.1.is_some() {
                 state.keyhub.add_stream_token_usage(&selection.provider, &selection.api_key,
                     precommit_usage.0, precommit_usage.1);
                 in_flight_guard.mark_accounted();
-            }
+                precommit_usage
+            } else { (None, None) };
             state.scoring.adaptive_learning.observe_error(&selection.provider, &selection.model, &profile, &error);
-            report_stream_failure(state, &selection, &request_id, &error);
+            report_stream_failure(state, &selection, &request_id, &error, settled_usage);
             record_request_attempt(
                 &state.model_meta, &request_id, dispatch_id,
                 &selection.provider, &selection.model, &selection.api_key,
@@ -720,7 +721,7 @@ pub async fn chat_stream(
                     "upstream closed stream without data".into(),
                 );
                 state.scoring.adaptive_learning.observe_error(&selection.provider, &selection.model, &profile, &error);
-            report_stream_failure(state, &selection, &request_id, &error);
+            report_stream_failure(state, &selection, &request_id, &error, (None, None));
             record_request_attempt(
                 &state.model_meta, &request_id, dispatch_id,
                 &selection.provider, &selection.model, &selection.api_key,
@@ -891,6 +892,7 @@ pub async fn chat_stream(
                             &error,
                             outcome_state.config.load().routing.retry.as_ref()
                                 .map(|r| r.honor_retry_after).unwrap_or(true),
+                            last_usage,
                         );
 
                         yield Err(error);
@@ -916,6 +918,7 @@ pub(super) fn report_stream_failure(
     selection: &AdaptiveSelection,
     request_id: &str,
     error: &GatewayError,
+    reported_usage: (Option<u32>, Option<u32>),
 ) {
     crate::router::chat::record_stream_failure(
         &state.circuit_breaker_registry,
@@ -932,5 +935,6 @@ pub(super) fn report_stream_failure(
         error,
         state.config.load().routing.retry.as_ref()
             .map(|r| r.honor_retry_after).unwrap_or(true),
+        reported_usage,
     );
 }
