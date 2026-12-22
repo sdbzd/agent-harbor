@@ -107,6 +107,24 @@ fn meaningful(value: &Value) -> bool {
     })
 }
 
+// A compatible provider may put an SSE error in a choice, or terminate
+// with finish_reason "error", while the transport itself succeeded (HTTP 200).
+// Treat explicitly recognizable nested errors like the existing top-level
+// error envelope. Do not infer a real upstream HTTP code from this body.
+fn has_upstream_error_payload(value: &Value) -> bool {
+    value.get("error").is_some_and(|error| !error.is_null())
+        || value.get("choices").and_then(Value::as_array).is_some_and(|choices| {
+            choices.iter().any(|choice| {
+                choice.get("finish_reason").and_then(Value::as_str) == Some("error")
+                    || choice.get("error").is_some_and(|error| match error {
+                        Value::Object(fields) => !fields.is_empty(),
+                        Value::String(message) => !message.trim().is_empty(),
+                        _ => false,
+                    })
+            })
+        })
+}
+
 /// A clean EOF after explicit finish reasons for all requested choices is also
 /// a valid completion, even when an OpenAI-compatible upstream omits [DONE].
 /// No terminal event is synthesized for a transport error or ambiguous EOF.
@@ -358,7 +376,7 @@ pub(crate) fn normalize_observed(
                     Ok(value) => value,
                     Err(_) => { yield Err(protocol_error("malformed JSON event")); return; }
                 };
-                if value.get("error").is_some_and(|v| !v.is_null()) {
+                if has_upstream_error_payload(&value) {
                     yield Err(protocol_error("upstream error payload"));
                     return;
                 }
@@ -477,9 +495,85 @@ mod tests {
         assert!(meaningful(&serde_json::json!({"choices":[{"delta":{},"finish_reason":"content_filter"}]})));
     }
 
+
+    #[test]
+    fn recognizes_explicit_nested_sse_errors_without_inventing_http_status() {
+        for value in [
+            serde_json::json!({"error":{"code":429,"message":"temporary"}}),
+            serde_json::json!({"error":false}), // existing top-level semantics
+            serde_json::json!({"choices":[{"error":{"code":429,"message":"temporary"}}]}),
+            serde_json::json!({"choices":[{"error":"upstream failed"}]}),
+            serde_json::json!({"choices":[{"finish_reason":"error"}]}),
+            serde_json::json!({"choices":[{"delta":{"content":"hi"}},{"error":{"message":"failed"}}]}),
+        ] {
+            assert!(has_upstream_error_payload(&value), "{value}");
+        }
+    }
+
+    #[test]
+    fn nested_error_placeholders_and_unrecognized_extensions_keep_prior_behavior() {
+        for value in [
+            serde_json::json!({"error":null,"choices":[{"error":null,"finish_reason":"stop"}]}),
+            serde_json::json!({"choices":[{"error":false,"finish_reason":"content_filter"}]}),
+            serde_json::json!({"choices":[{"error":{},"finish_reason":"length"}]}),
+            serde_json::json!({"choices":[{"error":"","finish_reason":"tool_calls"}]}),
+            serde_json::json!({"choices":[{"error":" ","finish_reason":"function_call"}]}),
+            serde_json::json!({"choices":[{"error":[],"finish_reason":"vendor_extension"}]}),
+            serde_json::json!({"choices":[{"vendor_error":{"code":429},"finish_reason":"Error"}]}),
+            serde_json::json!({"choices":[{"delta":{"content":"error","error":{"message":"extension"}}}]}),
+        ] {
+            assert!(!has_upstream_error_payload(&value), "{value}");
+        }
+    }
+
     fn source(parts: Vec<Bytes>) -> StreamResponse {
         Box::pin(futures::stream::iter(parts.into_iter().map(Ok)))
     }
+    #[tokio::test]
+    async fn nested_error_or_error_finish_before_output_never_commits() {
+        let role = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n";
+        for error_frame in [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"unusable\"},\"error\":{\"code\":429,\"message\":\"temporary\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"error\"}]}\n\n",
+        ] {
+            let input = source(vec![Bytes::from(format!("{role}{error_frame}data: [DONE]\n\n"))]);
+            let output: Vec<_> = normalize(input).collect().await;
+            assert_eq!(output.len(), 1, "{error_frame}");
+            let error = output[0].as_ref().unwrap_err();
+            assert!(matches!(error, GatewayError::UpstreamError(_)));
+            assert_eq!(error.retry_after_seconds(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_error_or_error_finish_after_output_is_failure_without_done() {
+        let first = "data: {\"choices\":[{\"delta\":{\"content\":\"earlier\"}}]}\n\n";
+        for error_frame in [
+            "data: {\"choices\":[{\"delta\":{},\"error\":{\"code\":429,\"message\":\"temporary\"},\"finish_reason\":\"error\"}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"error\"}]}\n\n",
+        ] {
+            let input = source(vec![Bytes::from(format!("{first}{error_frame}data: [DONE]\n\n"))]);
+            let output: Vec<_> = normalize(input).collect().await;
+            assert_eq!(output.len(), 2, "{error_frame}");
+            assert!(std::str::from_utf8(output[0].as_ref().unwrap()).unwrap().contains("earlier"));
+            assert!(output[1].is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn nonerror_finish_and_nested_error_placeholders_remain_compatible() {
+        let first = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"error\":null}]}\n\n";
+        for finish in ["stop", "content_filter", "vendor_extension", "Error"] {
+            let final_frame = serde_json::json!({"choices":[{"delta":{},"error":false,
+                "vendor_error":{"code":429},"finish_reason":finish}]});
+            let input = source(vec![Bytes::from(format!("{first}data: {final_frame}\n\ndata: [DONE]\n\n"))]);
+            let output: Vec<_> = normalize(input).collect().await;
+            assert_eq!(output.len(), 3, "{finish}");
+            assert!(output.iter().all(Result::is_ok));
+            assert_eq!(output.last().unwrap().as_ref().unwrap().as_ref(), b"data: [DONE]\n\n");
+        }
+    }
+
     #[tokio::test]
     async fn empty_tool_placeholder_then_error_or_eof_is_not_committed() {
         let role = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n";
