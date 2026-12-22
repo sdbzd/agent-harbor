@@ -61,13 +61,40 @@ impl Decoder {
     }
 }
 
+// Only the strictly recognized empty tool placeholders can stay buffered.
+// Retain the prior commit boundary for IDs/types, nonempty function fragments,
+// custom calls and unknown extensions: they may carry meaningful tool state.
+fn empty_function_placeholder(value: &Value) -> bool {
+    value.as_object().is_some_and(|fields| fields.iter().all(|(key, value)| {
+        matches!(key.as_str(), "name" | "arguments")
+            && (value.is_null() || value.as_str().is_some_and(str::is_empty))
+    }))
+}
+
+fn empty_tool_placeholder(value: &Value) -> bool {
+    value.as_object().is_some_and(|fields| fields.iter().all(|(key, value)| {
+        match key.as_str() {
+            "index" => value.as_u64().is_some(),
+            "function" => value.is_null() || empty_function_placeholder(value),
+            _ => false,
+        }
+    }))
+}
+
 fn meaningful(value: &Value) -> bool {
     value.get("choices").and_then(Value::as_array).is_some_and(|choices| {
         choices.iter().any(|choice| {
             choice.get("finish_reason").is_some_and(|v| !v.is_null()) ||
             choice.get("delta").and_then(Value::as_object).is_some_and(|delta| {
                 delta.iter().any(|(key, value)| {
-                    key != "role" && match value {
+                    if key == "role"
+                        || (key == "function_call" && empty_function_placeholder(value))
+                        || (key == "tool_calls" && value.as_array()
+                            .is_some_and(|calls| calls.iter().all(empty_tool_placeholder)))
+                    {
+                        return false;
+                    }
+                    match value {
                         Value::Null => false,
                         Value::String(s) => !s.is_empty(),
                         Value::Array(a) => !a.is_empty(),
@@ -409,9 +436,97 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn empty_tool_placeholders_are_not_meaningful_events() {
+        for delta in [
+            serde_json::json!({"tool_calls":[{"index":0}]}),
+            serde_json::json!({"tool_calls":[{"index":0,"function":{"arguments":""}}]}),
+            serde_json::json!({"tool_calls":[{"index":0,"function":{"name":null,"arguments":""}},{"index":1}]}),
+            serde_json::json!({"function_call":{"name":"","arguments":""}}),
+            serde_json::json!({"function_call":{"arguments":null}}),
+        ] {
+            let event = serde_json::json!({"choices":[{"delta":delta,"finish_reason":null}]});
+            assert!(!meaningful(&event), "{event}");
+        }
+    }
+
+    #[test]
+    fn real_or_unrecognized_tool_fragments_keep_the_commit_boundary() {
+        for delta in [
+            serde_json::json!({"tool_calls":[{"index":0,"id":"call_1","function":{"arguments":""}}]}),
+            serde_json::json!({"tool_calls":[{"index":0,"type":"function"}]}),
+            serde_json::json!({"tool_calls":[{"index":0,"function":{"name":"lookup","arguments":""}}]}),
+            serde_json::json!({"tool_calls":[{"index":0,"function":{"arguments":"{"}}]}),
+            serde_json::json!({"tool_calls":[{"index":0,"custom":{"input":"x"}}]}),
+            serde_json::json!({"tool_calls":[{"index":0},{"index":1,"function":{"arguments":"{}"}}]}),
+            serde_json::json!({"tool_calls":[{"index":0,"extension":null}]}),
+            serde_json::json!({"tool_calls":[{"index":0,"function":{"vendor_field":""}}]}),
+            serde_json::json!({"function_call":{"name":"lookup","arguments":""}}),
+            serde_json::json!({"function_call":{"arguments":"{"}}),
+            serde_json::json!({"function_call":{"vendor_field":null}}),
+            serde_json::json!({"content":"hello"}),
+            serde_json::json!({"refusal":"no"}),
+            serde_json::json!({"reasoning_content":"think"}),
+            serde_json::json!({"audio":{"id":"audio_1"}}),
+            serde_json::json!({"provider_extension":{"x":null}}),
+        ] {
+            let event = serde_json::json!({"choices":[{"delta":delta,"finish_reason":null}]});
+            assert!(meaningful(&event), "{event}");
+        }
+        assert!(meaningful(&serde_json::json!({"choices":[{"delta":{},"finish_reason":"content_filter"}]})));
+    }
+
     fn source(parts: Vec<Bytes>) -> StreamResponse {
         Box::pin(futures::stream::iter(parts.into_iter().map(Ok)))
     }
+    #[tokio::test]
+    async fn empty_tool_placeholder_then_error_or_eof_is_not_committed() {
+        let role = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n";
+        for placeholder in [
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"function_call\":{\"name\":\"\",\"arguments\":\"\"}}}]}\n\n",
+        ] {
+            for suffix in ["", "data: {\"error\":{\"message\":\"bad\"}}\n\n", "data: [DONE]\n\n"] {
+                let input = source(vec![Bytes::from(format!("{role}{placeholder}{suffix}"))]);
+                let output: Vec<_> = normalize(input).collect().await;
+                assert_eq!(output.len(), 1, "{placeholder}{suffix}");
+                assert!(output[0].is_err(), "{placeholder}{suffix}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_split_tool_metadata_and_arguments_are_preserved() {
+        let events = [
+            serde_json::json!({"choices":[{"delta":{"role":"assistant"}}]}),
+            serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":""}}]}}]}),
+            serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"arguments":""}}]}}]}),
+            serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"lookup","arguments":"{\"x\":"}}]}}]}),
+            serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}}]}),
+            serde_json::json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ];
+        let mut input = events.iter().map(|event| Bytes::from(format!("data: {event}\n\n"))).collect::<Vec<_>>();
+        input.push(Bytes::from_static(b"data: [DONE]\n\n"));
+        let output: Vec<_> = normalize(source(input)).collect().await;
+        assert_eq!(output.len(), events.len() + 1);
+        for (event, frame) in events.iter().zip(&output) {
+            let text = std::str::from_utf8(frame.as_ref().unwrap()).unwrap();
+            let decoded: Value = serde_json::from_str(text.strip_prefix("data: ").unwrap().trim()).unwrap();
+            assert_eq!(&decoded, event);
+        }
+        assert_eq!(output.last().unwrap().as_ref().unwrap().as_ref(), b"data: [DONE]\n\n");
+    }
+
+    #[tokio::test]
+    async fn actual_tool_fragment_then_error_still_commits_without_replay() {
+        let input = Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\"}}]}}]}\n\ndata: {\"error\":{\"message\":\"bad\"}}\n\n");
+        let output: Vec<_> = normalize(source(vec![input])).collect().await;
+        assert_eq!(output.len(), 2);
+        assert!(output[0].is_ok());
+        assert!(output[1].is_err());
+    }
+
     #[tokio::test]
     async fn clean_eof_requires_every_requested_choice_index() {
         let first = "data: {\"choices\":[{\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
