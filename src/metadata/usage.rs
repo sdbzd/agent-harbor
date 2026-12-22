@@ -3,6 +3,26 @@ use rusqlite::params;
 use crate::error::GatewayResult;
 use super::*;
 
+/// Provenance of each counter; an explicitly reported zero is still reported.
+#[derive(Clone, Copy, Debug)]
+pub struct TokenSources {
+    pub prompt_reported: bool,
+    pub completion_reported: bool,
+}
+
+impl From<bool> for TokenSources {
+    fn from(reported: bool) -> Self {
+        Self { prompt_reported: reported, completion_reported: reported }
+    }
+}
+
+// Derive all keys from one instant before enqueuing a telemetry write.
+fn usage_bucket_keys(at: chrono::DateTime<chrono::FixedOffset>) -> (i64, String, String) {
+    let date = at.format("%Y-%m-%d").to_string();
+    let hour = format!("{date} {}", at.format("%H:00:00"));
+    (at.timestamp(), date, hour)
+}
+
 impl ModelMetaStore {
     // ─── Usage tracking ──────────────────────────────────────────────
 
@@ -18,35 +38,24 @@ impl ModelMetaStore {
         success: bool,
         prompt_tokens: Option<i64>,
         completion_tokens: Option<i64>,
-        tokens_reported: bool,
+        token_sources: impl Into<TokenSources>,
         latency_ms: i64,
     ) -> GatewayResult<()> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let hour = chrono::Local::now().format("%Y-%m-%d %H:00:00").to_string();
+        let (now, date, hour) = usage_bucket_keys(chrono::Local::now().fixed_offset());
         let prompt_tokens = prompt_tokens.unwrap_or(0).max(0);
         let completion_tokens = completion_tokens.unwrap_or(0).max(0);
-        let token_reported = if tokens_reported { 1 } else { 0 };
-        let reported_prompt_tokens = if tokens_reported { prompt_tokens } else { 0 };
-        let reported_completion_tokens = if tokens_reported {
-            completion_tokens
-        } else {
-            0
-        };
-        let estimated_prompt_tokens = if tokens_reported { 0 } else { prompt_tokens };
-        let estimated_completion_tokens = if tokens_reported {
-            0
-        } else {
-            completion_tokens
-        };
+        let TokenSources { prompt_reported, completion_reported } = token_sources.into();
+        let token_reported = i64::from(prompt_reported && completion_reported);
+        let reported_prompt_tokens = if prompt_reported { prompt_tokens } else { 0 };
+        let reported_completion_tokens = if completion_reported { completion_tokens } else { 0 };
+        let estimated_prompt_tokens = if prompt_reported { 0 } else { prompt_tokens };
+        let estimated_completion_tokens = if completion_reported { 0 } else { completion_tokens };
         let success_inc = if success { 1 } else { 0 };
         let error_inc = if success { 0 } else { 1 };
 
-        let mut conn = self.request_write_lock()?;
-        let db = conn.transaction()?;
+        let provider = provider.to_owned();
+        let model_id = model_id.to_owned();
+        self.write_telemetry(move |db| {
         {
         let mut stmt = db.prepare_cached(
             "INSERT INTO model_usage (provider, model_id, date, request_count, prompt_tokens,
@@ -159,8 +168,8 @@ impl ModelMetaStore {
         ])?;
 
         }
-        db.commit()?;
         Ok(())
+        })
     }
 
     /// A1（2026-11-16）：流末补记 token（reported 或估算），不新增请求计数。
@@ -177,8 +186,7 @@ impl ModelMetaStore {
         completion_tokens: Option<i64>,
         tokens_reported: bool,
     ) {
-        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let hour = chrono::Local::now().format("%Y-%m-%d %H:00:00").to_string();
+        let (_, date, hour) = usage_bucket_keys(chrono::Local::now().fixed_offset());
         let prompt = prompt_tokens.unwrap_or(0).max(0);
         let completion = completion_tokens.unwrap_or(0).max(0);
         if prompt == 0 && completion == 0 {
@@ -190,9 +198,11 @@ impl ModelMetaStore {
         let estimated_prompt = if tokens_reported { 0 } else { prompt };
         let estimated_completion = if tokens_reported { 0 } else { completion };
 
-        let result = (|| -> GatewayResult<()> {
-        let mut conn = self.request_write_lock()?;
-        let db = conn.transaction()?;
+        let provider_owned = provider.to_owned();
+        let model_owned = model_id.to_owned();
+        let result = self.write_telemetry(move |db| {
+        let provider = provider_owned.as_str();
+        let model_id = model_owned.as_str();
         {
 
         // daily + hourly：SET 用 ?1..?7 累加列，WHERE 用 ?8=provider ?9=model_id ?10=date/hour
@@ -267,9 +277,8 @@ impl ModelMetaStore {
                 token_reported,
             ])?;
         }
-        db.commit()?;
         Ok(())
-        })();
+        });
         if let Err(e) = result {
             tracing::warn!(provider, model_id, error = %e, stage = "sqlite_write_failed", "Atomic late usage update failed");
         }
@@ -279,7 +288,7 @@ impl ModelMetaStore {
     ///
     /// `days <= 0` returns all known history.
     pub fn get_usage_summary(&self, days: i64) -> GatewayResult<Vec<UsageSummaryRow>> {
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let sql = if days > 0 {
             "SELECT provider, model_id,
                     SUM(request_count) as total_requests,
@@ -364,7 +373,7 @@ impl ModelMetaStore {
             .date_naive();
         let cutoff = start_date.format("%Y-%m-%d").to_string();
 
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT date,
                     SUM(request_count) as total_requests,
@@ -433,16 +442,117 @@ impl ModelMetaStore {
         Ok(result)
     }
 
+    /// Read daily totals and sparse provider/model detail from the same ledger snapshot.
+    pub fn get_usage_daily_with_models(
+        &self,
+        days: i64,
+    ) -> GatewayResult<(Vec<UsageDailyRow>, Vec<UsageModelDailyRow>)> {
+        self.get_usage_daily_with_models_on(days, chrono::Local::now().date_naive())
+    }
+
+    fn get_usage_daily_with_models_on(
+        &self,
+        days: i64,
+        today: chrono::NaiveDate,
+    ) -> GatewayResult<(Vec<UsageDailyRow>, Vec<UsageModelDailyRow>)> {
+        let days = days.clamp(1, 366) as u64;
+        let start_date = today
+            .checked_sub_days(chrono::Days::new(days - 1))
+            .unwrap_or(chrono::NaiveDate::MIN);
+        let mut daily = std::collections::BTreeMap::new();
+        for offset in 0..days {
+            let Some(day) = start_date.checked_add_days(chrono::Days::new(offset)) else {
+                break;
+            };
+            if day > today {
+                break;
+            }
+            let date = day.format("%Y-%m-%d").to_string();
+            daily.insert(date.clone(), UsageDailyRow { date, ..UsageDailyRow::default() });
+        }
+
+        let from = start_date.format("%Y-%m-%d").to_string();
+        let to = today.format("%Y-%m-%d").to_string();
+        let models = {
+            let db = self.report_read_lock();
+            let mut stmt = db.prepare_cached(
+                "SELECT date, provider, model_id, request_count, prompt_tokens, completion_tokens,
+                        COALESCE(success_count, 0), COALESCE(error_count, 0),
+                        COALESCE(token_reported_requests, 0), COALESCE(reported_prompt_tokens, 0),
+                        COALESCE(reported_completion_tokens, 0), COALESCE(estimated_prompt_tokens, 0),
+                        COALESCE(estimated_completion_tokens, 0)
+                 FROM model_usage
+                 WHERE date BETWEEN ?1 AND ?2
+                 ORDER BY date, provider, model_id",
+            )?;
+            let rows = stmt.query_map(params![from, to], |row| {
+                let total_requests = row.get::<_, i64>(3)?;
+                let token_reported_requests = row.get::<_, i64>(8)?;
+                Ok(UsageModelDailyRow {
+                    provider: row.get(1)?,
+                    model_id: row.get(2)?,
+                    usage: UsageDailyRow {
+                        date: row.get(0)?,
+                        total_requests,
+                        total_prompt_tokens: row.get(4)?,
+                        total_completion_tokens: row.get(5)?,
+                        total_success: row.get(6)?,
+                        total_errors: row.get(7)?,
+                        token_reported_requests,
+                        reported_prompt_tokens: row.get(9)?,
+                        reported_completion_tokens: row.get(10)?,
+                        estimated_prompt_tokens: row.get(11)?,
+                        estimated_completion_tokens: row.get(12)?,
+                        token_reporting_coverage: coverage(token_reported_requests, total_requests),
+                    },
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        for model in &models {
+            let usage = &model.usage;
+            if let Some(day) = daily.get_mut(&usage.date) {
+                day.total_requests = day.total_requests.saturating_add(usage.total_requests);
+                day.total_prompt_tokens = day.total_prompt_tokens.saturating_add(usage.total_prompt_tokens);
+                day.total_completion_tokens = day.total_completion_tokens.saturating_add(usage.total_completion_tokens);
+                day.total_success = day.total_success.saturating_add(usage.total_success);
+                day.total_errors = day.total_errors.saturating_add(usage.total_errors);
+                day.token_reported_requests = day.token_reported_requests.saturating_add(usage.token_reported_requests);
+                day.reported_prompt_tokens = day.reported_prompt_tokens.saturating_add(usage.reported_prompt_tokens);
+                day.reported_completion_tokens = day.reported_completion_tokens.saturating_add(usage.reported_completion_tokens);
+                day.estimated_prompt_tokens = day.estimated_prompt_tokens.saturating_add(usage.estimated_prompt_tokens);
+                day.estimated_completion_tokens = day.estimated_completion_tokens.saturating_add(usage.estimated_completion_tokens);
+            }
+        }
+        for day in daily.values_mut() {
+            day.token_reporting_coverage = coverage(day.token_reported_requests, day.total_requests);
+        }
+        Ok((daily.into_values().collect(), models))
+    }
+
     /// Get dense hourly usage buckets for short-window trend displays.
     pub fn get_usage_hourly_summary(&self, hours: i64) -> GatewayResult<Vec<UsageHourlyRow>> {
-        let hours = hours.clamp(1, 24 * 366);
-        let start_hour = chrono::Local::now()
-            .checked_sub_signed(chrono::Duration::hours(hours - 1))
-            .unwrap_or_default()
-            .format("%Y-%m-%d %H:00:00")
-            .to_string();
+        self.get_usage_hourly_summary_at(hours, chrono::Local::now())
+    }
 
-        let db = self.db.lock();
+    fn get_usage_hourly_summary_at<Tz>(
+        &self, hours: i64, as_of: chrono::DateTime<Tz>,
+    ) -> GatewayResult<Vec<UsageHourlyRow>>
+    where
+        Tz: chrono::TimeZone,
+        Tz::Offset: std::fmt::Display,
+    {
+        let hours = hours.clamp(1, 24 * 366);
+        // The query and dense buckets must agree even if the DB read crosses an hour.
+        let end_hour = as_of.format("%Y-%m-%d %H:00:00").to_string();
+        let first = as_of
+            .clone()
+            .checked_sub_signed(chrono::Duration::hours(hours - 1))
+            .unwrap_or(as_of);
+        let start_hour = first.format("%Y-%m-%d %H:00:00").to_string();
+
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT hour,
                     SUM(request_count) as total_requests,
@@ -456,11 +566,11 @@ impl ModelMetaStore {
                     SUM(estimated_prompt_tokens) as estimated_prompt,
                     SUM(estimated_completion_tokens) as estimated_completion
              FROM model_usage_hourly
-             WHERE hour >= ?1
+             WHERE hour >= ?1 AND hour <= ?2
              GROUP BY hour",
         )?;
 
-        let rows = stmt.query_map(params![start_hour], |row| {
+        let rows = stmt.query_map(params![start_hour, end_hour], |row| {
             let total_requests = row.get::<_, i64>(1)?;
             let token_reported_requests = row.get::<_, i64>(6)?;
             Ok(UsageHourlyRow {
@@ -485,14 +595,12 @@ impl ModelMetaStore {
             by_hour.insert(row.hour.clone(), row);
         }
 
-        let first = chrono::Local::now()
-            .checked_sub_signed(chrono::Duration::hours(hours - 1))
-            .unwrap_or_default();
         let mut result = Vec::new();
         for offset in 0..hours {
             let hour = first
+                .clone()
                 .checked_add_signed(chrono::Duration::hours(offset))
-                .unwrap_or(first)
+                .unwrap_or_else(|| first.clone())
                 .format("%Y-%m-%d %H:00:00")
                 .to_string();
             result.push(by_hour.remove(&hour).unwrap_or(UsageHourlyRow {
@@ -516,7 +624,7 @@ impl ModelMetaStore {
 
     /// Get all-time aggregate usage totals.
     pub fn get_usage_lifetime(&self) -> GatewayResult<UsageLifetimeRow> {
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT request_count, prompt_tokens, completion_tokens,
                     token_reported_requests, success_count, error_count,
@@ -571,7 +679,12 @@ impl ModelMetaStore {
             .as_secs() as i64;
         let date = chrono::Local::now().format("%Y-%m-%d").to_string();
 
-        let db = self.db.lock();
+        // Observational data must never hold a request or terminal SSE frame.
+        let provider = provider.to_owned();
+        let model_id = model_id.to_owned();
+        let agent = agent.map(str::to_owned);
+        let task_kind = task_kind.to_owned();
+        self.write_telemetry(move |db| {
         let mut stmt = db.prepare_cached(
             "INSERT INTO model_task_stats (provider, model_id, agent, task_kind, date,
                 request_count, success_count, error_count, total_latency_ms,
@@ -600,6 +713,7 @@ impl ModelMetaStore {
             now,
         ])?;
         Ok(())
+        })
     }
 
     /// Return aggregated adaptive routing stats for one model/task over the recent window.
@@ -617,7 +731,7 @@ impl ModelMetaStore {
             .format("%Y-%m-%d")
             .to_string();
 
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT provider, model_id, agent, task_kind,
                     SUM(request_count) as request_count,
@@ -669,7 +783,7 @@ impl ModelMetaStore {
             .format("%Y-%m-%d")
             .to_string();
 
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT provider, model_id, agent, task_kind,
                     SUM(request_count) as request_count,
@@ -736,7 +850,7 @@ impl ModelMetaStore {
             .format("%Y-%m-%d")
             .to_string();
 
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT provider, model_id,
                     SUM(request_count), SUM(success_count),
@@ -793,7 +907,7 @@ impl ModelMetaStore {
         capability: &str,
         outcome: &str,
     ) -> GatewayResult<i64> {
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         Ok(db.query_row(
             "SELECT COALESCE(SUM(count), 0)
              FROM model_capability_observations
@@ -807,7 +921,7 @@ impl ModelMetaStore {
     pub fn get_capability_observation_summary(
         &self,
     ) -> GatewayResult<Vec<CapabilityObservationRow>> {
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT provider, model_id, capability, outcome,
                     SUM(count) as count,
@@ -839,6 +953,41 @@ impl ModelMetaStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_daily_uses_persisted_rows_with_date_and_source_boundaries() {
+        let store = ModelMetaStore::open(":memory:").unwrap();
+        store.db.lock().execute_batch(
+            "INSERT INTO model_usage (date, provider, model_id, request_count, prompt_tokens,
+                completion_tokens, token_reported_requests, reported_prompt_tokens,
+                reported_completion_tokens, estimated_prompt_tokens, estimated_completion_tokens)
+            VALUES ('2026-12-12','a','model',1,99,99,1,99,99,0,0),
+                ('2026-12-13','a','model',2,30,12,1,20,8,10,4),
+                ('2026-12-15','a','model',1,60,20,1,60,20,0,0),
+                ('2026-12-15','b','model',1,40,10,0,0,0,40,10),
+                ('2026-12-15','b','old-model',1,5,3,0,0,0,0,0),
+                ('2026-12-16','a','model',1,99,99,1,99,99,0,0);",
+        ).unwrap();
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let (days, models) = store.get_usage_daily_with_models_on(3, today).unwrap();
+        assert_eq!(days.iter().map(|x| x.date.as_str()).collect::<Vec<_>>(),
+            vec!["2026-12-13", "2026-12-14", "2026-12-15"]);
+        assert_eq!((days[1].total_requests, days[1].total_prompt_tokens), (0, 0));
+        assert_eq!(days[1].token_reporting_coverage, None);
+        assert_eq!((days[2].total_prompt_tokens, days[2].total_completion_tokens), (105, 33));
+        assert_eq!((days[2].reported_prompt_tokens, days[2].estimated_prompt_tokens), (60, 40));
+        assert_eq!(models.len(), 4);
+        assert_eq!((models[1].provider.as_str(), models[2].provider.as_str()), ("a", "b"));
+        let row = serde_json::to_value(&models[0]).unwrap();
+        assert_eq!(row["date"], "2026-12-13");
+        assert_eq!(row["model_id"], "model");
+        assert_eq!(row["reported_completion_tokens"], 8);
+        assert_eq!(row["estimated_completion_tokens"], 4);
+        assert_eq!(row["token_reporting_coverage"], 0.5);
+        let legacy = &models[3].usage;
+        assert_eq!((legacy.total_prompt_tokens, legacy.reported_prompt_tokens,
+            legacy.estimated_prompt_tokens), (5, 0, 0));
+    }
 
     // P0-1 回归：update_usage_tokens 的 lifetime 表必须真正累加。
     // 修复前 lifetime SQL 复用 10 参绑定，而 WHERE id=1 只需 7 参 → rusqlite
@@ -890,6 +1039,40 @@ mod tests {
 mod atomic_usage_regression {
     use super::*;
     #[test]
+    fn hourly_summary_honors_one_snapshot_across_midnight() {
+        let store = ModelMetaStore::open(":memory:").unwrap();
+        store.db.lock().execute_batch(
+            "INSERT INTO model_usage_hourly (provider, model_id, hour, prompt_tokens)
+             VALUES ('p', 'm', '2026-12-19 23:00:00', 7),
+                    ('p', 'm', '2026-12-20 00:00:00', 11),
+                    ('p', 'm', '2026-12-20 01:00:00', 29);"
+        ).unwrap();
+        let before = chrono::DateTime::parse_from_rfc3339("2026-12-19T23:59:59+09:00").unwrap();
+        let after = chrono::DateTime::parse_from_rfc3339("2026-12-20T00:00:00+09:00").unwrap();
+        let read = |at| {
+            store.get_usage_hourly_summary_at(2, at).unwrap().into_iter()
+                .map(|row| (row.hour, row.total_prompt_tokens)).collect::<Vec<_>>()
+        };
+        assert_eq!(read(before), vec![("2026-12-19 22:00:00".to_owned(), 0), ("2026-12-19 23:00:00".to_owned(), 7)]);
+        assert_eq!(read(after), vec![("2026-12-19 23:00:00".to_owned(), 7), ("2026-12-20 00:00:00".to_owned(), 11)]);
+    }
+
+    #[test]
+    fn usage_bucket_keys_agree_at_local_midnight() {
+        for (iso, date, hour) in [
+            ("2026-12-19T23:59:59+09:00", "2026-12-19", "2026-12-19 23:00:00"),
+            ("2026-12-20T00:00:00+09:00", "2026-12-20", "2026-12-20 00:00:00"),
+        ] {
+            let at = chrono::DateTime::parse_from_rfc3339(iso).unwrap();
+            let timestamp = at.timestamp();
+            assert_eq!(
+                usage_bucket_keys(at),
+                (timestamp, date.to_owned(), hour.to_owned())
+            );
+        }
+    }
+
+    #[test]
     fn failed_hourly_write_rolls_back_daily_and_lifetime() {
         let store = ModelMetaStore::open(":memory:").unwrap();
         store.db.lock().execute_batch(
@@ -903,6 +1086,28 @@ mod atomic_usage_regression {
             assert_eq!(count, 0, "{table}");
         }
     }
+    #[test]
+    fn partial_token_sources_preserve_totals_and_full_reporting_coverage() {
+        for (prompt, completion, sources, expected) in [
+            (37, 53, TokenSources::from(true), [37, 53, 37, 53, 0, 0, 1]),
+            (37, 5, TokenSources { prompt_reported: true, completion_reported: false }, [37, 5, 37, 0, 0, 5, 0]),
+            (7, 53, TokenSources { prompt_reported: false, completion_reported: true }, [7, 53, 0, 53, 7, 0, 0]),
+            (7, 5, TokenSources::from(false), [7, 5, 0, 0, 7, 5, 0]),
+            (0, 53, TokenSources::from(true), [0, 53, 0, 53, 0, 0, 1]),
+        ] {
+            let store = ModelMetaStore::open(":memory:").unwrap();
+            store.record_usage("test", "model", true, Some(prompt), Some(completion), sources, 20).unwrap();
+            let db = store.db.lock();
+            for table in ["model_usage", "model_usage_hourly", "usage_lifetime"] {
+                let actual: [i64; 7] = db.query_row(&format!(
+                    "SELECT prompt_tokens, completion_tokens, reported_prompt_tokens, reported_completion_tokens,
+                            estimated_prompt_tokens, estimated_completion_tokens, token_reported_requests FROM {table}"
+                ), [], |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?])).unwrap();
+                assert_eq!(actual, expected, "{table}");
+            }
+        }
+    }
+
     #[test]
     fn request_write_lock_has_bounded_wait() {
         let store = ModelMetaStore::open(":memory:").unwrap();

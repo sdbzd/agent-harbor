@@ -14,7 +14,9 @@ pub struct KeyPool {
     pub(super) provider_name: String,
     pub(super) keys: std::sync::Arc<RwLock<Vec<KeyState>>>,
     journal: Option<std::sync::Arc<super::QuotaJournal>>,
-    recovery_failed: std::sync::atomic::AtomicBool,
+    // Only failed uncapped settlements; the Weak identity prevents an old
+    // close from repairing a replacement Key with the same fingerprint.
+    dirty_settlements: std::sync::Arc<DirtySettlements>,
     // Weak references keep only active reservations alive. Access while
     // holding keys.write() for admission, including across window rollover.
     pending_tokens: parking_lot::Mutex<std::collections::HashMap<String, std::sync::Weak<AtomicU64>>>,
@@ -32,6 +34,9 @@ pub struct KeyPool {
     pub(super) provider_fail_count: AtomicU64,
     /// Epoch seconds when provider-level cooldown expires. 0 = not in cooldown.
     pub(super) provider_cooldown_until: AtomicU64,
+    /// A generation exists only for an aggregate built from multiple independent
+    /// Key-local transient failures. Access under the existing keys lock.
+    transient_aggregate_generation: parking_lot::Mutex<Option<std::sync::Arc<()>>>,
     /// 轮转计数器，供 round-robin 选 key 使用。
     ///
     /// 属于本池，不跨池共享。多池共用一个计数器时，一次请求会推进「池数」步，
@@ -39,7 +44,20 @@ pub struct KeyPool {
     /// 每个池永远停在同一把 key，其余 key 一次都不会被选中。详见
     /// [`KeyPool::next_rotation_shift`]。
     round_robin: AtomicU64,
+    quota_retry_cursor: AtomicU64,
 }
+
+/// Opaque evidence sampled before a real, explicitly requested Key validation.
+pub(crate) struct AggregateRecoveryProbe {
+    generation: std::sync::Arc<()>,
+    key_identity: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    provider_fail_count: u64,
+    key_failures: u64,
+}
+
+type DirtySettlements = parking_lot::Mutex<std::collections::HashMap<
+    String, std::sync::Weak<std::sync::atomic::AtomicU32>
+>>;
 
 impl KeyPool {
     /// Create a new key pool from raw key strings.
@@ -56,14 +74,7 @@ impl KeyPool {
                     .filter(|account_id| !account_id.is_empty())
                     .map(str::to_string);
                 state.configure_quota_constraints(&key);
-                // ⑯ 控制台停用：直接置 Disabled，`acquire_key` 会跳过它。
-                // 停用是运维动作，不是「失败」——不记 fail_count，不参与冷却。
-                // reason 用 `operator_disabled` 与 401 的 `auth_failed` 区分：
-                // 前者可由控制台开关反向解除，后者必须走显式的 restore。
-                if key.disabled() {
-                    state.status = crate::models::KeyStatus::Disabled;
-                    state.availability_reason = Some("operator_disabled".to_string());
-                }
+                state.disabled_by_config = key.disabled();
                 state
             })
             .collect();
@@ -73,13 +84,15 @@ impl KeyPool {
             base_url: None,
             keys: std::sync::Arc::new(RwLock::new(key_states)),
             journal: None,
-            recovery_failed: std::sync::atomic::AtomicBool::new(false),
+            dirty_settlements: Default::default(),
             pending_tokens: parking_lot::Mutex::new(std::collections::HashMap::new()),
             max_key_concurrency: routing.max_key_concurrency,
             routing,
             provider_fail_count: AtomicU64::new(0),
             round_robin: AtomicU64::new(0),
+            quota_retry_cursor: AtomicU64::new(0),
             provider_cooldown_until: AtomicU64::new(0),
+            transient_aggregate_generation: Default::default(),
         }
     }
 
@@ -92,12 +105,47 @@ impl KeyPool {
         let Some(journal) = &self.journal else { return; };
         let now = chrono::Utc::now().timestamp() as u64;
         for k in keys {
-            if let Err(error) = journal.restore(&self.provider_name, k, now) {
-                self.recovery_failed.store(true, Ordering::Relaxed);
-                tracing::error!(provider = %self.provider_name, key_id = %key_fingerprint(&k.key),
-                    stage = "quota_checkpoint_error", error = %error, "Quota recovery failed; known-limit admission blocked until restart");
+            if k.in_flight.load(Ordering::Acquire) != 0 ||
+                self.pending_tokens_for_key_id(&key_fingerprint(&k.key)) != 0
+            {
+                k.quota_restore_pending = true;
+                continue;
+            }
+            match journal.restore(&self.provider_name, k, now) {
+                Ok(()) => k.quota_restore_pending = false,
+                Err(error) => {
+                    k.quota_restore_pending = true;
+                    tracing::error!(provider = %self.provider_name, key_id = %key_fingerprint(&k.key),
+                        stage = "quota_checkpoint_error", error = %error, "Quota recovery deferred for this credential");
+                }
             }
         }
+    }
+
+    /// Retry only quarantined credentials, outside inference. Never restore
+    /// a live lease. Limit work to one checkpoint per pool per maintenance tick.
+    pub(super) fn retry_pending_quota_restore(&self) -> usize {
+        if self.journal.is_none() { return 0; }
+        // No writer acquisition or disk access for healthy pools.
+        if !self.keys.read().iter().any(|k| k.quota_restore_pending && !k.admission_disabled()) {
+            return 0;
+        }
+        let Some(mut keys) = self.keys.try_write() else { return 0; };
+        let len = keys.len();
+        if len == 0 { return 0; }
+        let start = self.quota_retry_cursor.fetch_add(1, Ordering::Relaxed) as usize % len;
+        for offset in 0..len {
+            let k = &mut keys[(start + offset) % len];
+            if !k.quota_restore_pending || k.admission_disabled() ||
+                k.in_flight.load(Ordering::Acquire) != 0 ||
+                self.pending_tokens_for_key_id(&key_fingerprint(&k.key)) != 0 {
+                continue;
+            }
+            self.restore_quota_checkpoints(std::slice::from_mut(k));
+            self.quota_retry_cursor.store(((start + offset + 1) % len) as u64, Ordering::Relaxed);
+            return usize::from(!k.quota_restore_pending);
+        }
+        0
     }
 
     fn known_cap(k: &KeyState) -> bool {
@@ -105,7 +153,7 @@ impl KeyPool {
     }
 
     fn checkpoint(&self, k: &KeyState, pending: u64, admitting: bool) -> bool {
-        if admitting && Self::known_cap(k) && self.recovery_failed.load(Ordering::Relaxed) { return false; }
+        if k.quota_restore_pending { return false; }
         if let Some(journal) = &self.journal {
             if let Err(error) = journal.save(&self.provider_name, k, pending, admitting) {
                 tracing::error!(provider = %self.provider_name, key_id = %key_fingerprint(&k.key),
@@ -297,7 +345,6 @@ impl KeyPool {
                 continue;
             };
 
-            let operator_disabled = configured.availability_reason.as_deref() == Some("operator_disabled");
             configured.status = saved.status;
             configured.models = saved.models.clone();
             configured.models_updated_at = saved.models_updated_at;
@@ -358,13 +405,12 @@ impl KeyPool {
             // 鉴权失败是凭据事实（不是临时故障），所以这里按 Disabled 修正。
             // 只认「reason 明确是 auth_failed 且 last_error 是 401/403」这一种组合，
             // 不碰 operator_disabled / 429 / 5xx 等其它原因。
-            if operator_disabled {
-                configured.status = KeyStatus::Disabled;
-                configured.availability_reason = Some("operator_disabled".into());
-                configured.availability_model = None;
-                configured.cooldown_until = None;
-                configured.cooldown_source = None;
-                configured.next_probe_at = None;
+            // Older snapshots used the health status to store the switch.
+            // Operator intent is now restored from disabled_keys, not a stale
+            // snapshot of a YAML switch that may have since changed.
+            if configured.availability_reason.as_deref() == Some("operator_disabled") {
+                configured.status = KeyStatus::Available;
+                configured.availability_reason = None;
             }
             let old_status = configured.status;
             if configured.availability_reason.as_deref() == Some("auth_failed")
@@ -468,6 +514,67 @@ impl KeyPool {
         }
     }
 
+    /// Caller must hold the same key-pool write lock used by failure reporting.
+    pub(super) fn clear_provider_aggregate(&self) {
+        let had_cooldown = self.provider_cooldown_until.load(Ordering::Relaxed) != 0;
+        self.provider_fail_count.store(0, Ordering::Relaxed);
+        self.provider_cooldown_until.store(0, Ordering::Relaxed);
+        // Ordinary successful inference (no aggregate) keeps the existing
+        // atomic-only path and never acquires the generation mutex.
+        if had_cooldown {
+            *self.transient_aggregate_generation.lock() = None;
+        }
+    }
+
+    /// Capture only currently eligible credentials before a fresh real validation.
+    /// Merely adding a Key or observing a due timer does not end the aggregate.
+    pub(super) fn begin_aggregate_recovery_validation(&self, key: &str) -> Option<AggregateRecoveryProbe> {
+        let mut keys = self.keys.write();
+        let now = chrono::Utc::now().timestamp() as u64;
+        if self.provider_cooldown_until.load(Ordering::Relaxed) <= now {
+            return None;
+        }
+        let generation = self.transient_aggregate_generation.lock().clone()?;
+        self.recover_expired(&mut keys);
+        let k = keys.iter().find(|k| k.key == key)?;
+        if k.tier != crate::config::KeyTier::Free || !is_request_selectable(k, now) {
+            return None;
+        }
+        Some(AggregateRecoveryProbe {
+            generation,
+            key_identity: k.in_flight.clone(),
+            provider_fail_count: self.provider_fail_count.load(Ordering::Relaxed),
+            key_failures: k.total_fail_count,
+        })
+    }
+
+    /// Consume pre-dispatch evidence only after a real, matching, successful
+    /// validation. Recheck under the admission lock; an old response cannot
+    /// release a newer aggregate, a replaced credential or a newly limited Key.
+    pub(super) fn finish_aggregate_recovery_validation(&self, key: &str, probe: AggregateRecoveryProbe) -> bool {
+        let keys = self.keys.write();
+        let now = chrono::Utc::now().timestamp() as u64;
+        if self.provider_cooldown_until.load(Ordering::Relaxed) <= now
+            || self.provider_fail_count.load(Ordering::Relaxed) != probe.provider_fail_count
+        {
+            return false;
+        }
+        let same_generation = self.transient_aggregate_generation.lock().as_ref()
+            .is_some_and(|current| std::sync::Arc::ptr_eq(current, &probe.generation));
+        if !same_generation || !keys.iter().any(|k| k.key == key
+            && std::sync::Arc::ptr_eq(&k.in_flight, &probe.key_identity)
+            && k.total_fail_count == probe.key_failures
+            && k.tier == crate::config::KeyTier::Free
+            && is_request_selectable(k, now))
+        {
+            return false;
+        }
+        self.clear_provider_aggregate();
+        tracing::info!(provider = %self.provider_name, key_id = %key_fingerprint(key),
+            stage = "aggregate_recovery", "Fresh Key validation released local transient aggregate cooldown");
+        true
+    }
+
     /// Report a successful request for a key.
     /// `prompt_tokens` and `completion_tokens` are optional for rate tracking.
     pub fn report_success(
@@ -503,10 +610,9 @@ impl KeyPool {
             self.checkpoint(k, self.pending_tokens_for_key_id(&key_fingerprint(key)), false);
         }
 
-        // Any success resets provider-level failure tracking
+        // An ordinary or late success cannot cancel an active aggregate.
         if self.provider_cooldown_until.load(Ordering::Relaxed) <= now {
-            self.provider_fail_count.store(0, Ordering::Relaxed);
-            self.provider_cooldown_until.store(0, Ordering::Relaxed);
+            self.clear_provider_aggregate();
         }
     }
 
@@ -554,16 +660,57 @@ impl KeyPool {
     /// Admit estimated tokens against known caps together with request count
     /// and concurrency. Unknown caps remain unknown, not manufactured limits.
     pub fn reserve_key_with_tokens(&self, key: &str, estimate: u64) -> Option<InFlightGuard> {
+        self.reserve_key_matching(key, estimate, None)
+    }
+
+    pub(super) fn reserve_key_matching(
+        &self, key: &str, estimate: u64, exact_free_model: Option<&str>,
+    ) -> Option<InFlightGuard> {
+        // Keep the existing Option API and avoid inspecting the token map
+        // for occupied keys on the existing inference hot path.
+        match self.reserve_key_matching_inner(key, estimate, exact_free_model, false) {
+            Ok(lease) => Some(lease),
+            Err(denial) => {
+                // Log the guard that actually rejected this attempt, without
+                // re-running admission or inspecting any other gate.
+                tracing::debug!(provider = %self.provider_name, stage = "local_admission_rejected",
+                    reason = ?denial, "Local key reservation rejected");
+                None
+            }
+        }
+    }
+
+    pub(super) fn reserve_key_with_provenance(
+        &self, key: &str, estimate: u64, exact_free_model: Option<&str>,
+    ) -> Result<InFlightGuard, AdmissionDenial> {
+        self.reserve_key_matching_inner(key, estimate, exact_free_model, true)
+    }
+
+    fn reserve_key_matching_inner(
+        &self, key: &str, estimate: u64, exact_free_model: Option<&str>, inspect_occupied: bool,
+    ) -> Result<InFlightGuard, AdmissionDenial> {
+        use AdmissionDenial::*;
         let mut keys = self.keys.write();
         let now = chrono::Utc::now().timestamp() as u64;
-        if self.provider_cooldown_until.load(Ordering::Relaxed) > now { return None; }
+        if self.provider_cooldown_until.load(Ordering::Relaxed) > now { return Err(ProviderCooldown); }
         self.recover_expired(&mut keys);
-        let k = keys.iter_mut().find(|k| k.key == key)?;
-        k.reset_rate_windows(now);
-        if !is_request_selectable(k, now) ||
-            (self.max_key_concurrency > 0 && k.in_flight.load(Ordering::Relaxed) >= self.max_key_concurrency) {
-            return None;
+        let k = keys.iter_mut().find(|k| k.key == key).ok_or(KeyMissing)?;
+        if exact_free_model.is_some_and(|model| k.tier != crate::config::KeyTier::Free || !k.models.iter().any(|m| m == model)) {
+            return Err(ExactFreeScopeMismatch);
         }
+        k.reset_rate_windows(now);
+        if !is_request_selectable(k, now) {
+            return Err(if k.quota_restore_pending { LedgerRestorePending } else {
+                match k.effective_status() {
+                    KeyStatus::Disabled => KeyDisabled,
+                    KeyStatus::Cooldown | KeyStatus::RateLimited => KeyCooldown,
+                    KeyStatus::Probing => KeyUnavailable,
+                    KeyStatus::Available => LocalQuotaExhausted,
+                }
+            });
+        }
+        let occupied = self.max_key_concurrency > 0 && k.in_flight.load(Ordering::Relaxed) >= self.max_key_concurrency;
+        if occupied && !inspect_occupied { return Err(OccupiedUnchecked); }
         let mut reservations = self.pending_tokens.lock();
         reservations.retain(|_, weak| weak.strong_count() > 0);
         let key_id = key_fingerprint(key);
@@ -584,23 +731,29 @@ impl KeyPool {
             tracing::info!(provider = %self.provider_name, key_id, stage = "token_reservation_rejected",
                 estimated_tokens = estimate, outstanding_tokens = outstanding, tpm_limit = ?k.tpm_limit,
                 tpd_limit = ?k.tpd_limit, "Estimated request would exceed configured/observed token cap");
-            return None;
+            return Err(ProjectedTokenQuota);
         }
-        if outstanding.checked_add(estimate).is_none() { return None; }
-        if !self.checkpoint(k, projected, true) { return None; }
+        if outstanding.checked_add(estimate).is_none() { return Err(TokenReservationOverflow); }
+        if occupied {
+            // Never probe SQLite or treat speculative headroom as durable
+            // availability. Token and ledger gates still run on any retry.
+            return Err(if Self::known_cap(k) { OccupiedDurabilityUnverified } else { OccupiedOnly });
+        }
+        if !self.checkpoint(k, projected, true) { return Err(LedgerCheckpointFailed); }
         pending.fetch_add(estimate, Ordering::AcqRel);
         reservations.insert(key_id, std::sync::Arc::downgrade(&pending));
         k.rpm_count = k.rpm_count.saturating_add(1);
         k.rpd_count = k.rpd_count.saturating_add(1);
         k.in_flight.fetch_add(1, Ordering::Relaxed);
         let journal = self.journal.clone();
+        let dirty_settlements = self.dirty_settlements.clone();
         let pool_keys = self.keys.clone();
         let provider = self.provider_name.clone();
         let id = key_fingerprint(key);
         let counter = k.in_flight.clone();
         let minute = k.rpm_window_start;
         let day = k.rpd_window_start;
-        Some(InFlightGuard::new(move |uncertain| {
+        Ok(InFlightGuard::new(move |uncertain| {
             // Swap a pending reservation for an uncertain hold under the same
             // lock used for new admissions. There is no gap with free headroom.
             let mut keys = pool_keys.write();
@@ -620,13 +773,55 @@ impl KeyPool {
                 tracing::info!(provider, key_id = %id, estimated_tokens = estimate,
                     stage = "uncertain_quota_hold", "Dispatch ended before token settlement");
             }
-            if let Some(journal) = journal
-                && let Err(error) = journal.save(&provider, key, pending.load(Ordering::Acquire), false)
-            {
-                tracing::error!(provider, key_id = %id, stage = "quota_checkpoint_error", error = %error,
-                    "Settlement checkpoint failed; previous durable checkpoint retained");
+            if let Some(journal) = journal {
+                match journal.save(&provider, key, pending.load(Ordering::Acquire), false) {
+                    Ok(()) => { dirty_settlements.lock().remove(&id); }
+                    Err(error) => {
+                        if !Self::known_cap(key) && !key.quota_restore_pending {
+                            let mut dirty = dirty_settlements.lock();
+                            dirty.retain(|_, generation| generation.strong_count() != 0);
+                            dirty.insert(id.clone(), std::sync::Arc::downgrade(&counter));
+                        }
+                        tracing::error!(provider, key_id = %id, stage = "quota_checkpoint_error", error = %error,
+                            "Settlement checkpoint failed; previous durable checkpoint retained");
+                    }
+                }
             }
         }))
+    }
+
+    /// Best-effort clean-shutdown replay of an absolute local snapshot, not
+    /// an upstream retry. Use only an idle, unchanged Key whose settlement
+    /// in this process failed; never infer the identity of legacy stale rows.
+    pub(super) fn retry_idle_dirty_settlements(&self, deadline: std::time::Instant) -> usize {
+        let Some(journal) = self.journal.as_ref() else { return 0; };
+        if self.dirty_settlements.lock().is_empty() { return 0; }
+        let Some(keys) = self.keys.try_write() else { return 0; };
+        let mut repaired = 0;
+        for key in keys.iter() {
+            if std::time::Instant::now() >= deadline { break; }
+            let candidate = self.dirty_settlements.lock().get(&key.key_id)
+                .and_then(std::sync::Weak::upgrade);
+            if !candidate.is_some_and(|counter| std::sync::Arc::ptr_eq(&counter, &key.in_flight))
+                || key.in_flight.load(Ordering::Acquire) != 0
+                || key.quota_restore_pending || Self::known_cap(key)
+                || self.pending_tokens_for_key_id(&key.key_id) != 0
+            {
+                continue;
+            }
+            // Lock order remains keys -> journal; an old window is retained
+            // as-is and the existing restore window check handles expiry.
+            match journal.save(&self.provider_name, key, 0, false) {
+                Ok(()) => {
+                    self.dirty_settlements.lock().remove(&key.key_id);
+                    repaired += 1;
+                }
+                Err(error) => tracing::warn!(provider = %self.provider_name, key_id = %key.key_id,
+                    stage = "quota_shutdown_repair_failed", error = %error,
+                    "Clean shutdown could not reconcile an uncapped quota checkpoint"),
+            }
+        }
+        repaired
     }
 
     pub fn pending_tokens_for_key_id(&self, key_id: &str) -> u64 {
@@ -680,20 +875,9 @@ impl KeyPool {
                 updated_key.configure_quota_constraints(new_key_config);
                 // Changing the reset offset should not immediately erase quota history.
                 // New offsets apply at restart; existing in-flight/window state is retained here.
-                // ⑯ 控制台开关：停用 → Disabled；解除 → 从 operator_disabled 回 Available。
-                // 只反转 `operator_disabled`；401 的 `auth_failed` 保持不动（那是凭据
-                // 事实，必须走显式 restore），与上面的恢复语义一致。
-                if new_key_config.disabled() {
-                    updated_key.status = KeyStatus::Disabled;
-                    updated_key.availability_reason = Some("operator_disabled".to_string());
-                    updated_key.next_probe_at = None;
-                } else if updated_key.status == KeyStatus::Disabled
-                    && updated_key.availability_reason.as_deref() == Some("operator_disabled")
-                {
-                    updated_key.status = KeyStatus::Available;
-                    updated_key.fail_count = 0;
-                    updated_key.availability_reason = None;
-                    updated_key.next_probe_at = None;
+                updated_key.disabled_by_config = new_key_config.disabled();
+                if updated_key.quota_restore_pending && !updated_key.admission_disabled() {
+                    self.restore_quota_checkpoints(std::slice::from_mut(&mut updated_key));
                 }
                 new_key_states.push(updated_key);
             }
@@ -712,11 +896,7 @@ impl KeyPool {
                     .filter(|account_id| !account_id.is_empty())
                     .map(str::to_string);
                 state.configure_quota_constraints(&key_config);
-                // ⑯ 控制台停用（新 key 首次出现）
-                if key_config.disabled() {
-                    state.status = KeyStatus::Disabled;
-                    state.availability_reason = Some("operator_disabled".to_string());
-                }
+                state.disabled_by_config = key_config.disabled();
                 self.restore_quota_checkpoints(std::slice::from_mut(&mut state));
                 new_key_states.push(state);
             }
@@ -756,8 +936,7 @@ impl KeyPool {
         }
 
         if self.provider_cooldown_until.load(Ordering::Relaxed) <= now {
-            self.provider_fail_count.store(0, Ordering::Relaxed);
-            self.provider_cooldown_until.store(0, Ordering::Relaxed);
+            self.clear_provider_aggregate();
         }
     }
 
@@ -819,8 +998,10 @@ impl KeyPool {
         if let Some(k) = keys.iter_mut().find(|k| k.key == key) {
             if Self::preserve_key_state(k, now, http_status) { return; }
             self.record_general_failure(k, http_status, now);
+        } else {
+            return;
         }
-        self.record_provider_failure(keys.len() as u64, now);
+        self.record_provider_failure(&keys, now);
     }
 
     /// F1（11-14 复盘）：登记一次「内容废」——HTTP 200 但正文不可用
@@ -865,8 +1046,10 @@ impl KeyPool {
                     "Key entering cooldown due to consecutive content-waste (HTTP 200 unusable)"
                 );
             }
+        } else {
+            return;
         }
-        self.record_provider_failure(keys.len() as u64, now);
+        self.record_provider_failure(&keys, now);
     }
 
     /// Count a failed attempt against a key **without** benching it.
@@ -914,8 +1097,10 @@ impl KeyPool {
                 reason = %reason,
                 "Key entering cooldown due to stream body failure"
             );
+        } else {
+            return;
         }
-        self.record_provider_failure(keys.len() as u64, now);
+        self.record_provider_failure(&keys, now);
     }
 
     /// Place a key into recovery cooldown after a failure from a real requested model.
@@ -1105,7 +1290,7 @@ impl KeyPool {
             // Provider-level failure tracking.
             // If aggregate failures across all keys exceed threshold,
             // enter provider cooldown.
-            self.record_provider_failure(keys.len() as u64, now);
+            self.record_provider_failure(&keys, now);
         }
     }
 
@@ -1188,21 +1373,45 @@ impl KeyPool {
         }
     }
 
-    fn record_provider_failure(&self, key_count: u64, now: u64) {
+    fn record_provider_failure(&self, keys: &[KeyState], now: u64) {
         let prev_fails = self.provider_fail_count.fetch_add(1, Ordering::Relaxed);
-        let threshold = key_count * self.routing.fail_threshold as u64;
-        if prev_fails + 1 >= threshold {
-            let cooldown_until = now + self.routing.provider_aggregate_cooldown_seconds;
-            self.provider_cooldown_until
-                .store(cooldown_until, Ordering::Relaxed);
-            tracing::warn!(
-                provider = %self.provider_name,
-                fail_count = prev_fails + 1,
-                threshold = threshold,
-                cooldown_s = self.routing.provider_aggregate_cooldown_seconds,
-                "Provider entering cooldown due to aggregate failures"
-            );
+        let threshold = keys.len() as u64 * self.routing.fail_threshold as u64;
+        if prev_fails + 1 < threshold {
+            return;
         }
+        // A raw count can all belong to one key, including repeated failures
+        // across that key's recovery windows. Do not stop a sibling without
+        // current independent transient-cooldown evidence. Keep the existing
+        // policy when there is only one active credential and no sibling to harm.
+        let mut active = keys.iter().filter(|key| key.effective_status() != KeyStatus::Disabled);
+        let Some(first) = active.next() else { return; };
+        let independently_transient = if let Some(second) = active.next() {
+            let cooling = |key: &KeyState| {
+                key.status == KeyStatus::Cooldown && key.cooldown_until.is_some_and(|until| until > now)
+            };
+            if !cooling(first) || !cooling(second) || !active.all(cooling) {
+                return;
+            }
+            keys.iter().filter(|key| key.effective_status() != KeyStatus::Disabled)
+                .all(|key| key.availability_reason.as_deref() == Some("transient_failures"))
+        } else {
+            false
+        };
+        // The only early-recovery evidence is a fresh successful validation of
+        // a selectable Key against THIS multi-Key transient generation. Preserve
+        // full configured cooldown for sole-Key or quality/mixed aggregates.
+        *self.transient_aggregate_generation.lock() =
+            independently_transient.then(|| std::sync::Arc::new(()));
+        let cooldown_until = now + self.routing.provider_aggregate_cooldown_seconds;
+        self.provider_cooldown_until
+            .store(cooldown_until, Ordering::Relaxed);
+        tracing::warn!(
+            provider = %self.provider_name,
+            fail_count = prev_fails + 1,
+            threshold = threshold,
+            cooldown_s = self.routing.provider_aggregate_cooldown_seconds,
+            "Provider entering cooldown after all active keys cooled"
+        );
     }
 
     /// Get the number of available keys.
@@ -1214,7 +1423,7 @@ impl KeyPool {
             key.reset_rate_windows(now);
         }
         keys.iter()
-            .filter(|k| k.status == KeyStatus::Available && !k.is_rate_limited(now))
+            .filter(|k| is_request_selectable(k, now))
             .count()
     }
 
@@ -1225,6 +1434,10 @@ impl KeyPool {
 
     /// Get a snapshot of all key states (keys are masked).
         pub fn snapshot(&self) -> Vec<KeyState> {
+            self.masked_snapshot(false)
+        }
+
+        pub(super) fn masked_snapshot(&self, preserve_health: bool) -> Vec<KeyState> {
             let keys = self.keys.read();
             keys.iter()
                 .map(|k| KeyState {
@@ -1237,7 +1450,9 @@ impl KeyPool {
                     models: k.models.clone(),
                     models_updated_at: k.models_updated_at,
                     models_last_error: k.models_last_error.clone(),
-                    status: k.status,
+                    status: if preserve_health { k.status } else { k.effective_status() },
+                    operator_disabled: k.operator_disabled,
+                    disabled_by_config: k.disabled_by_config,
                     fail_count: k.fail_count,
                     cooldown_until: k.cooldown_until,
                     cooldown_source: k.cooldown_source.clone(),
@@ -1246,7 +1461,9 @@ impl KeyPool {
                     last_error_status: k.last_error_status,
                     status_updated_at: k.status_updated_at,
                     last_recovered_at: k.last_recovered_at,
-                    availability_reason: k.availability_reason.clone(),
+                    availability_reason: if !preserve_health && k.admission_disabled() {
+                        Some("operator_disabled".into())
+                    } else { k.availability_reason.clone() },
                     availability_model: k.availability_model.clone(),
                     next_probe_at: k.next_probe_at,
                     success_count: k.success_count,
@@ -1267,6 +1484,7 @@ impl KeyPool {
                 tpd_prompt_count: k.tpd_prompt_count,
                 tpd_completion_count: k.tpd_completion_count,
                 recovered_tpm_hold: k.recovered_tpm_hold,
+            quota_restore_pending: k.quota_restore_pending,
                 recovered_tpd_hold: k.recovered_tpd_hold,
                 rpm_window_start: k.rpm_window_start,
                 rpd_window_start: k.rpd_window_start,
@@ -1318,7 +1536,9 @@ impl KeyPool {
             models: key.models.clone(),
             models_updated_at: key.models_updated_at,
             models_last_error: key.models_last_error.clone(),
-            status: key.status,
+            status: key.effective_status(),
+            operator_disabled: key.operator_disabled,
+            disabled_by_config: key.disabled_by_config,
             fail_count: key.fail_count,
             cooldown_until: key.cooldown_until,
                     cooldown_source: key.cooldown_source.clone(),
@@ -1348,6 +1568,7 @@ impl KeyPool {
             tpd_prompt_count: key.tpd_prompt_count,
             tpd_completion_count: key.tpd_completion_count,
             recovered_tpm_hold: key.recovered_tpm_hold,
+            quota_restore_pending: key.quota_restore_pending,
             recovered_tpd_hold: key.recovered_tpd_hold,
             rpm_window_start: key.rpm_window_start,
             rpd_window_start: key.rpd_window_start,
@@ -1545,6 +1766,232 @@ mod state_precedence_tests {
 }
 
 #[cfg(test)]
+mod provider_aggregate_scope_tests {
+    use super::*;
+
+    fn pool() -> KeyPool {
+        let pool = KeyPool::new("loopback", ["fake-a", "fake-b"].into_iter().map(|key| {
+            serde_yaml::from_str(&format!("value: {key}\ntier: free\n")).unwrap()
+        }).collect(), RoutingConfig {
+            fail_threshold: 3,
+            transient_key_cooldown_seconds: 3_600,
+            provider_aggregate_cooldown_seconds: 3_600,
+            ..RoutingConfig::default()
+        });
+        for key in pool.keys.write().iter_mut() { key.models.push("eligible".into()); }
+        pool
+    }
+
+    #[test]
+    fn two_cooldown_cycles_on_a_do_not_close_healthy_b() {
+        let pool = pool();
+        for round in 0..2 {
+            for _ in 0..3 {
+                pool.report_transient_failure("fake-a", 504);
+            }
+            assert_eq!(pool.snapshot()[0].status, KeyStatus::Cooldown);
+            if round == 0 {
+                // Expire A's local cooldown without sleeping. The same real
+                // reservation path used by the router performs its recovery.
+                pool.keys.write()[0].cooldown_until = Some(0);
+                drop(pool.reserve_key_guard("fake-a").expect("A's cooldown ended"));
+                assert_eq!(pool.snapshot()[0].status, KeyStatus::Available);
+            }
+        }
+        let keys = pool.snapshot();
+        assert_eq!(keys[1].status, KeyStatus::Available);
+        assert_eq!(keys[1].total_fail_count, 0);
+        assert_eq!(pool.provider_fail_count.load(Ordering::Relaxed), 6);
+        assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.reserve_key_with_provenance("fake-a", 0, Some("eligible")).err(),
+            Some(AdmissionDenial::KeyCooldown));
+        let lease = pool.reserve_key_with_provenance("fake-b", 0, Some("eligible"))
+            .expect("the innocent released free key is admitted");
+        pool.report_reserved_success("fake-b", Some(1), Some(1));
+        drop(lease);
+        assert_eq!(pool.snapshot()[1].success_count, 1);
+    }
+
+    #[test]
+    fn independently_cooling_a_and_b_still_allow_aggregate_protection() {
+        let pool = pool();
+        for key in ["fake-a", "fake-b"] {
+            for _ in 0..3 {
+                pool.report_transient_failure(key, 504);
+            }
+        }
+        assert!(pool.snapshot().iter().all(|k| k.status == KeyStatus::Cooldown));
+        assert!(pool.provider_cooldown_until.load(Ordering::Relaxed)
+            > chrono::Utc::now().timestamp() as u64);
+        assert_eq!(pool.reserve_key_with_provenance("fake-b", 0, Some("eligible")).err(),
+            Some(AdmissionDenial::ProviderCooldown));
+    }
+
+    fn add_fresh_c(pool: &KeyPool) {
+        pool.update_keys(["fake-a", "fake-b", "fake-c"].into_iter().map(|key|
+            serde_yaml::from_str(&format!("value: {key}\ntier: free\n")).unwrap()
+        ).collect());
+        for key in pool.keys.write().iter_mut() {
+            if key.key == "fake-c" { key.models.push("eligible".into()); }
+        }
+    }
+
+    fn cool_all_transient(pool: &KeyPool) -> u64 {
+        for key in ["fake-a", "fake-b"] {
+            for _ in 0..3 { pool.report_transient_failure(key, 504); }
+        }
+        let deadline = pool.provider_cooldown_until.load(Ordering::Relaxed);
+        assert!(deadline > chrono::Utc::now().timestamp() as u64);
+        deadline
+    }
+
+    #[test]
+    fn fresh_validated_key_releases_only_its_old_local_aggregate() {
+        let pool = pool();
+        let deadline = cool_all_transient(&pool);
+        add_fresh_c(&pool);
+        assert_eq!(pool.reserve_key_with_provenance("fake-c", 0, Some("eligible")).err(),
+            Some(AdmissionDenial::ProviderCooldown));
+        // No early release on a reload or an ordinary success bookkeeping call.
+        let proof = pool.begin_aggregate_recovery_validation("fake-c").unwrap();
+        pool.report_success("fake-c", None, None);
+        assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), deadline);
+        assert!(pool.finish_aggregate_recovery_validation("fake-c", proof));
+        assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.provider_fail_count.load(Ordering::Relaxed), 0);
+        for key in ["fake-a", "fake-b"] {
+            assert_eq!(pool.reserve_key_with_provenance(key, 0, Some("eligible")).err(),
+                Some(AdmissionDenial::KeyCooldown));
+        }
+        assert!(pool.reserve_key_with_provenance("fake-c", 0, Some("eligible")).is_ok());
+    }
+
+    #[test]
+    fn expired_local_timer_needs_fresh_validation_before_early_release() {
+        let pool = pool();
+        let deadline = cool_all_transient(&pool);
+        pool.keys.write()[0].cooldown_until = Some(0);
+        assert_eq!(pool.reserve_key_with_provenance("fake-a", 0, Some("eligible")).err(),
+            Some(AdmissionDenial::ProviderCooldown));
+        assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), deadline);
+        let proof = pool.begin_aggregate_recovery_validation("fake-a").unwrap();
+        pool.report_success("fake-a", None, None);
+        assert!(pool.finish_aggregate_recovery_validation("fake-a", proof));
+        assert!(pool.reserve_key_with_provenance("fake-a", 0, Some("eligible")).is_ok());
+        assert_eq!(pool.reserve_key_with_provenance("fake-b", 0, Some("eligible")).err(),
+            Some(AdmissionDenial::KeyCooldown));
+    }
+
+    #[test]
+    fn validation_older_than_later_key_limit_or_new_aggregate_cannot_release() {
+        let pool = pool();
+        let deadline = cool_all_transient(&pool);
+        add_fresh_c(&pool);
+        let proof = pool.begin_aggregate_recovery_validation("fake-c").unwrap();
+        pool.report_failure_with_retry_after("fake-c", 429, Some(600));
+        let limit_until = pool.keys.read().iter().find(|k| k.key == "fake-c").unwrap().cooldown_until;
+        pool.report_success("fake-c", None, None);
+        assert!(!pool.finish_aggregate_recovery_validation("fake-c", proof));
+        assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), deadline);
+        let keys = pool.keys.read();
+        let c = keys.iter().find(|k| k.key == "fake-c").unwrap();
+        assert_eq!(c.status, KeyStatus::RateLimited);
+        assert_eq!(c.cooldown_until, limit_until);
+        drop(keys);
+        // A fresh pool proves a newer multi-Key aggregate may be created in
+        // the very same epoch second, so using deadline alone is insufficient.
+        let renewed = self::pool();
+        cool_all_transient(&renewed);
+        add_fresh_c(&renewed);
+        let stale = renewed.begin_aggregate_recovery_validation("fake-c").unwrap();
+        for _ in 0..3 { renewed.report_transient_failure("fake-c", 504); }
+        let current = renewed.transient_aggregate_generation.lock().clone().unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&current, &stale.generation));
+        renewed.report_success("fake-c", None, None);
+        assert!(!renewed.finish_aggregate_recovery_validation("fake-c", stale));
+        assert!(renewed.provider_cooldown_until.load(Ordering::Relaxed) > chrono::Utc::now().timestamp() as u64);
+    }
+
+    #[test]
+    fn replaced_key_cannot_consume_previous_validation_evidence() {
+        let pool = pool();
+        let deadline = cool_all_transient(&pool);
+        add_fresh_c(&pool);
+        let proof = pool.begin_aggregate_recovery_validation("fake-c").unwrap();
+        assert!(pool.remove_key("fake-c"));
+        add_fresh_c(&pool);
+        pool.report_success("fake-c", None, None);
+        assert!(!pool.finish_aggregate_recovery_validation("fake-c", proof));
+        assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), deadline);
+    }
+
+    #[test]
+    fn quality_and_single_key_aggregates_have_no_early_validation_generation() {
+        let mut quality = pool();
+        quality.routing.fail_threshold = 1;
+        quality.routing.quality_threshold = 1;
+        for key in ["fake-a", "fake-b"] { quality.report_quality_failure(key, "synthetic"); }
+        assert!(quality.provider_cooldown_until.load(Ordering::Relaxed) > chrono::Utc::now().timestamp() as u64);
+        add_fresh_c(&quality);
+        assert!(quality.begin_aggregate_recovery_validation("fake-c").is_none());
+
+        let single = pool();
+        single.remove_key("fake-b");
+        for _ in 0..3 { single.report_transient_failure("fake-a", 504); }
+        assert!(single.provider_cooldown_until.load(Ordering::Relaxed) > chrono::Utc::now().timestamp() as u64);
+        add_fresh_c(&single);
+        assert!(single.begin_aggregate_recovery_validation("fake-c").is_none());
+    }
+
+    #[test]
+    fn independent_shared_capacity_breaker_remains_open_after_local_recovery() {
+        use crate::circuit_breaker::{CircuitBreaker, CircuitState};
+        use crate::error_classifier::ErrorKind;
+        let shared = CircuitBreaker::new("loopback::eligible", Default::default());
+        shared.record_failure_with_retry_after(ErrorKind::UpstreamSharedRateLimit, Some(90));
+        assert_eq!(shared.peek(), (false, CircuitState::Open));
+        let pool = pool();
+        cool_all_transient(&pool);
+        add_fresh_c(&pool);
+        let proof = pool.begin_aggregate_recovery_validation("fake-c").unwrap();
+        pool.report_success("fake-c", None, None);
+        assert!(pool.finish_aggregate_recovery_validation("fake-c", proof));
+        // The router still consults its provider+model breaker separately.
+        assert_eq!(shared.peek(), (false, CircuitState::Open));
+        assert!(shared.cooldown_remaining_secs() > 0);
+    }
+
+    #[test]
+    fn sole_active_key_keeps_existing_aggregate_policy() {
+        let mut pool = pool();
+        pool.keys.write().retain(|key| key.key == "fake-a");
+        pool.routing.quality_threshold = 5;
+        for _ in 0..3 {
+            pool.report_quality_failure("fake-a", "synthetic");
+        }
+        // On a single key the configured aggregate threshold can be reached
+        // before the separate quality threshold. Preserve that behavior.
+        assert_eq!(pool.snapshot()[0].status, KeyStatus::Available);
+        assert_eq!(pool.reserve_key_with_provenance("fake-a", 0, Some("eligible")).err(),
+            Some(AdmissionDenial::ProviderCooldown));
+    }
+
+    #[test]
+    fn late_error_from_a_removed_key_is_not_provider_evidence() {
+        let pool = pool();
+        pool.keys.write().retain(|key| key.key != "fake-a");
+        for _ in 0..3 {
+            pool.report_transient_failure("fake-a", 504);
+            pool.report_quality_failure("fake-a", "synthetic");
+            pool.force_transient_cooldown("fake-a", 504, "synthetic");
+        }
+        assert_eq!(pool.provider_fail_count.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), 0);
+        assert!(pool.reserve_key_guard("fake-b").is_some());
+    }
+}
+
+#[cfg(test)]
 mod late_outcome_tests {
     use super::*;
 
@@ -1582,6 +2029,87 @@ mod late_outcome_tests {
         drop(lease);
         assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), until);
         assert!(pool.reserve_key_with_tokens("dummy", 1).is_none());
+    }
+}
+
+#[cfg(test)]
+mod admission_provenance_tests {
+    use super::*;
+    use AdmissionDenial::*;
+
+    fn pool() -> KeyPool {
+        let mut p = KeyPool::new("loopback", vec![
+            serde_yaml::from_str("value: fake-a\ntier: free\n").unwrap(),
+            serde_yaml::from_str("value: fake-b\ntier: free\n").unwrap(),
+        ], RoutingConfig { max_key_concurrency: 1, ..Default::default() });
+        for k in p.keys.write().iter_mut() { k.models.push("eligible".into()); }
+        // The existing fast-path wrapper and the typed path read the same cap.
+        p.max_key_concurrency = 1;
+        p
+    }
+
+    #[test]
+    fn occupied_does_not_hide_quota_or_disable_ready_alternate() {
+        let p = pool();
+        let held = p.reserve_key_with_provenance("fake-a", 60, Some("eligible")).unwrap();
+        let reserve = |tokens| p.reserve_key_with_provenance("fake-a", tokens, Some("eligible"));
+        assert_eq!(reserve(20).err(), Some(OccupiedOnly));
+        let spare = p.reserve_key_with_provenance("fake-b", 20, Some("eligible")).unwrap();
+        assert!(p.reserve_key_with_tokens("fake-a", 1).is_none());
+        assert_eq!(p.reserve_key_with_provenance("fake-a", 1, Some("unknown")).err(), Some(ExactFreeScopeMismatch));
+        assert_eq!(p.reserve_key_with_provenance("not-present", 1, None).err(), Some(KeyMissing));
+        p.keys.write()[0].tpm_limit = Some(100);
+        assert_eq!(reserve(41).err(), Some(ProjectedTokenQuota));
+        assert_eq!(reserve(40).err(), Some(OccupiedDurabilityUnverified));
+        assert_eq!(p.snapshot()[0].rpd_count, 1);
+        assert_eq!(p.pending_tokens_for_key_id(&key_fingerprint("fake-a")), 60);
+        drop(held);
+        assert!(reserve(40).is_ok());
+        drop(spare);
+    }
+
+    #[test]
+    fn permanently_or_temporarily_ineligible_keys_never_report_occupied_only() {
+        let p = pool();
+        let held = p.reserve_key_with_tokens("fake-a", 1).unwrap();
+        let reserve = || p.reserve_key_with_provenance("fake-a", 1, None);
+        let now = chrono::Utc::now().timestamp() as u64;
+        p.keys.write()[0].operator_disabled = true;
+        assert_eq!(reserve().err(), Some(KeyDisabled));
+        p.keys.write()[0].operator_disabled = false;
+        p.keys.write()[0].status = KeyStatus::RateLimited;
+        p.keys.write()[0].cooldown_until = Some(now + 30);
+        assert_eq!(reserve().err(), Some(KeyCooldown));
+        p.provider_cooldown_until.store(now + 30, Ordering::Relaxed);
+        assert_eq!(reserve().err(), Some(ProviderCooldown));
+        p.provider_cooldown_until.store(0, Ordering::Relaxed);
+        p.keys.write()[0].status = KeyStatus::Available;
+        p.keys.write()[0].cooldown_until = None;
+        p.keys.write()[0].quota_restore_pending = true;
+        assert_eq!(reserve().err(), Some(LedgerRestorePending));
+        p.keys.write()[0].quota_restore_pending = false;
+        p.keys.write()[0].rpd_limit = Some(0);
+        assert_eq!(reserve().err(), Some(LocalQuotaExhausted));
+        assert_eq!(p.snapshot()[0].rpd_count, 1);
+        drop(held);
+    }
+
+    #[test]
+    fn failed_sqlite_checkpoint_is_not_capacity() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("test.db");
+        let mut p = pool();
+        p.keys.write()[0].rpd_limit = Some(10);
+        p.attach_quota_journal(Some(std::sync::Arc::new(super::super::QuotaJournal::open(&file).unwrap())));
+        let lock = rusqlite::Connection::open(&file).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let denied = p.reserve_key_with_provenance("fake-a", 1, None).err();
+        assert_eq!(denied, Some(LedgerCheckpointFailed));
+        assert_eq!(format!("{denied:?}"), "Some(LedgerCheckpointFailed)");
+        assert_eq!(p.snapshot()[0].rpd_count, 0);
+        assert_eq!(p.snapshot()[0].in_flight.load(Ordering::Relaxed), 0);
+        lock.execute_batch("ROLLBACK").unwrap();
+        assert!(p.reserve_key_with_provenance("fake-a", 1, None).is_ok());
     }
 }
 
@@ -1632,3 +2160,7 @@ mod dual_limit_tests {
         assert!(restarted.reserve_key_with_tokens("dummy",31).is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "termination_repair_tests.rs"]
+mod termination_repair_tests;

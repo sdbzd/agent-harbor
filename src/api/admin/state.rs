@@ -212,7 +212,7 @@ pub async fn admin_status(State(state): State<AppState>) -> Json<serde_json::Val
 pub fn persist_state(state: &AppState) -> Result<(), String> {
     static SNAPSHOT_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let _snapshot_lock = SNAPSHOT_LOCK.lock();
-    let keyhub_snapshot = state.keyhub.snapshot();
+    let keyhub_snapshot = state.keyhub.health_snapshot();
 
     let mut persisted = crate::state::PersistedState::new();
     for (provider, keys) in keyhub_snapshot {
@@ -243,14 +243,7 @@ pub fn persist_state(state: &AppState) -> Result<(), String> {
     // 防固化护栏删除；透传保持直拷。
     persisted.provider_gates = state.provider_gates.read().clone();
     // ㉑ key 禁用集持久（provider → 指纹列表）
-    persisted.disabled_keys = state
-        .config
-        .load()
-        .providers
-        .iter()
-        .map(|(n, p)| (n.clone(), p.disabled_keys.clone()))
-        .filter(|(_, v)| !v.is_empty())
-        .collect();
+    persisted.disabled_keys = state.keyhub.saved_operator_switches();
 
     persisted.model_fallbacks = state.model_fallbacks.read().clone();
     persisted.route_learning = state.route_learning.snapshot();
@@ -561,6 +554,9 @@ fn admin_key_status_json(k: crate::models::KeyState) -> serde_json::Value {
         "key": key,
         "tier": k.tier,
         "status": k.status,
+        "operator_disabled": k.admission_disabled(),
+        "disabled_by_config": k.disabled_by_config,
+        "in_flight": k.in_flight.load(std::sync::atomic::Ordering::Relaxed),
         "success_count": k.success_count,
         "fail_count": k.fail_count,
         "total_fail_count": k.total_fail_count,

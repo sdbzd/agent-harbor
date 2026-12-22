@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Read-only verification of checked-in SQLite templates; never open live state."""
+from contextlib import closing
 import pathlib
 import sqlite3
 import sys
@@ -12,7 +13,9 @@ def inspect(path):
     for suffix in ("-wal", "-shm", "-journal"):
         if pathlib.Path(str(path) + suffix).exists():
             raise ValueError(f"unexpected runtime sidecar: {path}{suffix}")
-    with sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True) as db:
+    # A sqlite3 connection context only manages the transaction. Close the
+    # read-only file explicitly so a verified archive can be removed on Windows.
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
         if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError(f"integrity check failed: {path}")
         schema = db.execute(

@@ -12,9 +12,29 @@ use super::pool::KeyPool;
 use super::selection::*;
 use super::types::*;
 
+/// Recheck and clear the paired aggregate state while the same key-pool
+/// write lock used by success and failure reporting is held.
+fn provider_cooling_locked(
+    pool: &KeyPool,
+    _keys: &parking_lot::RwLockWriteGuard<'_, Vec<KeyState>>,
+    now: u64,
+) -> bool {
+    let deadline = pool.provider_cooldown_until.load(Ordering::Relaxed);
+    if deadline > now {
+        return true;
+    }
+    if deadline != 0 {
+        pool.clear_provider_aggregate();
+    }
+    false
+}
+
 /// KeyHub: manages key pools for all providers.
 pub struct KeyHub {
     pools: DashMap<String, KeyPool>,
+    // Durable API switches, separate from YAML and provider health. The map
+    // also retains intent while a configured provider is temporarily offline.
+    operator_switches: parking_lot::RwLock<std::collections::HashMap<String, Vec<String>>>,
     routing: parking_lot::RwLock<RoutingConfig>,
     journal: Option<std::sync::Arc<super::QuotaJournal>>,
 }
@@ -24,6 +44,7 @@ impl KeyHub {
     pub fn new(routing: RoutingConfig) -> Self {
         Self {
             pools: DashMap::new(),
+            operator_switches: Default::default(),
             routing: parking_lot::RwLock::new(routing),
             journal: None,
         }
@@ -33,6 +54,19 @@ impl KeyHub {
         let mut hub = Self::new(routing);
         hub.journal = Some(std::sync::Arc::new(journal));
         hub
+    }
+
+    /// Maintenance only; healthy credentials perform no additional SQL.
+    pub fn retry_pending_quota_restores(&self) -> usize {
+        self.pools.iter().map(|pool| pool.retry_pending_quota_restore()).sum()
+    }
+
+    /// Reconcile only known idle uncapped settlements before a clean exit.
+    /// The time bound is shared; a final SQLite attempt uses its existing bounded timeout.
+    pub fn retry_idle_dirty_settlements(&self) -> usize {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(750);
+        self.pools.iter().take_while(|_| std::time::Instant::now() < deadline)
+            .map(|pool| pool.retry_idle_dirty_settlements(deadline)).sum()
     }
 
     pub(crate) fn update_routing(&self, routing: &RoutingConfig) {
@@ -48,6 +82,8 @@ impl KeyHub {
         let key_count = keys.len();
         let mut pool = KeyPool::new(provider_name, keys, self.routing.read().clone());
         pool.attach_quota_journal(self.journal.clone());
+        let switches = self.operator_switches.read();
+        apply_operator_switches(&pool, switches.get(provider_name));
         self.pools.insert(provider_name.to_string(), pool);
         tracing::info!(provider = %provider_name, keys_count = key_count, "Registered provider keys");
     }
@@ -75,6 +111,22 @@ impl KeyHub {
         }
     }
 
+    /// Called immediately before an explicit, real Key validation dispatch.
+    pub(crate) fn begin_aggregate_recovery_validation(
+        &self, provider: &str, key: &str,
+    ) -> Option<super::AggregateRecoveryProbe> {
+        self.pools.get(provider)?.begin_aggregate_recovery_validation(key)
+    }
+
+    /// Only local KeyPool aggregate state is eligible for early recovery.
+    /// The separate provider/model circuit breaker and quota gates are unchanged.
+    pub(crate) fn finish_aggregate_recovery_validation(
+        &self, provider: &str, key: &str, probe: super::AggregateRecoveryProbe,
+    ) -> bool {
+        self.pools.get(provider).is_some_and(|pool|
+            pool.finish_aggregate_recovery_validation(key, probe))
+    }
+
     /// Remove a provider and all its keys (hot reload: provider deleted).
     pub fn remove_provider(&self, provider_name: &str) {
         if self.pools.remove(provider_name).is_some() {
@@ -93,11 +145,14 @@ impl KeyHub {
     /// Update a provider's keys while preserving state for existing keys.
     /// Used by hot reload when keys change but provider remains.
     pub fn update_provider_keys(&self, provider_name: &str, keys: Vec<KeyConfig>) {
+        let switches = self.operator_switches.read();
         if let Some(pool) = self.pools.get(provider_name) {
             pool.update_keys(keys.clone());
+            apply_operator_switches(&pool, switches.get(provider_name));
             tracing::info!(provider = %provider_name, keys_count = keys.len(), "Updated provider keys (preserved state)");
         } else {
-            // Provider doesn't exist yet, register it
+            // Register takes its own switch read lock; never nest it.
+            drop(switches);
             self.register_provider(provider_name, keys);
         }
     }
@@ -193,6 +248,21 @@ impl KeyHub {
 
     pub fn reserve_key_with_tokens(&self, provider_name: &str, key: &str, estimate: u64) -> Option<InFlightGuard> {
         self.pools.get(provider_name)?.reserve_key_with_tokens(key, estimate)
+    }
+
+    pub(crate) fn reserve_exact_free_key(&self, provider: &str, key: &str, estimate: u64, canonical: &str) -> Option<InFlightGuard> {
+        self.pools.get(provider)?.reserve_key_matching(key, estimate, Some(canonical))
+    }
+
+    /// Opt-in authoritative provenance for a future isolated waiting
+    /// experiment. Existing router callers keep the Option hot path; this
+    /// method does not queue, emit diagnostics, or change release policy.
+    #[allow(dead_code)]
+    pub(crate) fn reserve_with_provenance(
+        &self, provider: &str, key: &str, estimate: u64, exact_free_model: Option<&str>,
+    ) -> Result<InFlightGuard, AdmissionDenial> {
+        self.pools.get(provider).ok_or(AdmissionDenial::ProviderMissing)?
+            .reserve_key_with_provenance(key, estimate, exact_free_model)
     }
 
     pub fn pending_tokens_for_key_id(&self, provider_name: &str, key_id: &str) -> u64 {
@@ -382,7 +452,7 @@ impl KeyHub {
                     .keys
                     .read()
                     .iter()
-                    .filter(|k| k.status == crate::models::KeyStatus::Probing && k.tier == crate::config::KeyTier::Free)
+                    .filter(|k| k.effective_status() == crate::models::KeyStatus::Probing && k.tier == crate::config::KeyTier::Free)
                     .map(|k| k.key.clone())
                     .collect();
                 (entry.key().clone(), keys)
@@ -604,13 +674,33 @@ impl KeyHub {
 
     /// Get a snapshot of all key pools.
     pub fn snapshot(&self) -> Vec<(String, Vec<KeyState>)> {
+        self.snapshot_inner(false)
+    }
+
+    pub(crate) fn health_snapshot(&self) -> Vec<(String, Vec<KeyState>)> {
+        self.snapshot_inner(true)
+    }
+
+    fn snapshot_inner(&self, preserve_health: bool) -> Vec<(String, Vec<KeyState>)> {
         self.pools
             .iter()
             .map(|entry| {
-                let (name, pool) = (entry.key().clone(), entry.value().snapshot());
+                let (name, pool) = (entry.key().clone(), entry.value().masked_snapshot(preserve_health));
                 (name, pool)
             })
             .collect()
+    }
+
+    /// Snapshot the same local per-key concurrency cap used by reservation
+    /// along with live leases. Zero means no configured cap, not proof of
+    /// upstream spare capacity. The atomic KeyHub reservation is authoritative.
+    pub(crate) fn dispatch_load_by_provider(
+        &self, provider: &str,
+    ) -> (u32, std::collections::HashMap<String, u32>) {
+        let Some(pool) = self.pools.get(provider) else { return Default::default(); };
+        let keys = pool.keys.read();
+        let leases = keys.iter().map(|k| (key_fingerprint(&k.key), k.in_flight.load(Ordering::Relaxed))).collect();
+        (pool.max_key_concurrency, leases)
     }
 
     /// Get raw-key route candidates for internal model selection.
@@ -618,26 +708,55 @@ impl KeyHub {
         &self,
         allow_paid: bool,
     ) -> Vec<(String, Vec<RouteKeyCandidate>)> {
+        self.routing_candidate_infos_inner(allow_paid, false)
+    }
+
+    /// Preview uses the current eligibility snapshot, never the legacy
+    /// strategy's historical Key order. Diagnostic reads remain read-only.
+    pub(crate) fn routing_candidate_infos_without_ranking(
+        &self, allow_paid: bool, diagnostic: bool,
+    ) -> Vec<(String, Vec<RouteKeyCandidate>)> {
+        self.routing_candidate_infos_inner(allow_paid, diagnostic)
+    }
+
+    fn routing_candidate_infos_inner(&self, allow_paid: bool, preview: bool) -> Vec<(String, Vec<RouteKeyCandidate>)> {
         self.pools
             .iter()
             .map(|entry| {
                 let provider_name = entry.key().clone();
                 let pool = entry.value();
                 let now = chrono::Utc::now().timestamp() as u64;
-                let cooldown_until = pool.provider_cooldown_until.load(Ordering::Relaxed);
-                if cooldown_until > 0 {
-                    if now < cooldown_until {
-                        return (provider_name, Vec::new());
-                    }
-                    pool.provider_cooldown_until.store(0, Ordering::Relaxed);
-                    pool.provider_fail_count.store(0, Ordering::Relaxed);
+                if pool.provider_cooldown_until.load(Ordering::Relaxed) > now {
+                    return (provider_name, Vec::new());
                 }
 
-                let mut keys = pool.keys.write();
-                pool.recover_expired(&mut keys);
-                for key in keys.iter_mut() {
-                    key.reset_rate_windows(now);
-                }
+                // Diagnostic requests must not mutate live recovery state.
+                let mut preview_keys;
+                let mut live_keys;
+                let keys: &mut [crate::models::KeyState] = if preview {
+                    let snapshot = pool.keys.read();
+                    if pool.provider_cooldown_until.load(Ordering::Relaxed) > now {
+                        return (provider_name, Vec::new());
+                    }
+                    preview_keys = snapshot.clone();
+                    drop(snapshot);
+                    for key in &mut preview_keys {
+                        if (key.status == KeyStatus::Probing && key.cooldown_until.is_none())
+                            || (matches!(key.status, KeyStatus::Cooldown | KeyStatus::RateLimited)
+                                && key.cooldown_until.is_some_and(|until| now >= until)) {
+                            key.status = KeyStatus::Available;
+                        }
+                    }
+                    &mut preview_keys
+                } else {
+                    live_keys = pool.keys.write();
+                    if provider_cooling_locked(pool, &live_keys, now) {
+                        return (provider_name, Vec::new());
+                    }
+                    pool.recover_expired(&mut live_keys);
+                    &mut live_keys
+                };
+                for key in keys.iter_mut() { key.reset_rate_windows(now); }
                 let candidates = keys
                     .iter()
                     .filter(|key| is_request_selectable(key, now))
@@ -651,7 +770,9 @@ impl KeyHub {
                         last_error_status: key.last_error_status,
                         quota_headroom: key_quota_headroom(key, now),
                         quota_capacity: key_request_capacity(key),
-                        usage_sort_key: key_usage_sort_key(key, now),
+                        quota: quota_snapshot(key, &provider_name, now,
+                            pool.pending_tokens_for_key_id(&key_fingerprint(&key.key))),
+                        usage_sort_key: key_usage_sort_key_for_selection(key, now),
                     })
                     .collect();
                 (provider_name, candidates)
@@ -669,7 +790,15 @@ impl KeyHub {
         &self,
         allow_paid: bool,
     ) -> Vec<(String, Vec<RouteKeyCandidate>)> {
-        let mut infos = self.routing_candidate_infos(allow_paid);
+        self.routing_candidate_infos_with_order(allow_paid, false)
+    }
+
+    pub(crate) fn routing_candidate_infos_preview(&self, allow_paid: bool) -> Vec<(String, Vec<RouteKeyCandidate>)> {
+        self.routing_candidate_infos_with_order(allow_paid, true)
+    }
+
+    fn routing_candidate_infos_with_order(&self, allow_paid: bool, preview: bool) -> Vec<(String, Vec<RouteKeyCandidate>)> {
+        let mut infos = self.routing_candidate_infos_inner(allow_paid, preview);
         for (provider_name, keys) in infos.iter_mut() {
             match self.routing.read().strategy {
                 RoutingStrategy::LeastRate | RoutingStrategy::LoadBalance => {
@@ -695,13 +824,13 @@ impl KeyHub {
                 RoutingStrategy::RoundRobin | RoutingStrategy::Conditional => {
                     // 按池取偏移：共享计数器会让一次调用推进「池数」步，
                     // 池数能被池大小整除时所有池都钉在同一把 key 上。
-                    if let Some(pool) = self.pools.get(provider_name.as_str()) {
+                    if !preview && let Some(pool) = self.pools.get(provider_name.as_str()) {
                         let shift = pool.next_rotation_shift(keys.len());
                         keys.rotate_left(shift);
                     }
                 }
                 RoutingStrategy::Random => {
-                    if keys.len() > 1 {
+                    if !preview && keys.len() > 1 {
                         let shift = rand::random::<usize>() % keys.len();
                         keys.rotate_left(shift);
                     }
@@ -745,19 +874,29 @@ impl KeyHub {
         let now = chrono::Utc::now().timestamp() as u64;
         let mut keys = pool.keys.write();
         pool.recover_expired(&mut keys);
-        let mut candidates: Vec<u64> = keys
-            .iter()
-            .filter_map(|k| k.cooldown_until)
-            .filter(|until| *until > now)
-            .collect();
         let pcb = pool.provider_cooldown_until.load(Ordering::Relaxed);
-        if pcb > now {
-            candidates.push(pcb);
-        }
-        candidates
-            .iter()
-            .map(|until| (until - now).clamp(1, 3600))
+        // A key cannot recover before BOTH cooldowns have elapsed.
+        // Paid/disabled credentials must never determine free capacity.
+        keys.iter()
+            .filter(|k| k.tier == KeyTier::Free && k.effective_status() != KeyStatus::Disabled)
+            .filter_map(|k| {
+                let until = k.cooldown_until.unwrap_or(0).max(pcb);
+                (until > now).then(|| until - now)
+            })
             .min()
+    }
+
+    /// Earliest local re-admission time for this exact credential, not an
+    /// upstream guarantee. A provider cooldown and key cooldown must BOTH end.
+    pub(crate) fn key_recovery_secs(&self, provider: &str, api_key: &str) -> Option<u64> {
+        let pool = self.pools.get(provider)?;
+        let now = chrono::Utc::now().timestamp() as u64;
+        let keys = pool.keys.read();
+        let key = keys.iter().find(|k| k.key == api_key)?;
+        if key.effective_status() == KeyStatus::Disabled { return None; }
+        let until = key.cooldown_until.unwrap_or(0)
+            .max(pool.provider_cooldown_until.load(Ordering::Relaxed));
+        (until > now).then(|| until - now)
     }
 
     pub fn provider_key_status_summary(&self, provider_name: &str) -> String {
@@ -783,14 +922,14 @@ impl KeyHub {
                 let mut paid_or_unknown = 0usize;
 
                 for key in keys.iter() {
-                    if key.status == KeyStatus::Available && !key.is_rate_limited(now) {
+                    if key.effective_status() == KeyStatus::Available && !key.is_rate_limited(now) {
                         available += 1;
                     }
                     if key.tier != KeyTier::Free {
                         paid_or_unknown += 1;
                         continue;
                     }
-                    match key.status {
+                    match key.effective_status() {
                         KeyStatus::Available if !key.is_rate_limited(now) => free_available += 1,
                         KeyStatus::Available => free_rate_limited += 1,
                         KeyStatus::Probing => free_probing += 1,
@@ -826,7 +965,7 @@ impl KeyHub {
                     key.reset_rate_windows(now);
                 }
                 keys.iter()
-                    .filter(|key| key.status == KeyStatus::Available && !key.is_rate_limited(now))
+                    .filter(|key| key.effective_status() == KeyStatus::Available && !key.is_rate_limited(now))
                     .map(|key| (key.key.clone(), key.tier))
                     .collect()
             })
@@ -845,14 +984,25 @@ impl KeyHub {
                 }
                 keys.iter()
                     .filter(|key| {
-                        (key.status == KeyStatus::Available && !key.is_rate_limited(now))
+                        !key.admission_disabled() && (
+                            (key.status == KeyStatus::Available && !key.is_rate_limited(now))
                             || key.status == KeyStatus::Disabled
                             || key.status == KeyStatus::Probing
+                        )
                     })
                     .map(|key| (key.key.clone(), key.tier))
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Recheck admission after collecting probe candidates; an operator stop
+    /// is not a credential-recovery probe.
+    pub(crate) fn model_probe_status(&self, provider_name: &str, key: &str) -> Option<KeyStatus> {
+        let pool = self.pools.get(provider_name)?;
+        let keys = pool.keys.read();
+        keys.iter().find(|state| state.key == key && !state.admission_disabled())
+            .map(|state| state.status)
     }
 
     pub fn key_status(&self, provider_name: &str, key: &str) -> Option<KeyStatus> {
@@ -861,7 +1011,7 @@ impl KeyHub {
                     .read()
                     .iter()
                     .find(|state| state.key == key)
-                    .map(|state| state.status)
+                    .map(KeyState::effective_status)
             })
         }
 
@@ -910,6 +1060,17 @@ impl KeyHub {
                 state.models_last_error = error.to_string();
             }
         }
+    }
+
+    /// Snapshot preflight only: the actual reservation remains authoritative.
+    /// Unknown limits are not interpreted as exhausted.
+    pub(crate) fn retain_capacity(&self, provider:&str, candidates:&mut Vec<String>, tokens:u64) {
+        let Some(pool)=self.pools.get(provider) else { candidates.clear(); return; };
+        let now=chrono::Utc::now().timestamp() as u64;
+        let keys=pool.keys.read();
+        candidates.retain(|candidate| keys.iter().find(|k| &k.key==candidate)
+            .is_some_and(|k| quota_snapshot(k,provider,now,
+                pool.pending_tokens_for_key_id(&key_fingerprint(&k.key))).request_slots(tokens)!=Some(0)));
     }
 
     pub fn free_candidates(
@@ -996,7 +1157,7 @@ impl KeyHub {
             .map(|pool| {
                 let keys = pool.keys.read();
                 keys.iter()
-                    .filter(|k| k.tier == KeyTier::Free && k.status == KeyStatus::RateLimited)
+                    .filter(|k| k.tier == KeyTier::Free && k.effective_status() == KeyStatus::RateLimited)
                     .map(|k| k.key.clone())
                     .collect()
             })
@@ -1145,7 +1306,7 @@ impl KeyHub {
             // 把同渠道备选模型连坐挡掉（serving=[] → 备选 404）。
             let serves = keys.iter().any(|key| {
                 key.tier == KeyTier::Free
-                    && key.status != crate::models::KeyStatus::Disabled
+                    && key.effective_status() != crate::models::KeyStatus::Disabled
                     && key.models.iter().any(|m| m == model)
             });
             if serves {
@@ -1252,29 +1413,39 @@ impl KeyHub {
         None
     }
 
-    /// ㉑ 控制台禁用/启用某把 key（按指纹）。改内存 KeyState.status 并返回
-/// 改后状态；持久化由调用方负责（PersistedState.disabled_keys）。
-pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool) -> Option<KeyState> {
-    let pool = self.pools.get(provider)?;
-    let mut keys = pool.keys.write();
-    for k in keys.iter_mut() {
-        // 按注册时烘焙的 key_id（稳定指纹）匹配——pool 内存里的 key 值可能
-        // 已被 snapshot 掩码，直接对掩码求指纹会错位。
-        if k.key_id == fingerprint {
-            if disabled {
-                k.status = KeyStatus::Disabled;
-                k.availability_reason = Some("operator_disabled".to_string());
-            } else if k.status == KeyStatus::Disabled {
-                k.status = KeyStatus::Available;
-                k.availability_reason = None;
-            }
-            return Some(k.clone());
-        }
+    /// Restore before registering any pools on cold start.
+    pub fn load_operator_switches(&self, switches: std::collections::HashMap<String, Vec<String>>) {
+        *self.operator_switches.write() = switches;
     }
-    None
-}
 
-/// Whether any key anywhere has discovered inventory loaded.
+    pub(crate) fn saved_operator_switches(&self) -> std::collections::HashMap<String, Vec<String>> {
+        self.operator_switches.read().clone()
+    }
+
+    /// Set admission under the same pool lock used to reserve a key. Existing
+    /// leases settle normally, including provider health and quota evidence.
+    pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool) -> Option<KeyState> {
+        let mut switches = self.operator_switches.write();
+        let pool = self.pools.get(provider)?;
+        let mut keys = pool.keys.write();
+        let key = keys.iter_mut().find(|key| key.key_id == fingerprint)?;
+        if disabled && !key.disabled_by_config {
+            let ids = switches.entry(provider.to_string()).or_default();
+            if !ids.iter().any(|id| id == fingerprint) {
+                ids.push(fingerprint.to_string());
+            }
+            key.operator_disabled = true;
+        } else if !key.disabled_by_config {
+            if let Some(ids) = switches.get_mut(provider) {
+                ids.retain(|id| id != fingerprint);
+                if ids.is_empty() { switches.remove(provider); }
+            }
+            key.operator_disabled = false;
+        }
+        Some(key.clone())
+    }
+
+    /// Whether any key anywhere has discovered inventory loaded.
     /// Guards diagnostics from claiming model_not_found before discovery ran.
     pub fn any_inventory_loaded(&self) -> bool {
         self.pools.iter().any(|entry| {
@@ -1291,21 +1462,18 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
             .map(|pool| {
                 // Provider-level cooldown check
                 let now = chrono::Utc::now().timestamp() as u64;
-                let cooldown_until = pool.provider_cooldown_until.load(Ordering::Relaxed);
-                if cooldown_until > 0 {
-                    if now < cooldown_until {
-                        tracing::debug!(
-                            provider = %provider_name,
-                            "Provider in cooldown, skipping candidate selection"
-                        );
-                        return vec![];
-                    }
-                    // Expired cooldown — reset
-                    pool.provider_cooldown_until.store(0, Ordering::Relaxed);
-                    pool.provider_fail_count.store(0, Ordering::Relaxed);
+                if pool.provider_cooldown_until.load(Ordering::Relaxed) > now {
+                    tracing::debug!(
+                        provider = %provider_name,
+                        "Provider in cooldown, skipping candidate selection"
+                    );
+                    return vec![];
                 }
 
                 let mut keys = pool.keys.write();
+                if provider_cooling_locked(&pool, &keys, now) {
+                    return vec![];
+                }
                 pool.recover_expired(&mut keys);
                 // Reset rate windows for all keys
                 for k in keys.iter_mut() {
@@ -1321,21 +1489,37 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
                     let allowlist = crate::model_allowlist::allowlist();
                     allowlist.is_enabled() && allowlist.permits_on(model, provider_name)
                 };
-                keys.iter()
-                    .filter(|key| {
-                        key.tier == KeyTier::Free
-                            && is_request_selectable(key, now)
-                            && (key.models.iter().any(|candidate| candidate == model)
-                                || key.models.is_empty()
-                                || released_here)
-                    })
+                let serves_model = |key: &KeyState| {
+                    key.models.iter().any(|candidate| candidate == model)
+                        || key.models.is_empty() || released_here
+                };
+                let candidates: Vec<_> = keys.iter()
+                    .filter(|key| key.tier == KeyTier::Free
+                        && is_request_selectable(key, now) && serves_model(key))
                     .map(|key| FreeKeyCandidate {
                         key: key.key.clone(),
                         usage_sort_key: key_usage_sort_key_for_selection(key, now),
                         fail_count: key.fail_count,
                         total_fail_count: key.total_fail_count,
                     })
-                    .collect()
+                    .collect();
+                // A readout from the same candidate snapshot, not a retry
+                // hint. Disabled/cooling or un-restored keys are not counted.
+                if candidates.is_empty() && tracing::enabled!(tracing::Level::DEBUG) {
+                    let exhausted = keys.iter().filter(|key| {
+                        key.tier == KeyTier::Free && !key.quota_restore_pending
+                            && serves_model(key)
+                            && key.effective_status() == KeyStatus::Available
+                            && key.is_rate_limited(now)
+                    }).count();
+                    drop(keys);
+                    if exhausted > 0 {
+                        tracing::debug!(provider = %provider_name, stage = "local_candidate_rejected",
+                            reason = "local_quota_window_exhausted", exhausted,
+                            "Matching free keys excluded by local request or token quota");
+                    }
+                }
+                candidates
             })
             .unwrap_or_default()
     }
@@ -1346,20 +1530,18 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
             .map(|pool| {
                 // Provider-level cooldown check
                 let now = chrono::Utc::now().timestamp() as u64;
-                let cooldown_until = pool.provider_cooldown_until.load(Ordering::Relaxed);
-                if cooldown_until > 0 {
-                    if now < cooldown_until {
-                        tracing::debug!(
-                            provider = %provider_name,
-                            "Provider in cooldown, skipping provider-level candidate selection"
-                        );
-                        return vec![];
-                    }
-                    pool.provider_cooldown_until.store(0, Ordering::Relaxed);
-                    pool.provider_fail_count.store(0, Ordering::Relaxed);
+                if pool.provider_cooldown_until.load(Ordering::Relaxed) > now {
+                    tracing::debug!(
+                        provider = %provider_name,
+                        "Provider in cooldown, skipping provider-level candidate selection"
+                    );
+                    return vec![];
                 }
 
                 let mut keys = pool.keys.write();
+                if provider_cooling_locked(&pool, &keys, now) {
+                    return vec![];
+                }
                 pool.recover_expired(&mut keys);
                 for key in keys.iter_mut() {
                     key.reset_rate_windows(now);
@@ -1384,21 +1566,18 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
         self.pools.get(provider_name).and_then(|pool| {
             // Provider-level cooldown check
             let now = chrono::Utc::now().timestamp() as u64;
-            let cooldown_until = pool.provider_cooldown_until.load(Ordering::Relaxed);
-            if cooldown_until > 0 {
-                if now < cooldown_until {
-                    tracing::debug!(
-                        provider = %provider_name,
-                        "Provider in cooldown, any_free_key returns None"
-                    );
-                    return None;
-                }
-                // Expired cooldown — reset
-                pool.provider_cooldown_until.store(0, Ordering::Relaxed);
-                pool.provider_fail_count.store(0, Ordering::Relaxed);
+            if pool.provider_cooldown_until.load(Ordering::Relaxed) > now {
+                tracing::debug!(
+                    provider = %provider_name,
+                    "Provider in cooldown, any_free_key returns None"
+                );
+                return None;
             }
 
             let mut keys = pool.keys.write();
+            if provider_cooling_locked(&pool, &keys, now) {
+                return None;
+            }
             pool.recover_expired(&mut keys);
             for k in keys.iter_mut() {
                 k.reset_rate_windows(now);
@@ -1406,7 +1585,7 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
             keys.iter()
                 .find(|k| {
                     k.tier == KeyTier::Free
-                        && k.status == KeyStatus::Available
+                        && k.effective_status() == KeyStatus::Available
                         && !k.is_rate_limited(now)
                 })
                 .map(|k| k.key.clone())
@@ -1419,20 +1598,18 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
         self.pools.get(provider_name).and_then(|pool| {
             // Provider-level cooldown check
             let now = chrono::Utc::now().timestamp() as u64;
-            let cooldown_until = pool.provider_cooldown_until.load(Ordering::Relaxed);
-            if cooldown_until > 0 {
-                if now < cooldown_until {
-                    tracing::debug!(
-                        provider = %provider_name,
-                        "Provider in cooldown, paid_candidate_for_model returns None"
-                    );
-                    return None;
-                }
-                pool.provider_cooldown_until.store(0, Ordering::Relaxed);
-                pool.provider_fail_count.store(0, Ordering::Relaxed);
+            if pool.provider_cooldown_until.load(Ordering::Relaxed) > now {
+                tracing::debug!(
+                    provider = %provider_name,
+                    "Provider in cooldown, paid_candidate_for_model returns None"
+                );
+                return None;
             }
 
             let mut keys = pool.keys.write();
+            if provider_cooling_locked(&pool, &keys, now) {
+                return None;
+            }
             pool.recover_expired(&mut keys);
             for k in keys.iter_mut() {
                 k.reset_rate_windows(now);
@@ -1447,7 +1624,7 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
                         allowlist.is_enabled() && allowlist.permits_on(model, provider_name)
                     };
                     k.tier == KeyTier::Paid
-                        && k.status == KeyStatus::Available
+                        && k.effective_status() == KeyStatus::Available
                         && !k.is_rate_limited(now)
                         && (k.models.iter().any(|candidate| candidate == model)
                             || k.models.is_empty()
@@ -1470,7 +1647,7 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
                     .value()
                     .snapshot()
                     .iter()
-                    .filter(|k| k.tier == KeyTier::Free && k.status == KeyStatus::Available)
+                    .filter(|k| k.tier == KeyTier::Free && k.effective_status() == KeyStatus::Available)
                     .map(|k| k.models.len())
                     .sum();
                 (provider, model_count)
@@ -1497,7 +1674,7 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
             }
             for key in keys.iter().filter(|key| {
                 key.tier == KeyTier::Free
-                    && key.status == KeyStatus::Available
+                    && key.effective_status() == KeyStatus::Available
                     && !key.is_rate_limited(now)
             }) {
                 models.extend(
@@ -1527,7 +1704,7 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
         for (provider, keys) in self.snapshot() {
             for key in keys
                 .into_iter()
-                .filter(|key| key.tier == KeyTier::Free && key.status != KeyStatus::Disabled)
+                .filter(|key| key.tier == KeyTier::Free && key.effective_status() != KeyStatus::Disabled)
             {
                 models.extend(
                     key.models
@@ -1542,6 +1719,57 @@ pub fn set_key_disabled(&self, provider: &str, fingerprint: &str, disabled: bool
     }
 }
 
+
+fn apply_operator_switches(pool: &KeyPool, ids: Option<&Vec<String>>) {
+    for key in pool.keys.write().iter_mut() {
+        key.operator_disabled = ids.is_some_and(|ids| ids.contains(&key.key_id));
+    }
+}
+
+#[cfg(test)]
+mod operator_switch_tests {
+    use super::*;
+
+    #[test]
+    fn late_unauthorized_response_is_preserved_beneath_disable_switch() {
+        let hub = KeyHub::new(RoutingConfig::default());
+        hub.register_provider("local", vec![KeyConfig::from("one"), KeyConfig::from("two")]);
+        let id = key_fingerprint("one");
+        let old = hub.reserve_key_guard("local", "one").unwrap();
+        hub.set_key_disabled("local", &id, true).unwrap();
+        assert!(hub.reserve_key_guard("local", "one").is_none());
+        assert!(hub.reserve_key_guard("local", "two").is_some());
+        assert!(!hub.model_probe_keys("local").iter().any(|(key, _)| key == "one"));
+        assert_eq!(hub.model_probe_status("local", "one"), None);
+        assert_eq!(hub.set_key_disabled("local", &id, true).unwrap().in_flight.load(Ordering::Relaxed), 1);
+        hub.report_failure("local", "one", 401);
+        drop(old);
+        let persisted_status = &hub.health_snapshot()[0].1[0];
+        assert_eq!(persisted_status.availability_reason.as_deref(), Some("auth_failed"));
+        hub.set_key_disabled("local", &id, false).unwrap();
+        assert!(hub.reserve_key_guard("local", "one").is_none());
+        assert!(hub.saved_operator_switches().is_empty());
+        assert_eq!(hub.key_status("local", "one"), Some(KeyStatus::Disabled));
+    }
+
+    #[test]
+    fn yaml_hold_is_independent_from_operator_switches_and_reload() {
+        let hub = KeyHub::new(RoutingConfig::default());
+        let id = key_fingerprint("one");
+        let configured: KeyConfig = serde_yaml::from_str("value: one\ndisabled: true").unwrap();
+        hub.register_provider("local", vec![configured]);
+        assert!(hub.set_key_disabled("local", &id, true).unwrap().admission_disabled());
+        assert!(hub.set_key_disabled("local", &id, false).unwrap().disabled_by_config);
+        assert!(hub.saved_operator_switches().is_empty());
+        assert!(hub.reserve_key_guard("local", "one").is_none());
+        hub.update_provider_keys("local", vec![KeyConfig::from("one")]);
+        assert!(hub.reserve_key_guard("local", "one").is_some());
+        hub.set_key_disabled("local", &id, true).unwrap();
+        hub.remove_provider("local");
+        hub.register_provider("local", vec![KeyConfig::from("one")]);
+        assert!(hub.reserve_key_guard("local", "one").is_none());
+    }
+}
 
 #[cfg(test)]
 mod quota_sync_tests {
@@ -1582,5 +1810,70 @@ mod dual_constraint_sync_tests {
         assert_eq!(state.rpd_limit, Some(100));
         assert_eq!(state.tpm_limit, Some(100));
         assert_eq!(state.quota_constraints.tpm.official, Some(300));
+    }
+}
+
+#[cfg(test)]
+mod aggregate_expiry_tests {
+    use super::*;
+
+    #[test]
+    fn routing_expiry_rechecks_a_renewed_paired_state_under_key_lock() {
+        let pool = KeyPool::new("test", vec![KeyConfig::from("dummy")], RoutingConfig::default());
+        pool.provider_cooldown_until.store(9, Ordering::Relaxed);
+        assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), 9);
+        // Force the writer to win between the first observation and the
+        // candidate acquiring the existing lock.
+        {
+            let _writer = pool.keys.write();
+            pool.provider_cooldown_until.store(60, Ordering::Relaxed);
+            pool.provider_fail_count.store(4, Ordering::Relaxed);
+        }
+        let keys = pool.keys.write();
+        assert!(provider_cooling_locked(&pool, &keys, 10));
+        assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), 60);
+        assert_eq!(pool.provider_fail_count.load(Ordering::Relaxed), 4);
+        assert!(!provider_cooling_locked(&pool, &keys, 60));
+        assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.provider_fail_count.load(Ordering::Relaxed), 0);
+        pool.provider_fail_count.store(1, Ordering::Relaxed);
+        assert!(!provider_cooling_locked(&pool, &keys, 61));
+        assert_eq!(pool.provider_fail_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn all_live_candidate_paths_expire_but_diagnostics_leave_state_unchanged() {
+        let hub = KeyHub::new(RoutingConfig::default());
+        hub.register_provider("local", vec![KeyConfig::from("dummy")]);
+        let reset = |deadline, count| {
+            let pool = hub.pools.get("local").unwrap();
+            let _keys = pool.keys.write();
+            pool.provider_cooldown_until.store(deadline, Ordering::Relaxed);
+            pool.provider_fail_count.store(count, Ordering::Relaxed);
+        };
+        let state = || {
+            let pool = hub.pools.get("local").unwrap();
+            (pool.provider_cooldown_until.load(Ordering::Relaxed),
+             pool.provider_fail_count.load(Ordering::Relaxed))
+        };
+        reset(1, 4);
+        let _ = hub.routing_candidate_infos_inner(true, true);
+        assert_eq!(state(), (1, 4));
+        let paths: [fn(&KeyHub) -> bool; 5] = [
+            |h| h.routing_candidate_infos_inner(true, false).iter().all(|(_, ks)| ks.is_empty()),
+            |h| h.free_candidate_infos("local", "example").is_empty(),
+            |h| h.free_provider_candidate_infos("local").is_empty(),
+            |h| h.any_free_key("local").is_none(),
+            |h| h.paid_candidate_for_model("local", "example").is_none(),
+        ];
+        let future = chrono::Utc::now().timestamp() as u64 + 600;
+        for path in paths {
+            reset(future, 4);
+            assert!(path(&hub));
+            assert_eq!(state(), (future, 4));
+            reset(1, 4);
+            let _ = path(&hub);
+            assert_eq!(state(), (0, 0));
+        }
     }
 }

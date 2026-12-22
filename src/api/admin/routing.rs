@@ -234,6 +234,21 @@ pub async fn admin_routing_diagnostics_resolve(
     let Some(model) = q.get("model").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
         return Json(json!({"error": "missing ?model=" }));
     };
+    // Auto aliases have different semantics from /v1 resolve. Use the same
+    // ranking implementation with an explicit synthetic diagnostic request.
+    if model == "auto" || state.config.load().adaptive_routing.auto_models.contains_key(model)
+        || q.get("mode").is_some_and(|m| m == "auto") {
+        let request = match serde_json::from_value::<crate::models::ChatCompletionRequest>(
+            json!({"model":model,"messages":[{"role":"user","content":"diagnostic sample"}]})
+        ) {
+            Ok(r) => r,
+            Err(e) => return Json(json!({"model":model,"auto_error":e.to_string()})),
+        };
+        return match crate::adaptive::routing_diagnostics(&state, &crate::adaptive::AdaptiveScope::Auto, &request) {
+            Ok(d) => Json(json!({"model":model,"auto_diagnostics":d,"sample_only":true})),
+            Err(e) => Json(json!({"model":model,"auto_error":e.to_string(),"sample_only":true})),
+        };
+    }
     let router = &state.router;
 
     // 1) 解析形态(与热路径同一个 resolve)

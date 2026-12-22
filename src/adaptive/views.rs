@@ -233,6 +233,7 @@ pub fn scoped_models(state: &AppState, scope: &AdaptiveScope) -> GatewayResult<V
                 continue;
             }
             for model in &key.models {
+                if !constraints.group_allows_model(&provider, model) { continue; }
                 if allowlist.is_enabled() && !allowlist.permits_on(model, &provider) {
                     continue;
                 }

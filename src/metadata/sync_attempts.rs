@@ -49,7 +49,7 @@ impl ModelMetaStore {
 
     /// Get sync status for all sources.
     pub fn get_sync_status(&self) -> GatewayResult<Vec<SyncStatusRow>> {
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT source_name, last_sync_at, items_found, items_updated, error_message
              FROM sync_state ORDER BY source_name",
@@ -91,21 +91,26 @@ impl ModelMetaStore {
         let now = unix_timestamp();
         let success_int = if success { 1 } else { 0 };
         let fallback_int = if fallback { 1 } else { 0 };
-        let error_category = if success { None } else { Some(error_category) };
+        let error_category = if success { None } else { Some(error_category.to_owned()) };
         let cooldown_until = cooldown_seconds
             .filter(|seconds| *seconds > 0)
             .map(|seconds| now + seconds);
         let http_status = http_status.map(i64::from);
 
-        let mut conn = self.request_write_lock()?;
-        let db = conn.transaction()?;
+        let observation_id = crate::live_flow::observation_id();
+        let request_id = request_id.to_owned();
+        let provider = provider.to_owned();
+        let model_id = model_id.to_owned();
+        let key_id = key_id.to_owned();
+        let error_message = error_message.map(str::to_owned);
+        self.write_telemetry(move |db| {
         db.execute(
             "INSERT INTO request_attempts (
                 request_id, attempt_index, provider, model_id, key_id, success,
                 error_category, http_status, error_message, cooldown_seconds,
-                fallback, created_at
+                fallback, created_at, observation_id
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 request_id,
                 attempt_index,
@@ -119,13 +124,13 @@ impl ModelMetaStore {
                 cooldown_seconds,
                 fallback_int,
                 now,
+                observation_id,
             ],
         )?;
 
         // These records describe local admission or cancellation, not a
         // failed deployment. Keep the trace but don't poison routing evidence.
-        if matches!(error_category, Some("no_available_key" | "gateway_deadline" | "stream_dropped" | "client_disconnect" | "circuit_open")) {
-            db.commit()?;
+        if matches!(error_category.as_deref(), Some("no_available_key" | "gateway_deadline" | "stream_dropped" | "client_disconnect" | "circuit_open")) {
             return Ok(());
         }
         if success {
@@ -175,8 +180,8 @@ impl ModelMetaStore {
             )?;
         }
 
-        db.commit()?;
         Ok(())
+        })
     }
 
     /// Return newest routing attempts first.
@@ -216,12 +221,58 @@ impl ModelMetaStore {
                         "http_status": n.http_status,
                         "error_message": n.error_message,
                         "fallback": n.fallback,
+                        "dispatched": n.error_category.as_deref() != Some("no_available_key") && n.error_category.as_deref() != Some("circuit_open"),
                         "created_at": n.created_at,
                     })).collect::<Vec<_>>(),
                 }))
             })
             .collect::<Vec<_>>();
         Ok(traces)
+    }
+
+    pub fn get_observed_request_trace(&self, observation_id: &str) -> GatewayResult<Option<serde_json::Value>> {
+        let db = self.report_read_lock();
+        let mut stmt = db.prepare_cached(
+            "SELECT request_id, attempt_index, provider, model_id, key_id, success,
+                    error_category, http_status, error_message, fallback, created_at
+             FROM request_attempts WHERE observation_id = ?1 ORDER BY id LIMIT 1001",
+        )?;
+        let mut rows = stmt.query(params![observation_id])?;
+        let mut request_id = None;
+        let mut success = false;
+        let mut attempts = Vec::new();
+        while let Some(row) = rows.next()? {
+            let rid: String = row.get(0)?;
+            let ok: bool = row.get(5)?;
+            let error_category: Option<String> = row.get(6)?;
+            let attempt_index: i64 = row.get(1)?;
+            // Positive sequence alone isn't wire evidence: standard admission
+            // sentinels can be positive. Successful attempts are definitive.
+            let dispatched = if attempt_index <= 0 { Some(false) }
+                else if ok { Some(true) } else { None };
+            request_id.get_or_insert(rid);
+            success |= ok;
+            attempts.push(serde_json::json!({
+                "attempt_index": attempt_index,
+                "provider": row.get::<_, String>(2)?,
+                "model": row.get::<_, String>(3)?,
+                "key_id": row.get::<_, String>(4)?,
+                "success": ok,
+                "error_category": error_category,
+                "recorded_status": row.get::<_, Option<i64>>(7)?,
+                "upstream_response_received": null,
+                "error_message": row.get::<_, Option<String>>(8)?,
+                "fallback": row.get::<_, bool>(9)?,
+                "created_at": row.get::<_, i64>(10)?,
+                "dispatched": dispatched,
+            }));
+        }
+        if attempts.len() > 1000 {
+            return Err(crate::error::GatewayError::StateError("Observed trace exceeds read limit".into()));
+        }
+        Ok(request_id.map(|rid| serde_json::json!({
+            "request_id": rid, "observation_id": observation_id, "success": success, "attempts": attempts,
+        })))
     }
 
     pub fn get_recent_attempts(&self, limit: i64) -> GatewayResult<Vec<RequestAttemptRow>> {
@@ -233,7 +284,7 @@ impl ModelMetaStore {
         // ⚠️ 时间窗：只取最近 30 分钟内的 attempt。解决脏 created_at 把新近失败挤出 LIMIT N 的问题。
         // 同时 fallback to rowid DESC 保证即使时间戳全错也能拿到最新记录。
         let min_ts = now_secs - 30 * 60;
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT id, request_id, attempt_index, provider, model_id, key_id,
                     success, error_category, http_status, error_message,
@@ -271,7 +322,7 @@ impl ModelMetaStore {
 
     /// Return all known provider/model/key deployment states, newest first.
     pub fn get_deployment_states(&self) -> GatewayResult<Vec<DeploymentStateRow>> {
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT provider, model_id, key_id, success_count, error_count,
                     consecutive_failures, last_success_at, last_error_at,
@@ -306,7 +357,7 @@ impl ModelMetaStore {
 
     /// Get summary statistics for the dashboard.
     pub fn get_stats(&self) -> GatewayResult<MetaStats> {
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let total_models: i64 = db
             .query_row("SELECT COUNT(*) FROM model_meta", [], |row| row.get(0))
             .unwrap_or(0);
@@ -388,4 +439,39 @@ mod attempt_transaction_tests {
         store.record_request_attempt("r",5,"p","m","key-id",false,"rate_limited",Some(429),None,Some(5),false).unwrap();
         assert_eq!(store.get_deployment_states().unwrap()[0].cooldown_until,before);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn observed_traces_are_isolated_after_telemetry_barrier() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = ModelMetaStore::open(dir.path().join("meta.db")).unwrap();
+    store.enable_telemetry_batching().unwrap();
+    let record = |index, provider: &str, fallback| {
+        store.record_request_attempt("same-caller-id", index, provider, "model", "key",
+            true, "success", Some(200), None, None, fallback).unwrap();
+    };
+    let (first, second) = tokio::join!(
+        crate::live_flow::with_request(async {
+            record(1, "first", false);
+            tokio::task::yield_now().await;
+            record(2, "first-fallback", true);
+            crate::live_flow::observation_id().unwrap()
+        }),
+        crate::live_flow::with_request(async {
+            record(1, "second", false);
+            crate::live_flow::observation_id().unwrap()
+        }),
+    );
+    record(1, "legacy", false);
+    store.flush_telemetry().unwrap();
+    assert_ne!(first, second);
+    let a = store.get_observed_request_trace(&first).unwrap().unwrap();
+    let b = store.get_observed_request_trace(&second).unwrap().unwrap();
+    assert_eq!(a["attempts"].as_array().unwrap().len(), 2);
+    assert_eq!(a["attempts"][0]["provider"], "first");
+    assert_eq!(a["attempts"][1]["provider"], "first-fallback");
+    assert_eq!(b["attempts"].as_array().unwrap().len(), 1);
+    assert_eq!(b["attempts"][0]["provider"], "second");
+    assert!(store.get_observed_request_trace("same-caller-id").unwrap().is_none());
 }

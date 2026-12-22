@@ -513,8 +513,12 @@ pub struct KeyState {
     pub models_updated_at: Option<i64>,
     #[serde(default)]
     pub models_last_error: String,
-    /// Current status.
+    /// Underlying health, independent from operator/config admission.
     pub status: KeyStatus,
+    #[serde(skip)]
+    pub(crate) operator_disabled: bool,
+    #[serde(skip)]
+    pub(crate) disabled_by_config: bool,
     /// Number of consecutive failures.
     pub fail_count: u32,
     /// Timestamp (epoch seconds) when cooldown expires. None if not in cooldown.
@@ -600,6 +604,8 @@ pub struct KeyState {
     /// Unsettled estimates recovered from an interrupted process, not billed tokens.
     #[serde(default)]
     pub recovered_tpm_hold: u32,
+    #[serde(skip)]
+    pub(crate) quota_restore_pending: bool,
     #[serde(default)]
     pub recovered_tpd_hold: u32,
 
@@ -615,6 +621,14 @@ pub struct KeyState {
 }
 
 impl KeyState {
+    pub(crate) fn admission_disabled(&self) -> bool {
+        self.disabled_by_config || self.operator_disabled
+    }
+
+    pub(crate) fn effective_status(&self) -> KeyStatus {
+        if self.admission_disabled() { KeyStatus::Disabled } else { self.status }
+    }
+
     /// Recompute the existing effective fields used by all route selectors.
     /// Keep a non-authoritative default only when no real constraint exists.
     pub fn refresh_quota_constraints(&mut self) {
@@ -723,6 +737,8 @@ impl Clone for KeyState {
             models_updated_at: self.models_updated_at.clone(),
             models_last_error: self.models_last_error.clone(),
             status: self.status.clone(),
+            operator_disabled: self.operator_disabled,
+            disabled_by_config: self.disabled_by_config,
             fail_count: self.fail_count.clone(),
             cooldown_until: self.cooldown_until.clone(),
             cooldown_source: self.cooldown_source.clone(),
@@ -753,6 +769,7 @@ impl Clone for KeyState {
             tpd_prompt_count: self.tpd_prompt_count.clone(),
             tpd_completion_count: self.tpd_completion_count.clone(),
             recovered_tpm_hold: self.recovered_tpm_hold,
+            quota_restore_pending: self.quota_restore_pending,
             recovered_tpd_hold: self.recovered_tpd_hold,
             rpm_window_start: self.rpm_window_start.clone(),
             rpd_window_start: self.rpd_window_start.clone(),
@@ -779,6 +796,8 @@ impl KeyState {
             models_updated_at: None,
             models_last_error: String::new(),
             status: KeyStatus::Available,
+            operator_disabled: false,
+            disabled_by_config: false,
             fail_count: 0,
             cooldown_until: None,
             cooldown_source: None,
@@ -808,6 +827,7 @@ impl KeyState {
             tpd_prompt_count: 0,
             tpd_completion_count: 0,
             recovered_tpm_hold: 0,
+            quota_restore_pending: false,
             recovered_tpd_hold: 0,
             rpm_window_start: now / 60,
             rpd_window_start: now / 86400,

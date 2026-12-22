@@ -134,6 +134,7 @@ pub async fn metrics(State(state): State<AppState>) -> Json<serde_json::Value> {
             "routing_strategy": format!("{:?}", state.config.load().routing.strategy),
             "total_requests": state.request_counter.load(std::sync::atomic::Ordering::Relaxed),
             "total_errors": state.error_counter.load(std::sync::atomic::Ordering::Relaxed),
+            "telemetry_rejected": state.model_meta.as_ref().map(|meta| meta.telemetry_rejected_count()).unwrap_or(0),
             // ⑩ 镜像观测：抽样发送数与影子侧失败数（主路径失败不在此列）
             "mirror": {
                 "enabled": state.config.load().routing.mirror.enabled,

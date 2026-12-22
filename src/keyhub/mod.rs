@@ -23,8 +23,9 @@ pub(crate) use journal::QUOTA_SCHEMA;
 
 pub use hub::KeyHub;
 pub use pool::KeyPool;
+pub(crate) use pool::AggregateRecoveryProbe;
 pub use types::{FreeKeyCandidate, InFlightGuard, QUOTA_EXHAUSTED_COOLDOWN_S,
-    REAL_MODEL_RECOVERY_COOLDOWN_S, RouteKeyCandidate, key_fingerprint, mask_key};
+    REAL_MODEL_RECOVERY_COOLDOWN_S, RouteKeyCandidate, QuotaSnapshot, key_fingerprint, mask_key};
 
 
 #[cfg(test)]
@@ -580,3 +581,7 @@ mod tests {
         );
     }
 }
+
+// Isolated scheduler prototype; never built into the runtime.
+#[cfg(test)]
+mod wait_experiment;

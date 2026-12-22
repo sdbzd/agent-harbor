@@ -91,12 +91,20 @@ impl crate::Router {
         &self,
         request: &ChatCompletionRequest,
     ) -> GatewayResult<ChatResponse> {
+        // The public nonstream endpoint uses this fallback wrapper directly,
+        // so it must apply the same pre-dispatch C5 checks as the other entry points.
+        let mut request = request.clone();
+        crate::router::core::sanitize_null_text_parts(&mut request);
+        if let Some(reason) = crate::router::core::validate_chat_request_shape(&request) {
+            return Err(GatewayError::InvalidRequest(reason));
+        }
         let request_id = request.request_id.clone()
             .unwrap_or_else(|| format!("req-{}", Uuid::new_v4()));
         let mut budget = {
             let cfg = self.config.load();
             crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
         };
+        budget.shadow = self.tinybrain.as_ref().map(|shadow| shadow.request("provider_batch"));
         let request = self.compress_context_if_enabled(&request).await;
         let chain = self.model_fallback_chain(&request.model);
         let mut last_error = None;
@@ -110,7 +118,12 @@ impl crate::Router {
             match self.chat_inner(&req, allow_relaxed, &mut budget).await {
                 Ok(resp) => return Ok(resp),
                 Err(e) => {
-                    let retryable = e.model_level_retryable();
+                    // A member of a previously authorized fallback chain can
+                    // be withdrawn while another attempt is in progress. Skip
+                    // that member, but do not auto-route a denied direct request.
+                    let withdrawn_fallback = (idx > 0 || request.model.starts_with("auto:"))
+                        && matches!(e, GatewayError::ModelNotAllowed(_));
+                    let retryable = withdrawn_fallback || e.model_level_retryable();
                     tracing::warn!(
                         request_model = %request.model,
                         attempted_model = %model,
@@ -149,6 +162,7 @@ impl crate::Router {
             let cfg = self.config.load();
             crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
         };
+        budget.shadow = self.tinybrain.as_ref().map(|shadow| shadow.request("standard_stream_plan"));
         let request = tokio::time::timeout_at(budget.deadline(), self.compress_context_if_enabled(&request))
             .await.map_err(|_| budget.error())?;
         let chain = self.model_fallback_chain(&request.model);
@@ -163,7 +177,12 @@ impl crate::Router {
             match self.chat_stream_inner(&req, allow_relaxed, &mut budget).await {
                 Ok(stream) => return Ok(stream),
                 Err(e) => {
-                    let retryable = e.model_level_retryable();
+                    // A member of a previously authorized fallback chain can
+                    // be withdrawn while another attempt is in progress. Skip
+                    // that member, but do not auto-route a denied direct request.
+                    let withdrawn_fallback = (idx > 0 || request.model.starts_with("auto:"))
+                        && matches!(e, GatewayError::ModelNotAllowed(_));
+                    let retryable = withdrawn_fallback || e.model_level_retryable();
                     tracing::warn!(
                         request_model = %request.model,
                         attempted_model = %model,
@@ -195,6 +214,7 @@ impl crate::Router {
             let cfg = self.config.load();
             crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
         };
+        budget.shadow = self.tinybrain.as_ref().map(|shadow| shadow.request("provider_batch"));
         let request = self.compress_context_if_enabled(&request).await;
         self.chat_inner(&request, false, &mut budget).await
     }
@@ -212,16 +232,20 @@ impl crate::Router {
         let request_id = request.request_id.clone().unwrap_or_else(|| format!("req-{}", uuid::Uuid::new_v4()));
 
         // Resolve the model
-        let route = self.resolve(model, agent_name.as_deref())?;
-        // Let the refreshed inventories decide which providers can serve this
-        // model, so failover actually reaches a provider that publishes it.
-        let provider_chain =
-            self.build_provider_chain_for_model(&route.provider_name, &route.model);
+        let (route, normalized_raw) = self.resolve_chat(model, agent_name.as_deref())?;
+        // A compatibility-only normalization is bound to its exact provider.
+        // Normal routes continue to use the existing cross-provider chain.
+        let provider_chain = if normalized_raw.is_some() {
+            vec![route.provider_name.clone()]
+        } else {
+            self.build_provider_chain_for_model(&route.provider_name, &route.model)
+        };
 
         // Try each provider in the chain
         let mut last_error = None;
         // Circuits that blocked candidates, with their remaining cooldown.
         let mut blocked_circuits: Vec<(String, u64)> = Vec::new();
+        let mut saw_candidate_before_admission = false;
         for (attempt_index, provider_name) in provider_chain.iter().enumerate() {
             let provider = match self.providers.get(provider_name) {
                 Some(p) => p,
@@ -240,12 +264,11 @@ impl crate::Router {
 
             // Resolve the name this provider actually publishes, from its
             // refreshed inventory; a fallback that cannot serve it is skipped.
-            let published_model = match self
-                .keyhub
-                .resolve_model_for_provider(provider_name, &route.model)
-            {
+            let published_model = if normalized_raw.is_some() {
+                route.model.clone()
+            } else { match self.keyhub.resolve_model_for_provider(provider_name, &route.model) {
                 Some(name) => name,
-                None if attempt_index == 0 => route.model.clone(),
+                None if attempt_index == 0 && self.keyhub.providers_listing_model(&route.model).is_empty() => route.model.clone(),
                 None => {
                     tracing::debug!(
                         provider = %provider_name,
@@ -254,7 +277,7 @@ impl crate::Router {
                     );
                     continue;
                 }
-            };
+            } };
 
             let pricing = {
                 let config = self.config.load();
@@ -274,7 +297,7 @@ impl crate::Router {
             let mut keys = self
                 .keyhub
                 .free_candidates(provider_name, &published_model, agent_name.as_deref());
-            if keys.is_empty() && attempt_index == 0 {
+            if keys.is_empty() && attempt_index == 0 && normalized_raw.is_none() {
                 // A provider whose inventory has no per-model free key still
                 // has keys; fall back to the provider's free key rather than
                 // skipping the provider entirely.
@@ -282,14 +305,10 @@ impl crate::Router {
                     keys.push(key);
                 }
             }
-            if keys.is_empty() && allow_rate_limited_keys {
-                // 跨模型 fallback：主模型的 429 冷却了这些 key，但冷却证据针对
-                // 主模型——备选模型允许复用（reserve 走放宽闸，Disabled 仍排除）。
-                keys.extend(
-                    self.keyhub
-                        .rate_limited_keys_for_model(provider_name),
-                );
-            }
+            saw_candidate_before_admission |= !keys.is_empty();
+            self.keyhub.retain_capacity(provider_name, &mut keys, crate::models::estimate_chat_reservation(request));
+            // Cooldown is enforced at reservation even for model fallbacks.
+            // Do not enqueue candidates already known to be rate limited.
             if keys.is_empty() {
                 // F2（11-14 复盘）：渠道在本跳无可用 key——落哨兵账本行，
                 // 否则断链在账本里不可见（D2'② / P6）。
@@ -307,7 +326,7 @@ impl crate::Router {
             }
 
             // Try each key
-            for (key_idx, api_key) in keys.into_iter().enumerate() {
+            for (key_idx, api_key) in keys.iter().enumerate() {
                 if !budget.available() { return Err(last_error.unwrap_or_else(|| budget.error())); }
                 let attempt_index = attempt_index as i64;
                 let _is_fallback = attempt_index > 0 || key_idx > 0;
@@ -317,12 +336,12 @@ impl crate::Router {
                     "{}::{}::{}",
                     provider_name,
                     route.model,
-                    crate::keyhub::key_fingerprint(&api_key)
+                    crate::keyhub::key_fingerprint(api_key)
                 );
                 let key_circuit_breaker = self.circuit_breaker_registry.get_or_create(&key_cb_key);
                 let (allowed, cb_state) = key_circuit_breaker.peek();
                 if !allowed {
-                    tracing::debug!(provider = %provider_name, model = %route.model, key = %crate::keyhub::mask_key(&api_key), state = %cb_state, "Key circuit breaker open, skipping key");
+                    tracing::debug!(provider = %provider_name, model = %route.model, key = %crate::keyhub::mask_key(api_key), state = %cb_state, "Key circuit breaker open, skipping key");
                     blocked_circuits.push((key_cb_key.clone(), key_circuit_breaker.cooldown_remaining_secs()));
                     continue;
                 }
@@ -330,7 +349,21 @@ impl crate::Router {
                 let Some(_provider_probe) = circuit_breaker.acquire() else { continue; };
                 let Some(_key_probe) = key_circuit_breaker.acquire() else { continue; };
                 // Reserve the key
-                let Some(mut in_flight_guard) = self.keyhub.reserve_key_with_tokens(provider_name, &api_key, crate::models::estimate_chat_reservation(request)) else {
+                let estimate = crate::models::estimate_chat_reservation(request);
+                let reservation = if let Some(raw) = normalized_raw.as_deref() {
+                    super::reserve_normalized_key(&self.provider_gates, &self.keyhub, provider_name,
+                        raw, &route.model, api_key, estimate)
+                } else {
+                    super::reserve_released_key(&self.provider_gates, &self.keyhub, provider_name,
+                        &route.model, api_key, estimate,
+                        super::matching_release_alias(&self.config, &request.model, provider_name, &route.model))
+                };
+                let reserved = match reservation {
+                    Ok(reserved) => reserved,
+                    Err(error) if normalized_raw.is_some() => return Err(error),
+                    Err(error) => { last_error = Some(error); continue; }
+                };
+                let Some(mut in_flight_guard) = reserved else {
                     // F2（11-14 复盘）：预留失败同样落哨兵行——账本可还原完整候选链。
                     record_candidate_dropped(
                         &self.model_meta,
@@ -338,7 +371,7 @@ impl crate::Router {
                         attempt_index * 100 + key_idx as i64,
                         provider_name,
                         &route.model,
-                        &api_key,
+                        api_key,
                         "reserve_key failed (in-flight limit or race)",
                         true,
                     );
@@ -353,20 +386,33 @@ impl crate::Router {
 
                 // Send request
                 let dispatch_id = budget.dispatch();
+                let mut shadow_attempt = budget.shadow.as_ref().map(|shadow| {
+                    shadow.dispatch(dispatch_id, shadow.route(provider_name, &published_model, api_key), || {
+                        keys[key_idx..].iter().filter(|key| {
+                            *key == api_key || self.circuit_breaker_registry.get(&format!(
+                                "{}::{}::{}", provider_name, route.model, crate::keyhub::key_fingerprint(key)
+                            )).is_none_or(|breaker| breaker.peek().0)
+                        }).map(|key| shadow.route(provider_name, &published_model, key)).collect()
+                    })
+                });
                 let started = Instant::now();
                 tracing::info!(request_id = %request_id, provider = %provider_name, model = %route.model,
-                    key_id = %crate::keyhub::key_fingerprint(&api_key), attempt_index = dispatch_id,
+                    key_id = %crate::keyhub::key_fingerprint(api_key), attempt_index = dispatch_id,
                     stage = "attempt_start", "Dispatch upstream nonstream request");
+                crate::live_flow::attempt(provider_name, &route.model, dispatch_id, "waiting");
                 // A `200` whose message carries nothing is not a usable result. Providers
                 // do return one when they drop a response mid-flight, and passing it on
                 // looks exactly like success — so it is surfaced as an upstream failure and
                 // the request fails over instead.
                 in_flight_guard.mark_dispatched();
-                let response = match tokio::time::timeout_at(budget.deadline(), provider.chat(&api_key, request.clone())).await {
+                let (response, observed_http_status) = match tokio::time::timeout_at(
+                    budget.deadline(), crate::live_flow::observe_http_error(provider.chat(api_key, request.clone())),
+                ).await {
                     Ok(result) => result,
                     Err(_) => {
+                        crate::tinybrain::finish(&mut shadow_attempt, false);
                         crate::router::core::record_request_attempt(&self.model_meta, &request_id, dispatch_id,
-                            provider_name, &route.model, &api_key, false, "gateway_deadline", None, None, None, false);
+                            provider_name, &route.model, api_key, false, "gateway_deadline", None, None, None, false);
                         return Err(budget.error());
                     }
                 };
@@ -380,6 +426,7 @@ impl crate::Router {
                         }
                     });
 
+                crate::tinybrain::finish(&mut shadow_attempt, result.is_ok());
                 match result {
                     Ok(response) => {
                         in_flight_guard.mark_accounted();
@@ -404,7 +451,7 @@ impl crate::Router {
 
                         self.keyhub.report_reserved_success(
                             provider_name,
-                            &api_key,
+                            api_key,
                             usage_prompt,
                             usage_completion,
                         );
@@ -421,23 +468,25 @@ impl crate::Router {
                             dispatch_id,
                             provider_name,
                             &route.model,
-                            &api_key,
+                            api_key,
                             true,
                             "",
                             None,
                             None,
                             None,
-                            attempt_index > 0 || key_idx > 0,
+                            dispatch_id > 1,
                         );
 
                         tracing::info!(request_id = %request_id, provider = %provider_name, model = %route.model,
-                            key_id = %crate::keyhub::key_fingerprint(&api_key), stage = "attempt_end", outcome = "success",
+                            key_id = %crate::keyhub::key_fingerprint(api_key), stage = "attempt_end", outcome = "success",
                             elapsed_ms = started.elapsed().as_millis() as u64, prompt_tokens = ?usage_prompt,
                             completion_tokens = ?usage_completion, tokens_reported = usage_reported, "Upstream nonstream attempt ended");
+                        crate::live_flow::attempt(provider_name, &route.model, dispatch_id, "success");
                         return Ok(response);
                     }
                     Err(error) => {
                         in_flight_guard.mark_if_rejected(&error);
+                        crate::live_flow::attempt_with_http_error(provider_name, &route.model, dispatch_id, error.category(), observed_http_status);
                         // 非流式失败也落 attempt 账本：否则 429/404 等
                         // 首轮失败在 UI 的请求轨迹里完全不可见（用户只看到
                         // 成功请求，误以为失败没发生）。流式路径已在
@@ -450,13 +499,13 @@ impl crate::Router {
                             dispatch_id,
                             provider_name,
                             &route.model,
-                            &api_key,
+                            api_key,
                             false,
                             error.category(),
                             Some(error.http_status()),
                             Some(&crate::error::sanitize_diagnostic(&error.to_string())),
                             crate::router::core::attempt_ledger_cooldown_seconds(&error),
-                            attempt_index > 0 || key_idx > 0,
+                            dispatch_id > 1,
                         );
                         // Record the failure on whichever breaker owns it.
                         let error_kind = classify_error(
@@ -474,11 +523,11 @@ impl crate::Router {
                             // straight back into rotation after every restart — and the
                             // pool never learned the limit from the 429.
                             self.keyhub
-                                .report_gateway_error(provider_name, &api_key, &error);
+                                .report_gateway_error(provider_name, api_key, &error);
                             if should_force_key_cooldown_for_stream_body(&error) {
                                 self.keyhub.record_model_error(
                                     provider_name,
-                                    &api_key,
+                                    api_key,
                                     &crate::error::sanitize_diagnostic(&error.to_string()),
                                 );
                             }
@@ -487,7 +536,7 @@ impl crate::Router {
                             circuit_breaker.record_failure_with_retry_after(error_kind, error.retry_after_seconds());
                         }
                         if error_kind.penalizes_key() {
-                            key_circuit_breaker.record_failure(error_kind);
+                            key_circuit_breaker.record_key_failure(error_kind, &error, true, provider_name, api_key);
                         }
 
                         // A failure the provider owns (5xx, timeout, connection) must not
@@ -502,7 +551,7 @@ impl crate::Router {
                         {
                             self.keyhub.record_attempt_failure(
                                 provider_name,
-                                &api_key,
+                                api_key,
                                 error.http_status(),
                             );
                         }
@@ -530,6 +579,7 @@ impl crate::Router {
                             &format!("{}-{}", request_id, attempt_index),
                             provider_name,
                             &route.model,
+                            api_key,
                             &error,
                         );
 
@@ -537,7 +587,7 @@ impl crate::Router {
                             crate::error_classifier::ErrorKind::Timeout | crate::error_classifier::ErrorKind::ConnectionError
                             | crate::error_classifier::ErrorKind::UpstreamSharedRateLimit | crate::error_classifier::ErrorKind::ServerError);
                         tracing::info!(request_id = %request_id, provider = %provider_name, model = %route.model,
-                            key_id = %crate::keyhub::key_fingerprint(&api_key), stage = "attempt_end", outcome = "error",
+                            key_id = %crate::keyhub::key_fingerprint(api_key), stage = "attempt_end", outcome = "error",
                             error_kind = ?error_kind, elapsed_ms = started.elapsed().as_millis() as u64, stop_siblings,
                             "Upstream nonstream attempt ended");
                         last_error = Some(error);
@@ -567,7 +617,7 @@ impl crate::Router {
                     retry_after_seconds: *remaining,
                 }
             } else {
-                self.diagnose_empty_candidates(&route)
+                self.diagnose_empty_candidates(&route, saw_candidate_before_admission)
             }
         }))
     }
@@ -585,6 +635,7 @@ impl crate::Router {
     fn diagnose_empty_candidates(
         &self,
         route: &crate::router::resolution::ResolvedRoute,
+        saw_candidate_before_admission: bool,
     ) -> GatewayError {
         // Reachability first. If the resolved provider never managed a single model
         // lookup, nothing ever reached the host: the model cannot honestly be called
@@ -660,18 +711,24 @@ impl crate::Router {
             return GatewayError::PaidModel(route.model.clone());
         }
 
-        tracing::warn!(
+        tracing::debug!(
             request_model = %route.model,
             resolved_provider = %route.provider_name,
             listing_providers = ?listing,
+            directory_mismatch = !listing.contains(&route.provider_name),
             key_status = %self.keyhub.provider_key_status_summary(&route.provider_name),
             "Model known to inventory but no selectable free key available"
         );
         GatewayError::NoAvailableKeys {
             provider: route.provider_name.clone(),
-            retry_after_seconds: self
-                .keyhub
-                .earliest_recovery_secs(&route.provider_name),
+            // A discovered candidate can fail admission for capacity or a
+            // reservation race. Another key's timer is not evidence of when
+            // this request can retry. Keep the existing cooldown-only path.
+            retry_after_seconds: if saw_candidate_before_admission {
+                None
+            } else {
+                self.keyhub.earliest_recovery_secs(&route.provider_name)
+            },
         }
     }
 
@@ -691,6 +748,7 @@ impl crate::Router {
             let cfg = self.config.load();
             crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
         };
+        budget.shadow = self.tinybrain.as_ref().map(|shadow| shadow.request("standard_stream_plan"));
         let request = self.compress_context_if_enabled(request).await;
         self.chat_stream_inner(&request, false, &mut budget).await
     }
@@ -714,17 +772,21 @@ impl crate::Router {
             .unwrap_or_else(|| format!("req-{}", Uuid::new_v4()));
 
         // Resolve the model
-        let route = self.resolve(model, agent_name.as_deref())?;
-        // Let the refreshed inventories decide which providers can serve this
-        // model, so failover actually reaches a provider that publishes it.
-        let provider_chain =
-            self.build_provider_chain_for_model(&route.provider_name, &route.model);
+        let (route, normalized_raw) = self.resolve_chat(model, agent_name.as_deref())?;
+        // A compatibility-only normalization is bound to its exact provider.
+        // Normal routes continue to use the existing cross-provider chain.
+        let provider_chain = if normalized_raw.is_some() {
+            vec![route.provider_name.clone()]
+        } else {
+            self.build_provider_chain_for_model(&route.provider_name, &route.model)
+        };
 
         // Build the ordered candidate list (provider + key), filtered by circuit breakers.
         let mut candidates = Vec::new();
         // Circuits that caused candidates to be skipped, with their remaining
         // cooldown. Used to report the *real* reason when nothing is left.
         let mut blocked_circuits: Vec<(String, u64)> = Vec::new();
+        let mut saw_candidate_before_admission = false;
         for (attempt_index, provider_name) in provider_chain.iter().enumerate() {
             let provider_cb_key = format!("{}::{}", provider_name, route.model);
             let provider_cb = self.circuit_breaker_registry.get_or_create(&provider_cb_key);
@@ -744,12 +806,11 @@ impl crate::Router {
             // refreshed inventory. A fallback that does not publish an
             // equivalent model is skipped instead of being asked for a name it
             // does not know (previously the whole fallback attempt failed).
-            let published_model = match self
-                .keyhub
-                .resolve_model_for_provider(provider_name, &route.model)
-            {
+            let published_model = if normalized_raw.is_some() {
+                route.model.clone()
+            } else { match self.keyhub.resolve_model_for_provider(provider_name, &route.model) {
                 Some(name) => name,
-                None if attempt_index == 0 => route.model.clone(),
+                None if attempt_index == 0 && self.keyhub.providers_listing_model(&route.model).is_empty() => route.model.clone(),
                 None => {
                     tracing::debug!(
                         provider = %provider_name,
@@ -758,23 +819,22 @@ impl crate::Router {
                     );
                     continue;
                 }
-            };
+            } };
 
             // Same ordering contract as the non-streaming path: the strategy
             // decides which key goes first, not the order in the config file.
             let mut keys = self
                 .keyhub
                 .free_candidates(provider_name, &published_model, agent_name.as_deref());
-            if keys.is_empty() && attempt_index == 0 {
+            if keys.is_empty() && attempt_index == 0 && normalized_raw.is_none() {
                 if let Some(key) = self.keyhub.any_free_key(provider_name) {
                     keys.push(key);
                 }
             }
-            if keys.is_empty() && allow_rate_limited_keys {
-                // 跨模型 fallback：主模型的 429 冷却了这些 key，但冷却证据针对
-                // 主模型——备选模型允许复用（reserve 走放宽闸，Disabled 仍排除）。
-                keys.extend(self.keyhub.rate_limited_keys_for_model(provider_name));
-            }
+            saw_candidate_before_admission |= !keys.is_empty();
+            self.keyhub.retain_capacity(provider_name, &mut keys, crate::models::estimate_chat_reservation(request));
+            // Cooldown is enforced at reservation even for model fallbacks.
+            // Do not enqueue candidates already known to be rate limited.
             if keys.is_empty() {
                 // F2（11-14 复盘）：流式路径同语义补哨兵账本行（D2'② / P6）。
                 record_candidate_dropped(
@@ -818,6 +878,7 @@ impl crate::Router {
                     provider_cb_key: provider_cb_key.clone(),
                     attempt_index: attempt_index as i64 + key_idx as i64,
                     model: published_model.clone(),
+                    normalized_raw: normalized_raw.clone(),
                 });
             }
         }
@@ -842,7 +903,7 @@ impl crate::Router {
                     retry_after_seconds: *remaining,
                 });
             }
-            return Err(self.diagnose_empty_candidates(&route));
+            return Err(self.diagnose_empty_candidates(&route, saw_candidate_before_admission));
         }
 
         // Open a stream, transparently failing over between candidates until
@@ -858,6 +919,7 @@ impl crate::Router {
             &self.model_meta,
             &self.route_learning,
             &self.disabled_models,
+            &self.provider_gates,
             &candidates[..],
             &request,
             &route.model,
@@ -876,6 +938,7 @@ impl crate::Router {
                 in_flight_guard,
                 probe_permits,
                 attempt_started,
+                mut shadow_attempt,
             } => {
                 // Context needed to record mid-stream failures.
                 let keyhub = self.keyhub.clone();
@@ -945,6 +1008,7 @@ impl crate::Router {
                         match chunk {
                             Ok(bytes) => {
                                 if bytes.as_ref() == b"data: [DONE]\n\n" { continue; }
+                                crate::live_flow::upstream_frame(&bytes);
                                 cancellation.observe(&bytes);
                                 // 提取本 chunk 的 usage（若有）；解析失败静默跳过。
                                 // A1 修复：SSE 帧必须剥 data: 前缀再解析（整帧
@@ -963,17 +1027,15 @@ impl crate::Router {
                             }
                             Err(error) => {
                                 tracing::info!(request_id = %request_id, provider = %provider_name, model = %route_model,
-                                    key_id = %crate::keyhub::key_fingerprint(&api_key), stage = "attempt_end", outcome = "error",
+                                    key_id = %crate::keyhub::key_fingerprint(&api_key), attempt_index,
+                                    stage = "attempt_end", route = "standard", phase = "stream_body", outcome = "error",
                                     elapsed_ms = attempt_started.elapsed().as_millis() as u64, error_kind = error.category(),
                                     "Upstream stream ended with error");
+                                if !error.is_client_disconnect() {
+                                    crate::tinybrain::finish(&mut shadow_attempt, false);
+                                }
                                 // Explicit error handling owns settlement from here.
-                                cancellation.disarm();
-                                // A failed stream may still consume upstream tokens.
-                                keyhub.add_stream_token_usage(
-                                    &provider_name, &api_key,
-                                    last_usage.0.or(Some(prompt_token_estimate)),
-                                    last_usage.1.or(Some(stream_chars.div_ceil(4))),
-                                );
+                                cancellation.settle_partial();
                                 if error.is_client_disconnect() {
                                     // Downstream client went away: the
                                     // upstream is not at fault — do NOT
@@ -983,6 +1045,9 @@ impl crate::Router {
                                         provider = %provider_name,
                                         "Stream ended by client disconnect; not recording failure"
                                     );
+                                    crate::router::core::record_request_attempt(&model_meta, &request_id,
+                                        attempt_index, &provider_name, &route_model, &api_key,
+                                        false, "client_disconnect", None, None, None, attempt_index > 1);
                                     yield Err(error);
                                     return;
                                 }
@@ -992,7 +1057,7 @@ impl crate::Router {
                                     &cb_registry, &keyhub, &model_meta, &route_learning,
                                     &disabled_models, &provider_cb_key, &key_cb_key,
                                     &provider_name, &api_key, &route_model, &request_id,
-                                    &error,
+                                    &error, true,
                                 );
                                 // The stream is already committed; never splice another model into it.
 
@@ -1011,7 +1076,7 @@ impl crate::Router {
                                     Some(error.http_status()),
                                     Some(&crate::error::sanitize_diagnostic(&error.to_string())),
                                     crate::router::core::attempt_ledger_cooldown_seconds(&error),
-                                    attempt_index > 0,
+                                    attempt_index > 1,
                                 );
                                 yield Err(error);
                                 return;
@@ -1019,6 +1084,7 @@ impl crate::Router {
                         }
                     }
 
+                    crate::tinybrain::finish(&mut shadow_attempt, true);
                     cancellation.disarm();
                     // The body completed, so this attempt counts as a success. Booking it
                     // when the first chunk arrived counted a stream that later died
@@ -1029,7 +1095,11 @@ impl crate::Router {
                     record_model_usage(
                         &model_meta, &provider_name, &route_model, true,
                         usage_final.0, usage_final.1,
-                        last_usage.0.is_some() && last_usage.1.is_some(), None,
+                        crate::metadata::usage::TokenSources {
+                            prompt_reported: last_usage.0.is_some(),
+                            completion_reported: last_usage.1.is_some(),
+                        },
+                        Some(attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64),
                     );
                     keyhub.report_reserved_success(
                         &provider_name,
@@ -1053,7 +1123,7 @@ impl crate::Router {
                         None,
                         None,
                         None,
-                        attempt_index > 0,
+                        attempt_index > 1,
                     );
                     let elapsed = attempt_started.elapsed();
                     // End-to-end completion throughput includes connection, prefill and
@@ -1063,7 +1133,7 @@ impl crate::Router {
                         .map(|tokens| f64::from(tokens) / elapsed.as_secs_f64());
                     tracing::info!(request_id = %request_id, provider = %provider_name, model = %route_model,
                         key_id = %crate::keyhub::key_fingerprint(&api_key), attempt_index,
-                        stage = "attempt_end", outcome = "success",
+                        stage = "attempt_end", route = "standard", phase = "stream_body", outcome = "success",
                         elapsed_ms = elapsed.as_millis() as u64, prompt_tokens = ?usage_final.0,
                         completion_tokens = ?usage_final.1, tokens_reported = last_usage.0.is_some() && last_usage.1.is_some(),
                         completion_tokens_source = if last_usage.1.is_some() { "reported" } else { "estimated" },
@@ -1090,6 +1160,7 @@ impl crate::Router {
             let cfg = self.config.load();
             crate::router::core::AttemptBudget::new(cfg.server.request_timeout, cfg.routing.retry.as_ref())
         };
+        budget.shadow = self.tinybrain.as_ref().map(|shadow| shadow.request("generic_provider_batch"));
         let embedding_tokens = if endpoint.trim_start_matches('/') == "embeddings" {
             Some(crate::models::estimate_embedding_tokens(body.get("input")).ok_or_else(|| {
                 GatewayError::InvalidRequest("Embeddings input must be text or token IDs".into())
@@ -1126,10 +1197,15 @@ impl crate::Router {
                 keys.push(key);
             }
 
-            for api_key in keys {
+            for (key_idx, api_key) in keys.iter().enumerate() {
                 if !budget.available() { return Err(last_error.unwrap_or_else(|| budget.error())); }
-                let Some(mut in_flight_guard) = self.keyhub.reserve_key_with_tokens(
-                    &provider_name, &api_key, u64::from(embedding_tokens.unwrap_or(0))) else {
+                let reserved = match super::reserve_released_key(&self.provider_gates, &self.keyhub,
+                    &provider_name, &route.model, api_key, u64::from(embedding_tokens.unwrap_or(0)),
+                    super::matching_release_alias(&self.config, model, &provider_name, &route.model)) {
+                    Ok(reserved) => reserved,
+                    Err(error) => { last_error = Some(error); continue; }
+                };
+                let Some(mut in_flight_guard) = reserved else {
                     // F2（11-14 复盘）：generic OpenAI 兼容链同样补哨兵行。
                     record_candidate_dropped(
                         &self.model_meta,
@@ -1137,7 +1213,7 @@ impl crate::Router {
                         0,
                         &provider_name,
                         &route.model,
-                        &api_key,
+                        api_key,
                         "reserve_key failed (generic endpoint)",
                         true,
                     );
@@ -1150,46 +1226,53 @@ impl crate::Router {
                     provider = %provider_name,
                     endpoint = %endpoint,
                     model = %upstream_model,
-                    key = %crate::keyhub::mask_key(&api_key),
+                    key = %crate::keyhub::mask_key(api_key),
                     "Starting provider generic OpenAI request"
                 );
 
                 let dispatch_id = budget.dispatch();
+                let mut shadow_attempt = budget.shadow.as_ref().map(|shadow| {
+                    shadow.dispatch(dispatch_id, shadow.route(&provider_name, &upstream_model, api_key), || {
+                        keys[key_idx..].iter().map(|key| shadow.route(&provider_name, &upstream_model, key)).collect()
+                    })
+                });
                 let started = Instant::now();
                 in_flight_guard.mark_dispatched();
                 let response = match tokio::time::timeout_at(budget.deadline(),
-                    provider.post_json(&api_key, endpoint, body.clone())).await {
+                    provider.post_json(api_key, endpoint, body.clone())).await {
                     Ok(result) => result,
                     Err(_) => {
+                        crate::tinybrain::finish(&mut shadow_attempt, false);
                         crate::router::core::record_request_attempt(&self.model_meta, &request_id, dispatch_id,
-                            &provider_name, &upstream_model, &api_key, false, "gateway_deadline", None, None, None, dispatch_id > 1);
+                            &provider_name, &upstream_model, api_key, false, "gateway_deadline", None, None, None, dispatch_id > 1);
                         return Err(budget.error());
                     }
                 };
+                crate::tinybrain::finish(&mut shadow_attempt, response.is_ok());
                 match response {
                     Ok(response) => {
                         let (reported_prompt, reported_completion) = crate::models::extract_usage(&response.body);
                         let prompt = reported_prompt.or(embedding_tokens);
                         let completion = reported_completion.or(embedding_tokens.map(|_| 0));
                         in_flight_guard.mark_accounted();
-                        self.keyhub.report_reserved_success(&provider_name, &api_key, prompt, completion);
+                        self.keyhub.report_reserved_success(&provider_name, api_key, prompt, completion);
                         record_model_usage(&self.model_meta, &provider_name, &upstream_model, true,
                             prompt, completion, reported_prompt.is_some()
                                 && (reported_completion.is_some() || embedding_tokens.is_some()),
                             Some(started.elapsed().as_millis() as u64));
                         crate::router::core::record_request_attempt(&self.model_meta, &request_id, dispatch_id,
-                            &provider_name, &upstream_model, &api_key, true, "success", Some(response.status), None, None, dispatch_id > 1);
+                            &provider_name, &upstream_model, api_key, true, "success", Some(response.status), None, None, dispatch_id > 1);
                         return Ok(response);
                     }
                     Err(error) => {
                         in_flight_guard.mark_if_rejected(&error);
                         let status_code = error.http_status();
                         crate::router::core::record_request_attempt(&self.model_meta, &request_id, dispatch_id,
-                            &provider_name, &upstream_model, &api_key, false, error.category(),
+                            &provider_name, &upstream_model, api_key, false, error.category(),
                             Some(status_code), Some(&crate::error::sanitize_diagnostic(&error.to_string())),
                             crate::router::core::attempt_ledger_cooldown_seconds(&error), dispatch_id > 1);
                         self.keyhub
-                            .report_gateway_error(&provider_name, &api_key, &error);
+                            .report_gateway_error(&provider_name, api_key, &error);
                         if let Some(ref meta) = self.model_meta {
                             meta.learn_from_failure(
                                 &provider_name,
@@ -1203,7 +1286,7 @@ impl crate::Router {
                             provider = %provider_name,
                             endpoint = %endpoint,
                             model = %upstream_model,
-                            key = %crate::keyhub::mask_key(&api_key),
+                            key = %crate::keyhub::mask_key(api_key),
                             http_status = status_code,
                             error_category = error.category(),
                             error = %crate::error::sanitize_diagnostic(&error.to_string()),

@@ -6,7 +6,7 @@ use super::*;
 impl ModelMetaStore {
     /// Check only pricing for the actual provider and model about to receive an inference request.
     pub(crate) fn model_has_positive_price(&self, provider: &str, model: &str) -> GatewayResult<bool> {
-        let db = self.request_write_lock()?;
+        let db = self.pricing_read_lock()?;
         let mut stmt = db.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM model_meta WHERE provider = ?1 AND model_id = ?2
               AND (pricing_prompt > 0 OR pricing_completion > 0))",
@@ -15,7 +15,7 @@ impl ModelMetaStore {
     }
 
     pub(crate) fn positive_price_models(&self) -> GatewayResult<std::collections::HashSet<(String, String)>> {
-        let db = self.request_write_lock()?;
+        let db = self.pricing_read_lock()?;
         let mut stmt = db.prepare_cached(
             "SELECT provider, model_id FROM model_meta WHERE pricing_prompt > 0 OR pricing_completion > 0",
         )?;
@@ -105,7 +105,7 @@ impl ModelMetaStore {
 
     /// Query all known models with optional provider filter.
     pub fn list_models(&self, provider_filter: Option<&str>) -> GatewayResult<Vec<ModelMetaRow>> {
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut sql = String::from(
             "SELECT id, provider, model_id, display_name, context_window,
                     max_completion_tokens, supports_vision, supports_tools, supports_reasoning,
@@ -161,7 +161,7 @@ impl ModelMetaStore {
 
     /// Get metadata for a specific provider+model.
     pub fn get_model(&self, provider: &str, model_id: &str) -> GatewayResult<Option<ModelMetaRow>> {
-        let db = self.db.lock();
+        let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
             "SELECT id, provider, model_id, display_name, context_window,
                     max_completion_tokens, supports_vision, supports_tools, supports_reasoning,
@@ -211,7 +211,7 @@ impl ModelMetaStore {
         provider: &str,
         model_id: &str,
     ) -> GatewayResult<Option<ModelMetaRow>> {
-        let Some(db) = self.db.try_lock() else {
+        let Ok(db) = self.pricing_read_lock() else {
             return Ok(None);
         };
         let mut stmt = db.prepare_cached(

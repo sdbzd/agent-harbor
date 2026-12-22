@@ -7,6 +7,19 @@ pub(super) fn select_model_candidates(
     scope: &AdaptiveScope,
     request: &ChatCompletionRequest,
 ) -> GatewayResult<Vec<AdaptiveSelection>> {
+    let route_task = route_task(state, scope, &request.model);
+    let agent = scope_agent(scope).or(request.agent_name.as_deref());
+    let profile = build_task_profile(agent, request, route_task.as_deref());
+    select_model_candidates_with_profile(state, scope, request, &profile, None)
+}
+
+pub(super) fn select_model_candidates_with_profile(
+    state: &AppState,
+    scope: &AdaptiveScope,
+    request: &ChatCompletionRequest,
+    profile: &profile::TaskProfile,
+    request_id: Option<&str>,
+) -> GatewayResult<Vec<AdaptiveSelection>> {
     ensure_enabled(state)?;
     if let AdaptiveScope::Provider(provider) = scope
         && is_reserved_provider_prefix(provider)
@@ -16,27 +29,35 @@ pub(super) fn select_model_candidates(
         )));
     }
 
-    let route_task = route_task(state, scope, &request.model);
-    let agent = scope_agent(scope).or(request.agent_name.as_deref());
-    let profile = build_task_profile(agent, request, route_task.as_deref());
     let constraints = constraints_for_scope(state, scope)?;
     let exact_model = concrete_requested_model(state, &request.model);
-    let candidates = collect_candidates(state, exact_model.as_deref(), &constraints);
-    let scored = score_candidates(&profile, candidates, &constraints);
-    let mut selections = scored
-        .into_iter()
-        .filter_map(|candidate| {
-            let api_key = candidate.candidate.api_key?;
-            Some(AdaptiveSelection {
-                allow_paid: constraints.allow_paid && candidate.candidate.tier == CandidateTier::Paid,
-                provider: candidate.candidate.provider,
-                model: candidate.candidate.model,
-                api_key,
-                score: candidate.score,
-                task_kinds: profile.task_kinds.clone(),
-            })
-        })
-        .collect::<Vec<_>>();
+    let candidates = collect_candidates(state, exact_model.as_deref(), &constraints, false);
+    let mut audit = request_id
+        .filter(|_| exact_model.is_none() && tracing::enabled!(tracing::Level::INFO))
+        .map(|_| ProviderPlanAudit::from_collected(&candidates));
+    let ranked = rank_candidates(state, profile, candidates, &constraints, exact_model.as_deref());
+    if let Some(audit) = &mut audit {
+        audit.note_ranked(&ranked);
+    }
+    let mut selections = ranked.into_iter().filter_map(|entry| Some(AdaptiveSelection {
+        allow_paid: constraints.allow_paid && entry.candidate.tier == CandidateTier::Paid,
+        provider: entry.candidate.provider,
+        model: entry.candidate.model,
+        api_key: entry.candidate.api_key?,
+        score: entry.score,
+        task_kinds: profile.task_kinds.clone(),
+    })).collect::<Vec<_>>();
+    if exact_model.is_none() {
+        // Bound the plan by distinct (provider, model) deployments, not Keys.
+        // Exact-model requests keep their original complete candidate order.
+        let limit = constraints.candidate_limit.unwrap_or(usize::MAX);
+        selections = dedupe_by_model(selections, limit, |entry| {
+            (entry.provider.clone(), entry.model.clone())
+        });
+    }
+    if let Some((audit, request_id)) = audit.zip(request_id) {
+        audit.log(request_id, &selections, constraints.candidate_limit);
+    }
 
     if selections.is_empty() {
         // A cold start is not a miss: before the first discovery pass no pool
@@ -47,39 +68,107 @@ pub(super) fn select_model_candidates(
                 retry_after_seconds: COLD_START_RETRY_AFTER_SECONDS,
             });
         }
-        return Err(GatewayError::ModelNotFound(request.model.clone()));
-    }
-
-    // candidate_limit 到此才真正封顶兜底深度（此前只在诊断视图 take 过，真实路径没读）。
-    //
-    // ⚠️ candidate_limit 的语义是「不同模型数」，不是「候选数」。
-    //
-    // ⚠️ 去重键是 (provider, model)，不是 (model)。同一个模型名在不同渠道是
-    // 不同的上游（不同端点、不同 key 池、不同额度），必须保留成独立候选：
-    // 全池现在有 11 个同名跨渠道模型（nvidia + openrouter），按 model 去重会
-    // 把两条独立兜底合并成一条，用户就没法用 nvidia 的额度兜底 openrouter 的。
-    // 渠道前缀在候选里始终保留，调用和区分不受影响。
-    //
-    // 旧实现按候选截断，每个 key 都占一个槽位：openrouter/free 有 6 把 key，
-    // 就占 6 个槽位，candidate_limit=20 的池子里只剩 7 个不同模型。实测
-    // req-3b1a9a3f 连续 6 次打同一个模型，第 7 次才换模型——「换模型」实际
-    // 退化成「换 key 重试同一模型」。
-    //
-    // 现在改为：同一 (provider, model) 只占 1 个 candidate_limit 槽位，该模型
-    // 的所有 key 保留，但按「轮次」交错——第 0 轮试每个模型的最佳 key，第 1 轮
-    // 试每个模型的第二把 key。保证「换模型」优先于「换 key」，同时不丢
-    // 「同一模型换 key 榨干额度」的能力。
-    //
-    // 锁定模型（exact_model 为 Some）时不截断、不交错：候选池就是「所有提供该
-    // 模型的渠道 × 每把 key」，数量天然有界（渠道数 × key 数），全部试完才叫榨干。
-    if let Some(limit) = constraints.candidate_limit
-        && exact_model.is_none()
-    {
-        selections = dedupe_by_model(selections, limit, |selection| {
-            (selection.provider.clone(), selection.model.clone())
+        // A virtual Auto alias is never a missing concrete model.
+        // A known concrete model may be temporarily unavailable. Keep 404
+        // for genuinely absent models; do not invent a Retry-After time.
+        let Some(requested) = exact_model.as_deref() else {
+            return Err(GatewayError::AllProvidersFailed);
+        };
+        let inventory = state.keyhub.known_free_models();
+        let mut known = inventory.iter().filter(|(provider, model)|
+            provider_allowed(provider, &constraints) && model == requested).peekable();
+        if known.peek().is_none() {
+            return Err(GatewayError::ModelNotFound(request.model.clone()));
+        }
+        let gates = state.provider_gates.read();
+        // A known exact model that has no release in this route's providers
+        // is denied by operator policy, not by an upstream error. Retain the
+        // ordinary 503 if any matching provider still permits the model.
+        return Err(if known.any(|(provider, model)| gate_permits(&gates, provider, model)) {
+            GatewayError::AllProvidersFailed
+        } else {
+            GatewayError::ModelNotAllowed(request.model.clone())
         });
     }
+
     Ok(selections)
+}
+
+/// Log virtual Auto plans, not secrets or request inputs. Counts are
+/// candidate entries (not requests), and rank predates late lease admission.
+#[derive(Default)]
+struct ProviderPlanAudit {
+    providers: std::collections::BTreeMap<String, ProviderRow>,
+}
+
+#[derive(Default)]
+struct ProviderRow {
+    collected: usize,
+    ranked: usize,
+    planned: usize,
+    rank: Option<usize>,
+    first_in_plan: Option<usize>,
+    score: Option<i32>,
+    parts: Option<[i32; 8]>,
+}
+
+impl ProviderPlanAudit {
+    fn from_collected(items: &[AdaptiveCandidate]) -> Self {
+        let mut audit = Self::default();
+        for item in items {
+            audit.providers.entry(item.provider.clone()).or_default().collected += 1;
+        }
+        audit
+    }
+
+    fn note_ranked(&mut self, ranked: &[scoring::ScoredCandidate]) {
+        for (index, item) in ranked.iter().filter(|item| item.candidate.api_key.is_some()).enumerate() {
+            let row = self.providers.entry(item.candidate.provider.clone()).or_default();
+            row.ranked += 1;
+            if row.rank.is_none() {
+                row.rank = Some(index + 1);
+                row.score = Some(item.score);
+                let b = &item.breakdown;
+                row.parts = Some([b.capability_match, b.reliability, b.task_fit, b.performance,
+                    b.quota, b.provider_priority, b.cost, b.penalty]);
+            }
+        }
+    }
+
+    fn summarize(mut self, planned: &[AdaptiveSelection]) -> (usize, Vec<serde_json::Value>) {
+        const MAX_PROVIDERS: usize = 12;
+        for (index, item) in planned.iter().enumerate() {
+            let row = self.providers.entry(item.provider.clone()).or_default();
+            row.planned += 1;
+            row.first_in_plan.get_or_insert(index + 1);
+        }
+        let provider_count = self.providers.len();
+        let mut rows = self.providers.into_iter().collect::<Vec<_>>();
+        rows.sort_by_key(|(_, row)| (row.first_in_plan.unwrap_or(usize::MAX), row.rank.unwrap_or(usize::MAX)));
+        let rows = rows.into_iter().take(MAX_PROVIDERS).map(|(provider, row)| {
+            let breakdown = row.parts.map(|[capability, reliability, task_fit, performance, quota, priority, cost, penalty]| {
+                serde_json::json!({
+                    "capability": capability, "reliability": reliability, "task_fit": task_fit,
+                    "performance": performance, "quota": quota, "priority": priority, "cost": cost,
+                    "penalty": penalty,
+                })
+            });
+            serde_json::json!({
+                "provider": provider.chars().take(64).collect::<String>(), "collected": row.collected,
+                "ranked": row.ranked, "planned": row.planned, "rank": row.rank,
+                "first_in_plan": row.first_in_plan, "score": row.score, "breakdown": breakdown,
+            })
+        }).collect();
+        (provider_count, rows)
+    }
+
+    fn log(self, request_id: &str, planned: &[AdaptiveSelection], candidate_limit: Option<usize>) {
+        let (provider_count, rows) = self.summarize(planned);
+        tracing::info!(request_id, stage = "adaptive_candidate_plan", provider_count,
+            candidate_limit = ?candidate_limit, planned_entries = planned.len(),
+            providers = %serde_json::Value::Array(rows),
+            "Auto provider plan before lease admission");
+    }
 }
 
 /// 按 (provider, model) 去重 + 组内轮次交错。
@@ -192,7 +281,11 @@ pub(super) fn constraints_for_scope(
     scope: &AdaptiveScope,
 ) -> GatewayResult<RouteConstraints> {
     let config = state.config.load();
-    let ar = &config.adaptive_routing;
+    constraints_from_config(&config.adaptive_routing, scope)
+}
+
+fn constraints_from_config(ar: &crate::config::AdaptiveRoutingConfig,
+    scope: &AdaptiveScope) -> GatewayResult<RouteConstraints> {
     let global_allow_paid = ar.allow_paid;
     let global_limit = ar.candidate_limit;
     // 该作用域是否「明确归属唯一一个组」——只有这种情况组级覆盖才不含糊地生效：
@@ -224,23 +317,21 @@ pub(super) fn constraints_for_scope(
             ..RouteConstraints::default()
         }),
         AdaptiveScope::Agent(agent) => {
-            let groups = ar
-                .agent_profiles
-                .get(agent)
-                .filter(|p| p.enabled)
-                .map(|profile| profile.provider_groups.clone())
-                .unwrap_or_default();
-            let providers = groups
-                .iter()
-                .filter_map(|group| ar.routing_groups.get(group))
-                .flat_map(|group| group.providers.clone())
-                .collect::<Vec<_>>();
+            let profile = ar.agent_profiles.get(agent).filter(|p| p.enabled)
+                .ok_or_else(|| GatewayError::InvalidRequest("unknown or disabled agent".into()))?;
+            let groups = &profile.provider_groups;
+            let providers = groups.iter()
+                .filter_map(|group| ar.routing_groups.get(group).filter(|g| g.enabled))
+                .flat_map(|group| group.providers.clone()).collect::<Vec<_>>();
             Ok(RouteConstraints {
-                provider_group: if providers.is_empty() {
+                provider_group: if groups.is_empty() {
                     None
                 } else {
                     Some(providers)
                 },
+                groups: if groups.is_empty() { None } else { Some(groups.iter()
+                    .filter_map(|name| ar.routing_groups.get(name).filter(|g| g.enabled))
+                    .cloned().collect()) },
                 allow_paid,
                 candidate_limit: Some(candidate_limit),
                 ..RouteConstraints::default()
@@ -253,13 +344,14 @@ pub(super) fn constraints_for_scope(
             ..RouteConstraints::default()
         }),
         AdaptiveScope::ProviderGroup(group) => {
-            let Some(group) = ar.routing_groups.get(group) else {
+            let Some(group) = ar.routing_groups.get(group).filter(|g| g.enabled) else {
                 return Err(GatewayError::InvalidRequest(
-                    "unknown provider group".into(),
+                    "unknown or disabled provider group".into(),
                 ));
             };
             Ok(RouteConstraints {
                 provider_group: Some(group.providers.clone()),
+                groups: Some(vec![group.clone()]),
                 allow_paid,
                 candidate_limit: Some(candidate_limit),
                 ..RouteConstraints::default()
@@ -305,10 +397,20 @@ pub(super) fn gate_permits(
     }
 }
 
+fn realtime_preview_enabled() -> bool {
+    matches!(std::env::var("HARBOR_REALTIME_PREVIEW").as_deref(), Ok("1"))
+}
+
+pub(super) fn realtime_throughput_guard_enabled() -> bool {
+    realtime_preview_enabled()
+        && matches!(std::env::var("HARBOR_REALTIME_THROUGHPUT_GUARD").as_deref(), Ok("1"))
+}
+
 pub(super) fn collect_candidates(
     state: &AppState,
     exact_model: Option<&str>,
     constraints: &RouteConstraints,
+    diagnostic: bool,
 ) -> Vec<AdaptiveCandidate> {
     // Candidates come from the release list: it is the single control now, so a model
     // that is not released for a provider must not be offered as a candidate.
@@ -320,92 +422,10 @@ pub(super) fn collect_candidates(
     // 判定为禁用的模型在 /auto 里照样会被选中。这里补上读取，与 /v1 的
     // `visible_models` 用同一份数据（provider -> {model}）。
     let disabled = state.disabled_models.read().clone();
-    let deployment_states = state
-        .model_meta
-        .as_ref()
-        .and_then(|store| store.get_deployment_states().ok())
-        .unwrap_or_default();
-    let deployment_states = deployment_states
-        .into_iter()
-        .map(|state| {
-            (
-                (
-                    state.provider.clone(),
-                    state.model_id.clone(),
-                    state.key_id.clone(),
-                ),
-                state,
-            )
-        })
-        .collect::<std::collections::HashMap<_, _>>();
+    // Historical telemetry is a soft snapshot, never a per-request report query.
+    // Live KeyHub/circuit admission remains authoritative.
+    let history = state.model_meta.as_ref().and_then(|store| store.routing_history());
     let now = chrono::Utc::now().timestamp();
-    // Key-level history is not evidence about the model: two keys of the same
-    // model must score identically, or the key that happened to serve first keeps
-    // outranking its idle siblings and the pool never rotates. Aggregate the
-    // deployment history per (provider, model) so the score ranks the model and
-    // the key order decides which key carries the request.
-    let mut model_history: std::collections::HashMap<(String, String), (i64, i64, i64, i64)> =
-        std::collections::HashMap::new();
-    for deployment in deployment_states.values() {
-        let entry = model_history
-            .entry((deployment.provider.clone(), deployment.model_id.clone()))
-            .or_insert((0, 0, 0, 0));
-        // ⚠️ 成功/失败不再在这里累加。deployment_state 的 success_count /
-        // error_count 是「尝试级」计数（每次重试都算一次），见下面请求级口径的说明。
-        // ⚠️ 「最近」必须按时间窗判定，不能只看 last_error_category 是什么。
-        // deployment_state 里的 last_http_status / last_error_category 是「最后一次
-        // 错误」留下的快照，不会随时间清空。实测 glm-5.3-flash 有 3 把 key 的最后
-        // 一次错误是 1.5 小时前的 timeout（cooldown 早已过期），按「最后一次错误」
-        // 统计会白扣 15 分，把 glm 从第 1 名压到第 7 名。只认 5 分钟内的错误。
-        const SIGNAL_WINDOW_SECS: i64 = 300;
-        if deployment.last_http_status == Some(429)
-            && deployment
-                .last_error_at
-                .is_some_and(|at| now - at <= SIGNAL_WINDOW_SECS)
-        {
-            entry.2 += deployment.consecutive_failures.max(1);
-        }
-        // ⚠️ recent_timeouts 以前硬编码 0（scoring.rs 的惩罚项因此永远为 0，
-        // 超时惩罚是死代码）。超时是「当前仍在阻断」的信号，和 429 同口径：
-        // 只统计最近一次错误是 timeout 且仍在窗口内的部署，不累计终身次数
-        // （否则用得越久的模型惩罚越重，会重演「谁最少被用过谁第一」）。
-        if deployment.last_error_category.as_deref() == Some("timeout")
-            && deployment.consecutive_failures > 0
-            && deployment
-                .last_error_at
-                .is_some_and(|at| now - at <= SIGNAL_WINDOW_SECS)
-        {
-            entry.3 += 1;
-        }
-    }
-    // ⚠️ 成功率必须用「请求级」口径，不能用 deployment_state 的「尝试级」计数。
-    //
-    // 一次请求重试 N 次 = N 次失败 + 1 次成功，所以重试越多、失败数越多，
-    // 请求量越大的模型越吃亏。实测 glm-5.3-flash：309 次请求 / 743 次尝试，
-    // model_usage 口径 94.2% 成功，deployment_state 口径只有 40.1%，
-    // 失败数被放大 24.7 倍（18 vs 445）。
-    //
-    // 而且 deployment_state 是终身累计、从不重置：11-09 那天的旧错误
-    // （prompt_cache_key 400 等）至今还在分母里，会把「当前分数」
-    // 算成「历史平均分」。这与本函数上面 recent_429s / recent_timeouts
-    // 只认 300 秒窗口的口径自相矛盾。
-    //
-    // 改用 model_usage（按请求、按天、7 天窗口）——与「最近 429/超时」
-    // 同口径，只认近期数据，不把历史包袱算进当前分数。
-    // 429 / 超时仍走 deployment_state：那是「当前是否仍在阻断」的实时信号。
-    const USAGE_WINDOW_DAYS: i64 = 7;
-    let usage_rows = state
-        .model_meta
-        .as_ref()
-        .and_then(|store| store.get_usage_summary(USAGE_WINDOW_DAYS).ok())
-        .unwrap_or_default();
-    for row in usage_rows {
-        let entry = model_history
-            .entry((row.provider.clone(), row.model_id.clone()))
-            .or_insert((0, 0, 0, 0));
-        entry.0 = row.total_success.max(0);
-        entry.1 = row.total_errors.max(0);
-    }
     // 自动路由排除名单（用户 2026-11-10 裁定）：只保留一份放行清单
     // （provider_gates），自动模式在它之上再减一层。默认空 = 放行清单内全部
     // 参与；条目写 `model` 或 `provider/model` 均可。用减法而不是加法：
@@ -413,19 +433,25 @@ pub(super) fn collect_candidates(
     let config = state.config.load();
     let exclude_models = &config.adaptive_routing.exclude_models;
     let mut candidates = Vec::new();
+    let mut metadata_cache = std::collections::HashMap::new();
 
-    for (provider, keys) in state
-        .keyhub
-        .routing_candidate_infos_ordered(constraints.allow_paid)
-    {
+    let key_infos = match (realtime_preview_enabled(), diagnostic) {
+        (true, true) => state.keyhub.routing_candidate_infos_without_ranking(false, true),
+        (true, false) => state.keyhub.routing_candidate_infos_without_ranking(false, false),
+        (false, true) => state.keyhub.routing_candidate_infos_preview(constraints.allow_paid),
+        (false, false) => state.keyhub.routing_candidate_infos_ordered(constraints.allow_paid),
+    };
+    for (provider, keys) in key_infos {
         if !provider_allowed(&provider, constraints) {
             continue;
         }
+        if !config.providers.get(&provider).is_some_and(|p| p.enabled) { continue; }
         let openrouter = config.providers.get(&provider).is_some_and(|pcfg| {
             crate::providers::openai_compatible::is_openrouter(&provider, &pcfg.base_url)
         });
         for key in keys {
             for model in &key.models {
+                if !constraints.group_allows_model(&provider, model) { continue; }
                 if !crate::router::core::model_confirmed_free(&config.routing, &provider, model) {
                     continue;
                 }
@@ -482,7 +508,7 @@ pub(super) fn collect_candidates(
                 }
                 let key_id = key_fingerprint(&key.key);
                 let deployment_state =
-                    deployment_states.get(&(provider.clone(), model.clone(), key_id.clone()));
+                    history.as_ref().and_then(|h| h.deployments.get(&(provider.clone(), model.clone(), key_id.clone())));
                 if deployment_state
                     .and_then(|state| state.cooldown_until)
                     .is_some_and(|cooldown_until| cooldown_until > now)
@@ -496,10 +522,9 @@ pub(super) fn collect_candidates(
                     );
                     continue;
                 }
-                let meta = state
-                    .model_meta
-                    .as_ref()
-                    .and_then(|store| store.try_get_model(&provider, model).ok().flatten());
+                let meta = metadata_cache.entry((provider.clone(), model.clone()))
+                    .or_insert_with(|| state.model_meta.as_ref()
+                        .and_then(|store| store.try_get_model(&provider, model).ok().flatten()));
                 if is_paid_catalog_model(meta.as_ref())
                     && !(constraints.allow_paid && key.tier == KeyTier::Paid)
                 {
@@ -516,10 +541,14 @@ pub(super) fn collect_candidates(
                     );
                     continue;
                 }
-                let (model_successes, model_errors, model_429s, model_timeouts) = model_history
-                    .get(&(provider.clone(), model.clone()))
+                let (model_successes, model_errors) = history.as_ref()
+                    .and_then(|h| h.models.get(&(provider.clone(), model.clone())))
                     .copied()
-                    .unwrap_or((0, 0, 0, 0));
+                    .unwrap_or((0, 0));
+                let (model_429s, model_timeouts) = deployment_state
+                    .map_or((0, 0), |d| recent_failure_signals(now, d.last_error_at,
+                        d.last_success_at, d.consecutive_failures, d.last_http_status,
+                        d.last_error_category.as_deref()));
                 candidates.push(AdaptiveCandidate {
                     provider: provider.clone(),
                     model: model.clone(),
@@ -538,52 +567,107 @@ pub(super) fn collect_candidates(
                     recent_429s: model_429s,
                     recent_timeouts: model_timeouts,
                     quota_headroom: key.quota_headroom,
-                    quota_capacity: key.quota_capacity,
-                    provider_priority: state
-                        .config.load()
+                    quota: key.quota,
+                    provider_priority: config
                         .providers
                         .get(&provider)
                         .map(|provider| provider.priority.min(i32::MAX as u32) as i32)
                         .unwrap_or(0),
                     prompt_price: meta.as_ref().and_then(|row| row.pricing_prompt),
+                    runtime: super::learning::RuntimeEstimate::default(),
                 });
             }
         }
     }
 
-    // ㉒ 模型→组/渠道偏好重排（用户裁定 2026-11-02）：匹配请求模型的偏好
-    // 条目时，偏好组/渠道的候选整体前移（稳定排序，组内相对次序不变——
-    // 学习评分继续生效）；无偏好=纯 auto，全自动兜底语义不变。
-    {
-        let requested = exact_model.unwrap_or_default();
-        let routing = &state.config.load().adaptive_routing.model_routing;
-        let entry = routing.iter().find(|(pat, _)| {
-            if let Some(pre) = pat.strip_suffix('*') {
-                requested.starts_with(pre)
-            } else if let Some(suf) = pat.strip_prefix('*') {
-                requested.ends_with(suf)
-            } else {
-                &requested == pat
-            }
-        });
-        if let Some((_, pref)) = entry {
-            let in_group = |prov: &str| -> bool {
-                pref.preferred_providers.iter().any(|x| x == prov)
-                    || pref.preferred_groups.iter().any(|g| {
-                        state
-                            .config
-                            .load()
-                            .adaptive_routing
-                            .routing_groups
-                            .get(g)
-                            .map(|grp| grp.contains_provider(prov) && grp.enabled)
-                            .unwrap_or(false)
-                    })
-            };
-            candidates.sort_by_key(|c| if in_group(&c.provider) { 0 } else { 1 });
+
+    candidates
+}
+
+/// Apply explicit provider/group preference after selecting the dispatch policy.
+/// Diagnostics use the same order. The Preview has no score-based selection;
+/// its zero-valued score fields remain only for compatibility.
+pub(super) fn rank_candidates(
+    state: &AppState,
+    profile: &profile::TaskProfile,
+    mut candidates: Vec<AdaptiveCandidate>,
+    constraints: &RouteConstraints,
+    exact_model: Option<&str>,
+) -> Vec<scoring::ScoredCandidate> {
+    let realtime = realtime_preview_enabled();
+    let guard = realtime && profile.streaming && exact_model.is_none()
+        && realtime_throughput_guard_enabled();
+    if !realtime || guard {
+        // One estimate per provider/model per selection pass, not per credential.
+        let mut estimates = std::collections::HashMap::new();
+        for candidate in &mut candidates {
+            candidate.runtime = *estimates.entry((candidate.provider.clone(), candidate.model.clone()))
+                .or_insert_with(|| state.scoring.adaptive_learning.estimate(
+                    &candidate.provider, &candidate.model, profile));
         }
     }
-    candidates
+    let mut ranked = if realtime {
+        let mut leases = std::collections::HashMap::new();
+        let mut providers = std::collections::HashMap::new();
+        scoring::realtime_candidates(profile, candidates, constraints, guard, |candidate| {
+            use scoring::PreviewCircuit as State;
+            let key_id = key_fingerprint(candidate.api_key.as_deref()?);
+            let (cap, live) = leases.entry(candidate.provider.clone()).or_insert_with(||
+                state.keyhub.dispatch_load_by_provider(&candidate.provider));
+            let count = live.get(&key_id).copied()?;
+            let circuit = if guard {
+                let registry = &state.circuit_breaker_registry;
+                let view = |name: &str| {
+                    match registry.get(name).map(|cb| cb.peek()) {
+                        Some((false, _)) => State::Blocked,
+                        Some((true, crate::circuit_breaker::CircuitState::Open
+                            | crate::circuit_breaker::CircuitState::HalfOpen)) => State::ProbeReady,
+                        _ => State::Closed,
+                    }
+                };
+                let provider_cb = format!("{}::{}", candidate.provider, candidate.model);
+                let provider_state = *providers.entry(provider_cb.clone())
+                    .or_insert_with(|| view(&provider_cb));
+                if provider_state == State::Blocked { State::Blocked } else {
+                    let key_state = view(&format!("{provider_cb}::{key_id}"));
+                    if key_state == State::Closed { provider_state } else { key_state }
+                }
+            } else { State::Closed };
+            // These are read-only hints: only the later actual dispatch may
+            // claim a circuit probe and reserve a Key.
+            Some((count, *cap, circuit))
+        })
+    } else {
+        score_candidates(profile, candidates, constraints)
+    };
+    let Some(requested) = exact_model else { return ranked; };
+    let cfg = state.config.load();
+    let routing = &cfg.adaptive_routing.model_routing;
+    // Exact rule wins; otherwise prefer the most specific matching wildcard.
+    let pref = routing.iter().filter(|(pat, _)| {
+        if let Some(pre) = pat.strip_suffix('*') {
+            requested.starts_with(pre)
+        } else if let Some(suf) = pat.strip_prefix('*') {
+            requested.ends_with(suf)
+        } else {
+            requested == pat.as_str()
+        }
+    }).max_by(|(a, _), (b, _)| {
+        let specificity = |p: &str| (p == requested, p.len());
+        specificity(a).cmp(&specificity(b)).then_with(|| b.cmp(a))
+    });
+    if let Some((_, pref)) = pref {
+        ranked.sort_by_key(|c| {
+            let provider = &c.candidate.provider;
+            let preferred = pref.preferred_providers.iter().any(|p| p == provider)
+                || pref.preferred_groups.iter().any(|g| {
+                    cfg.adaptive_routing.routing_groups.get(g)
+                        .is_some_and(|group| group.enabled && group.contains_provider(provider))
+                });
+            !preferred
+        });
+    }
+    ranked
 }
 
 pub(super) fn is_paid_catalog_model(meta: Option<&crate::metadata::ModelMetaRow>) -> bool {
@@ -632,6 +716,30 @@ pub(super) fn is_non_chat_catalog_model(meta: Option<&crate::metadata::ModelMeta
         .unwrap_or(false)
 }
 
+/// Recheck operator policy at dispatch, especially after a bounded wait.
+pub(super) fn selection_still_allowed(state: &AppState, scope: &AdaptiveScope,
+    requested_model: &str, selection: &AdaptiveSelection) -> bool {
+    let Ok(constraints) = constraints_for_scope(state, scope) else { return false; };
+    let config = state.config.load();
+    if !config.adaptive_routing.enabled || !provider_allowed(&selection.provider, &constraints)
+        || !config.providers.get(&selection.provider).is_some_and(|p| p.enabled)
+        || !constraints.group_allows_model(&selection.provider, &selection.model)
+        || (selection.allow_paid && !constraints.allow_paid)
+        || !gate_permits(&state.provider_gates.read(), &selection.provider, &selection.model) {
+        return false;
+    }
+    let allowlist = crate::model_allowlist::allowlist();
+    if allowlist.is_enabled() && !allowlist.permits_on(&selection.model, &selection.provider) {
+        return false;
+    }
+    if let Some(exact) = concrete_requested_model(state, requested_model) {
+        return exact == selection.model;
+    }
+    !state.disabled_models.read().get(&selection.provider).is_some_and(|models| models.contains(&selection.model))
+        && !config.adaptive_routing.exclude_models.iter().any(|entry|
+            entry == &selection.model || entry == &format!("{}/{}", selection.provider, selection.model))
+}
+
 pub(super) fn provider_allowed(provider: &str, constraints: &RouteConstraints) -> bool {
     if let Some(only_provider) = &constraints.provider
         && only_provider != provider
@@ -644,4 +752,106 @@ pub(super) fn provider_allowed(provider: &str, constraints: &RouteConstraints) -
         return false;
     }
     true
+}
+
+/// Do not punish healthy siblings, future timestamps, or recovered deployments.
+fn recent_failure_signals(
+    now: i64, last_error: Option<i64>, last_success: Option<i64>,
+    consecutive_failures: i64, status: Option<i64>, category: Option<&str>,
+) -> (i64, i64) {
+    let Some(at) = last_error else { return (0, 0); };
+    if consecutive_failures <= 0 || at > now || now.saturating_sub(at) > 300
+        || last_success.is_some_and(|success| success >= at) {
+        return (0, 0);
+    }
+    (if status == Some(429) { consecutive_failures.min(5) } else { 0 },
+     i64::from(category == Some("timeout")))
+}
+
+#[cfg(test)]
+mod kernel_signal_tests {
+    use super::*;
+    #[test]
+    fn recent_signals_expire_and_recovery_clears_them() {
+        assert_eq!(recent_failure_signals(1000, Some(999), None, 2, Some(429), None), (2,0));
+        assert_eq!(recent_failure_signals(1000, Some(999), Some(1000), 2, Some(429), None), (0,0));
+        assert_eq!(recent_failure_signals(1000, Some(699), None, 2, Some(429), None), (0,0));
+        assert_eq!(recent_failure_signals(1000, Some(1001), None, 2, Some(429), None), (0,0));
+        assert_eq!(recent_failure_signals(1000, Some(999), None, 0, Some(429), None), (0,0));
+    }
+
+    #[test]
+    fn grouping_keeps_cross_provider_models_and_interleaves_keys() {
+        let entries = vec![("p1","m","a"),("p1","m","b"),("p2","m","c"),("p3","n","d")];
+        let ranked = dedupe_by_model(entries, 2, |x| (x.0.into(), x.1.into()));
+        assert_eq!(ranked, vec![("p1","m","a"),("p2","m","c"),("p1","m","b")]);
+    }
+}
+
+#[cfg(test)]
+mod kernel_scope_tests {
+    use super::*;
+    #[test]
+    fn disabled_or_missing_groups_never_expand_agent_scope() {
+        let mut ar = crate::config::AdaptiveRoutingConfig::default();
+        let mut agent = crate::config::AdaptiveAgentProfile::default();
+        agent.provider_groups = vec!["gone".into(), "off".into()];
+        ar.agent_profiles.insert("a".into(), agent);
+        ar.routing_groups.insert("off".into(), crate::config::RoutingGroupConfig {
+            enabled:false, providers:vec!["p".into()], ..Default::default()
+        });
+        let c=constraints_from_config(&ar,&AdaptiveScope::Agent("a".into())).unwrap();
+        assert!(!provider_allowed("p",&c));
+        assert!(constraints_from_config(&ar,&AdaptiveScope::ProviderGroup("off".into())).is_err());
+        assert!(constraints_from_config(&ar,&AdaptiveScope::Agent("unknown".into())).is_err());
+        ar.agent_profiles.get_mut("a").unwrap().enabled=false;
+        assert!(constraints_from_config(&ar,&AdaptiveScope::Agent("a".into())).is_err());
+    }
+    #[test]
+    fn group_membership_is_a_union_of_pairs_not_cross_product() {
+        let mut ar = crate::config::AdaptiveRoutingConfig::default();
+        for (name,provider,model) in [("a","p","m"),("b","q","n")] {
+            ar.routing_groups.insert(name.into(), crate::config::RoutingGroupConfig {
+                enabled:true,providers:vec![provider.into()],models:vec![model.into()],..Default::default()
+            });
+        }
+        ar.agent_profiles.insert("agent".into(),crate::config::AdaptiveAgentProfile {
+            provider_groups:vec!["a".into(),"b".into()],..Default::default()
+        });
+        let c=constraints_from_config(&ar,&AdaptiveScope::Agent("agent".into())).unwrap();
+        assert!(c.group_allows_model("p","m")); assert!(c.group_allows_model("q","n"));
+        assert!(!c.group_allows_model("p","n")); assert!(!c.group_allows_model("q","m"));
+    }
+}
+
+#[cfg(test)]
+mod provider_plan_audit_tests {
+    use super::*;
+
+    #[test]
+    fn reports_not_ranked_and_cutoff_separately_without_serializing_credentials() {
+        let mut audit = ProviderPlanAudit::default();
+        audit.providers.insert("first".into(), ProviderRow {
+            collected: 3, ranked: 2, rank: Some(1), score: Some(40),
+            parts: Some([20, 5, 5, 5, 5, 5, 0, 5]), ..Default::default()
+        });
+        audit.providers.insert("filtered".into(), ProviderRow { collected: 2, ..Default::default() });
+        audit.providers.insert("cutoff".into(), ProviderRow {
+            collected: 1, ranked: 1, rank: Some(3), score: Some(20), ..Default::default()
+        });
+        let selected = vec![AdaptiveSelection {
+            allow_paid: false, provider: "first".into(), model: "synthetic-internal-model".into(),
+            api_key: "not-to-be-logged-key".into(), score: 40, task_kinds: Vec::new(),
+        }];
+        let (count, rows) = audit.summarize(&selected);
+        assert_eq!(count, 3);
+        assert_eq!(rows[0]["first_in_plan"], 1);
+        assert_eq!(rows[1]["provider"], "cutoff");
+        assert_eq!(rows[1]["planned"], 0);
+        assert_eq!(rows[2]["provider"], "filtered");
+        assert_eq!(rows[2]["ranked"], 0);
+        let data = serde_json::to_string(&rows).unwrap();
+        assert!(!data.contains("not-to-be-logged-key"));
+        assert!(!data.contains("synthetic-internal-model"));
+    }
 }

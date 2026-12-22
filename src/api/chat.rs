@@ -39,6 +39,7 @@ pub async fn chat_completions(
     let mut request = request;
     request.agent_name = agent_name.clone();
     request.request_id = Some(request_id.clone());
+    crate::live_flow::with_request(async move {
     let started = Instant::now();
 
     // Log request (with sensitive headers redacted)
@@ -47,6 +48,7 @@ pub async fn chat_completions(
         request_id = %request_id,
         model = %request.model,
         agent = ?request.agent_name.as_deref().unwrap_or("default"),
+        stage = "request_start", route = "standard",
         stream = request.stream.unwrap_or(false),
         "Chat completion request"
     );
@@ -84,9 +86,11 @@ pub async fn chat_completions(
 
     match result {
         Ok(response) => {
+            if !is_stream { crate::live_flow::finish("finished"); }
             tracing::info!(
                 request_id = %request_id,
-                stage = "request_complete",
+                stage = if is_stream { "request_accepted" } else { "request_complete" },
+                route = "standard",
                 outcome = if is_stream { "stream_accepted" } else { "nonstream_success" },
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 stream = is_stream,
@@ -100,9 +104,10 @@ pub async fn chat_completions(
             response
         }
         Err(e) => {
+            crate::live_flow::finish("failed");
             tracing::error!(
                 request_id = %request_id,
-                stage = "request_complete",
+                stage = "request_complete", route = "standard", outcome = "error",
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 stream = is_stream,
                 error_category = e.category(),
@@ -112,6 +117,7 @@ pub async fn chat_completions(
             e.into_response()
         }
     }
+    }).await
 }
 
 /// Handle a non-streaming chat completion.
@@ -167,7 +173,7 @@ pub(crate) fn relay_sse(
     let error_counter = state.error_counter.clone();
     let keepalive = std::time::Duration::from_secs(state.config.load().server.sse_keepalive.max(1));
     let runtime = super::routes::runtime_relay_lease();
-    tokio::spawn(async move {
+    crate::live_flow::spawn_relay(async move {
         let _runtime = runtime;
         let mut stream = stream;
         let relay_started = std::time::Instant::now();
@@ -181,6 +187,7 @@ pub(crate) fn relay_sse(
         loop {
             let result = tokio::select! {
                 _ = tx.closed() => {
+                    crate::live_flow::finish("cancelled");
                     tracing::info!(request_id = %req_id, stage = "relay_end", outcome = "downstream_cancelled", chunks = total_chunks, elapsed_ms = relay_started.elapsed().as_millis() as u64, "Stream relay ended");
                     return;
                 }
@@ -189,6 +196,7 @@ pub(crate) fn relay_sse(
                     // Router streams yield complete events; never split event bytes.
                     if !matches!(tokio::time::timeout(send_timeout,
                         tx.send(Ok(Bytes::from_static(b": keep-alive\n\n")))).await, Ok(Ok(()))) {
+                        crate::live_flow::finish("cancelled");
                         tracing::info!(request_id = %req_id, stage = "relay_end", outcome = "downstream_unavailable", chunks = total_chunks, elapsed_ms = relay_started.elapsed().as_millis() as u64, "Stream relay ended during heartbeat");
                         return;
                     }
@@ -200,12 +208,24 @@ pub(crate) fn relay_sse(
                     sent_data = true;
                     terminal_seen |= bytes.as_ref() == b"data: [DONE]\n\n";
                     total_chunks += 1;
+                    let flow_len = bytes.len();
+                    let flow_data = bytes.starts_with(b"data:") && !terminal_seen;
+                    let useful = flow_data && crate::live_flow::chat_frame_is_useful(&bytes);
                     if !matches!(tokio::time::timeout(send_timeout, tx.send(Ok(bytes))).await, Ok(Ok(()))) {
+                        crate::live_flow::finish("cancelled");
                         tracing::info!(request_id = %req_id, stage = "relay_end", outcome = "downstream_unavailable", chunks = total_chunks, elapsed_ms = relay_started.elapsed().as_millis() as u64, "Stream relay ended");
                         return;
                     }
+                    if total_chunks == 1 {
+                        tracing::info!(request_id = %req_id, stage = "relay_first_event",
+                            relay_elapsed_ms = relay_started.elapsed().as_millis() as u64,
+                            "First SSE event queued to HTTP response; client receipt not measured");
+                    }
+                    if flow_data { crate::live_flow::response(flow_len); }
+                    if useful { crate::live_flow::useful_output(); }
                 }
                 Some(Err(e)) => {
+                    crate::live_flow::finish("failed");
                     error_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     tracing::error!(request_id = %req_id, stage = "relay_end", outcome = "upstream_error", error_kind = e.category(), chunks = total_chunks, elapsed_ms = relay_started.elapsed().as_millis() as u64, "Stream error");
                     let error_body = serde_json::json!({"error": {
@@ -221,6 +241,7 @@ pub(crate) fn relay_sse(
             }
         }
         if !sent_data {
+            crate::live_flow::finish("failed");
             tracing::warn!(request_id = %req_id, stage = "relay_end", outcome = "empty", elapsed_ms = relay_started.elapsed().as_millis() as u64, "Stream relay ended");
             error_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let _ = tokio::time::timeout(send_timeout, tx.send(Ok(Bytes::from_static(
@@ -228,6 +249,7 @@ pub(crate) fn relay_sse(
             )))).await;
             return;
         }
+        crate::live_flow::finish(if terminal_seen { "finished" } else { "failed" });
         tracing::info!(request_id = %req_id, stage = "relay_end", outcome = if terminal_seen { "terminal_forwarded" } else { "eof_without_marker" }, chunks = total_chunks, elapsed_ms = relay_started.elapsed().as_millis() as u64, "Stream relay ended");
     });
 
@@ -292,8 +314,33 @@ mod tests {
     use crate::state::PersistedState;
     use std::collections::HashSet;
 
-    #[derive(Debug)]
-    struct SlowProvider;
+    #[derive(Debug, Default)]
+    struct SlowProvider {
+        unpolled: Option<Arc<UnpolledProbe>>,
+        nonstream_captured: Option<Arc<ParkingMutex<Vec<serde_json::Value>>>>,
+    }
+
+    #[derive(Debug, Default)]
+    struct UnpolledProbe {
+        dispatches: ParkingMutex<Vec<String>>,
+        tail_polls: AtomicU64,
+        tail_drops: AtomicU64,
+    }
+
+    struct HeldTail(Arc<UnpolledProbe>);
+
+    impl HeldTail {
+        fn poll(&self) -> std::task::Poll<Option<GatewayResult<bytes::Bytes>>> {
+            self.0.tail_polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::task::Poll::Pending
+        }
+    }
+
+    impl Drop for HeldTail {
+        fn drop(&mut self) {
+            self.0.tail_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 
     #[async_trait]
     impl Provider for SlowProvider {
@@ -312,8 +359,16 @@ mod tests {
         async fn chat(
             &self,
             _api_key: &str,
-            _request: ChatCompletionRequest,
+            request: ChatCompletionRequest,
         ) -> GatewayResult<ChatResponse> {
+            if let Some(captured) = &self.nonstream_captured {
+                captured.lock().push(serde_json::to_value(&request).unwrap());
+                return Ok(ChatResponse::new(serde_json::json!({
+                    "id":"chatcmpl-fixture",
+                    "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+                }), 200, None));
+            }
             tokio::time::sleep(Duration::from_secs(3)).await;
             Ok(ChatResponse::new(
                 serde_json::json!({"id": "too-late"}),
@@ -324,10 +379,39 @@ mod tests {
 
         async fn chat_stream(
             &self,
-            _api_key: &str,
-            _request: ChatCompletionRequest,
+            api_key: &str,
+            request: ChatCompletionRequest,
         ) -> GatewayResult<StreamResponse> {
-            unreachable!()
+            use bytes::Bytes;
+            use futures::{StreamExt, stream};
+
+            let probe = self.unpolled.as_ref().expect("not a streaming fixture");
+            assert_eq!(api_key, "slow-key");
+            assert_eq!(request.stream, Some(true));
+            let label = crate::models::content_to_text(&request.messages[0].content);
+            let text = match label.as_str() {
+                "hold" => "held-useful-token",
+                "next" => "next-useful-token",
+                _ => panic!("unexpected upstream dispatch: {label}"),
+            };
+            probe.dispatches.lock().push(label.clone());
+            let start = serde_json::json!({
+                "id":"chatcmpl-fixture", "object":"chat.completion.chunk",
+                "created":1, "model":"slow-model",
+                "choices":[{"index":0,"delta":{"role":"assistant","content":text},"finish_reason":null}]
+            });
+            let first = Ok(Bytes::from(format!("data: {start}\n\n")));
+            if label == "hold" {
+                let tail = HeldTail(probe.clone());
+                return Ok(Box::pin(stream::iter([first]).chain(
+                    stream::poll_fn(move |_| tail.poll()),
+                )));
+            }
+            Ok(Box::pin(stream::iter([
+                first,
+                Ok(Bytes::from_static(b"data: {\"id\":\"chatcmpl-fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"slow-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")),
+                Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+            ])))
         }
 
         async fn health_check(&self, _api_key: &str) -> GatewayResult<u64> {
@@ -347,8 +431,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn non_stream_request_honors_gateway_timeout() {
+    fn fixture(provider: SlowProvider, max_concurrent_requests: usize) -> (AppState, Arc<Config>) {
         let provider_config = ProviderConfig {
             provider_type: ProviderType::OpenaiCompatible,
             enabled: true,
@@ -376,7 +459,7 @@ mod tests {
                 request_timeout: 1,
                 sse_keepalive: 15,
                 max_request_body_bytes: 4 * 1024 * 1024,
-                max_concurrent_requests: 64,
+                max_concurrent_requests,
             },
             routing: RoutingConfig {
                 strategy: RoutingStrategy::LeastFailed,
@@ -407,7 +490,7 @@ mod tests {
         let providers = Arc::new(DashMap::new());
         providers.insert(
             "slow".into(),
-            Box::new(SlowProvider) as crate::providers::BoxedProvider,
+            Box::new(provider) as crate::providers::BoxedProvider,
         );
         let keyhub = Arc::new(KeyHub::new(config.routing.clone()));
         keyhub.register_provider("slow", config.providers["slow"].keys.clone());
@@ -476,9 +559,15 @@ let provider_gates = Arc::new(parking_lot::RwLock::new(std::collections::HashMap
                 crate::circuit_breaker::CircuitBreakerConfig::default(),
             )),
             hot_reloader: None,
-            request_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+            request_semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent_requests)),
             _sync_handle: Arc::new(ParkingMutex::new(None)),
         };
+        (state, config)
+    }
+
+    #[tokio::test]
+    async fn non_stream_request_honors_gateway_timeout() {
+        let (state, _) = fixture(SlowProvider::default(), 64);
         let request = ChatCompletionRequest {
             model: "slow".into(),
             messages: vec![ChatMessage {
@@ -509,5 +598,181 @@ let provider_gates = Arc::new(parking_lot::RwLock::new(std::collections::HashMap
             matches!(result, Err(GatewayError::Timeout(_))),
             "expected a gateway timeout, got {result:?}"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn standard_nonstream_route_rejects_empty_and_cleans_null_parts_before_dispatch() {
+        use crate::api::routes::{build_with_owned_drain, owned_drain::Gate};
+        use axum::{body::{Body, to_bytes}, extract::ConnectInfo, http::Request};
+        use std::net::SocketAddr;
+        use tower::Service;
+
+        async fn dispatch(mut app: axum::Router, mut body: serde_json::Value) -> axum::response::Response {
+            body["model"] = serde_json::json!("slow");
+            body["stream"] = serde_json::json!(false);
+            let mut req = Request::builder()
+                .method("POST").uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string())).unwrap();
+            req.extensions_mut().insert(ConnectInfo(
+                "127.0.0.1:49999".parse::<SocketAddr>().unwrap(),
+            ));
+            std::future::poll_fn(|cx|
+                <axum::Router as Service<Request<Body>>>::poll_ready(&mut app, cx),
+            ).await.unwrap();
+            <axum::Router as Service<Request<Body>>>::call(&mut app, req).await.unwrap()
+        }
+
+        let captured = Arc::new(ParkingMutex::new(Vec::new()));
+        let (state, config) = fixture(SlowProvider {
+            nonstream_captured: Some(captured.clone()), ..Default::default()
+        }, 1);
+        let app = build_with_owned_drain(state.clone(), &config, Some(Gate::new()));
+        let start_count = state.keyhub.snapshot()[0].1[0].rpd_count;
+        for body in [
+            serde_json::json!({"messages":[]}),
+            serde_json::json!({"messages":[{"role":"user","content":[{"type":"text","text":null}]}]}),
+            // Arbitrary metadata and empty/invalid extension placeholders are not payloads.
+            serde_json::json!({"messages":[{"role":"assistant","content":null,
+                "function_call":{"name":"","arguments":"{}"},"audio":{"id":""},
+                "refusal":" ","metadata":{"tag":"not input"}}],
+                "functions":[{"description":"missing required name"}]}),
+        ] {
+            let bad = dispatch(app.clone(), body).await;
+            assert_eq!(bad.status(), axum::http::StatusCode::BAD_REQUEST);
+            let body = to_bytes(bad.into_body(), 8192).await.unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]["type"], "invalid_request");
+            assert!(captured.lock().is_empty(), "dead request reached provider");
+            assert_eq!(state.keyhub.snapshot()[0].1[0].rpd_count, start_count);
+        }
+
+        let valid_part = serde_json::json!({"type":"text","text":"hello"});
+        let image_part = serde_json::json!({"type":"image_url","image_url":{"url":"https://example.invalid/image.png"}});
+        let mixed = serde_json::json!({"messages":[{"role":"system","content":""},
+            {"role":"user","content":[{"type":"text","text":null}, valid_part.clone(), image_part.clone()]}]});
+        let cleaned = serde_json::json!([{"role":"system","content":""},
+            {"role":"user","content":[valid_part, image_part]}]);
+        // Both history forms have real serialized payload despite no visible text.
+        let modern = serde_json::json!({"messages":[{"role":"assistant","content":null,
+            "tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"call_1","content":""}]});
+        let legacy = serde_json::json!({"messages":[{"role":"assistant","content":null,
+            "function_call":{"name":"lookup","arguments":"{}"}},
+            {"role":"function","name":"lookup","content":""}]});
+        let functions = serde_json::json!({"messages":[{"role":"user","content":""}],
+            "functions":[{"name":"lookup","parameters":{"type":"object","properties":{}}}],
+            "function_call":{"name":"lookup"}});
+        let refusal = serde_json::json!({"messages":[{"role":"assistant","content":"","refusal":"Cannot complete."}]});
+        let audio = serde_json::json!({"messages":[{"role":"assistant","content":"","audio":{"id":"audio_1"}}]});
+        let cases = [
+            (mixed, cleaned),
+            (modern.clone(), modern["messages"].clone()),
+            (legacy.clone(), legacy["messages"].clone()),
+            (functions.clone(), functions["messages"].clone()),
+            (refusal.clone(), refusal["messages"].clone()),
+            (audio.clone(), audio["messages"].clone()),
+        ];
+        for (idx, (body, expected_messages)) in cases.into_iter().enumerate() {
+            let good = dispatch(app.clone(), body.clone()).await;
+            assert_eq!(good.status(), axum::http::StatusCode::OK);
+            let result = to_bytes(good.into_body(), 8192).await.unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&result).unwrap()["choices"][0]["message"]["content"], "ok");
+            let seen = captured.lock();
+            assert_eq!(seen.len(), idx + 1);
+            assert_eq!(seen[idx]["model"], "slow-model");
+            assert_eq!(seen[idx]["messages"], expected_messages);
+            for field in ["functions", "function_call"] {
+                if let Some(value) = body.get(field) {
+                    assert_eq!(&seen[idx][field], value);
+                }
+            }
+            assert_eq!(state.keyhub.snapshot()[0].1[0].rpd_count, start_count + (idx as u32) + 1);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unpolled_responses_body_releases_owned_drain_and_admission() {
+        use crate::api::routes::{build_with_owned_drain, owned_drain::{Finish, Gate}};
+        use axum::{body::{Body, to_bytes}, extract::ConnectInfo, http::Request};
+        use std::{net::SocketAddr, sync::atomic::Ordering};
+        use tower::Service;
+
+        async fn dispatch(mut app: axum::Router, label: &str) -> axum::response::Response {
+            let body = serde_json::json!({
+                "model":"slow", "input":label, "stream":true, "store":false
+            });
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string())).unwrap();
+            req.extensions_mut().insert(ConnectInfo(
+                "127.0.0.1:49999".parse::<SocketAddr>().unwrap(),
+            ));
+            tokio::time::timeout(Duration::from_secs(3), async {
+                std::future::poll_fn(|cx|
+                    <axum::Router as Service<Request<Body>>>::poll_ready(&mut app, cx),
+                ).await.unwrap();
+                <axum::Router as Service<Request<Body>>>::call(&mut app, req).await.unwrap()
+            }).await.expect("fixture router did not return headers")
+        }
+
+        let probe = Arc::new(UnpolledProbe::default());
+        let (state, config) = fixture(SlowProvider {
+            unpolled: Some(probe.clone()), ..Default::default()
+        }, 1);
+        let gate = Gate::new();
+        let app = build_with_owned_drain(state.clone(), &config, Some(gate.clone()));
+        let in_flight = || state.keyhub.snapshot()[0].1[0].in_flight.load(Ordering::Relaxed);
+
+        let held = dispatch(app.clone(), "hold").await;
+        assert_eq!(held.status(), axum::http::StatusCode::OK);
+        assert_eq!(held.headers()["content-type"], "text/event-stream");
+        assert_eq!(probe.dispatches.lock().join(","), "hold");
+        assert_eq!(state.request_semaphore.available_permits(), 0);
+        assert_eq!(in_flight(), 1);
+        assert_eq!(probe.tail_polls.load(Ordering::Relaxed), 0);
+        assert_eq!(probe.tail_drops.load(Ordering::Relaxed), 0);
+
+        // No other writer or background task exists. Cancel this probe before
+        // issuing the next read so a queued writer is not the blocking cause.
+        let mut write = Box::pin(state.config.runtime_write());
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        drop(write);
+
+        let blocked = dispatch(app, "blocked").await;
+        assert_eq!(blocked.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(to_bytes(blocked.into_body(), 1024).await.unwrap().as_ref(), b"Gateway busy");
+        assert_eq!(probe.dispatches.lock().join(","), "hold");
+        let now = Instant::now();
+        let epoch = gate.prepare(now, Duration::from_secs(10)).unwrap();
+        assert_eq!(gate.commit(epoch, now), Finish::Busy);
+
+        // Deliberately do not call into_body, poll_frame, or any reader on held.
+        drop(held);
+        assert_eq!(probe.tail_polls.load(Ordering::Relaxed), 0);
+        assert_eq!(probe.tail_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(probe.dispatches.lock().join(","), "hold");
+        assert_eq!(state.request_semaphore.available_permits(), 1);
+        assert_eq!(in_flight(), 0);
+        assert_eq!(gate.commit(epoch, now), Finish::Committed);
+        {
+            let _exclusive = tokio::time::timeout(Duration::from_secs(1), state.config.runtime_write())
+                .await.expect("unpolled response retained runtime read lease").unwrap();
+        }
+
+        // A committed gate intentionally rejects new work. Pair a fresh gate
+        // with the same runtime, KeyHub and semaphore for the recovery check.
+        let recovery_app = build_with_owned_drain(state.clone(), &config, Some(Gate::new()));
+        let next = dispatch(recovery_app, "next").await;
+        assert_eq!(next.status(), axum::http::StatusCode::OK);
+        let body = tokio::time::timeout(Duration::from_secs(3), to_bytes(next.into_body(), 32768))
+            .await.unwrap().unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("next-useful-token"));
+        assert_eq!(body.lines().filter(|l| *l == "event: response.completed").count(), 1);
+        assert!(!body.lines().any(|l| matches!(l,
+            "event: error" | "event: response.failed" | "event: response.incomplete")));
+        assert_eq!(probe.dispatches.lock().join(","), "hold,next");
     }
 }

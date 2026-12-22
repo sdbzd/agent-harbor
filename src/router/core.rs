@@ -44,6 +44,7 @@ pub(crate) struct AttemptBudget {
     deadline: tokio::time::Instant,
     max_attempts: u32,
     dispatched: u32,
+    pub(crate) shadow: Option<crate::tinybrain::Request>,
 }
 
 impl AttemptBudget {
@@ -55,6 +56,7 @@ impl AttemptBudget {
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(total_secs),
             max_attempts: retry.map_or(8, |r| r.attempts.max(1)),
             dispatched: 0,
+            shadow: None,
         }
     }
     pub(crate) fn restrict_deadline(&mut self, deadline: tokio::time::Instant) {
@@ -140,7 +142,16 @@ impl StreamCancellationGuard {
 
     pub(crate) fn disarm(&mut self) { self.armed = false; }
 
-    fn observed_usage(&self) -> (Option<u32>, Option<u32>) {
+    /// Settle partial consumption exactly once before returning an explicit
+    /// stream error. A subsequent Drop cannot charge the same bytes again.
+    pub(crate) fn settle_partial(&mut self) {
+        if !self.armed { return; }
+        self.armed = false;
+        let (prompt, completion) = self.observed_usage();
+        self.keyhub.add_stream_token_usage(&self.provider, &self.api_key, prompt, completion);
+    }
+
+    pub(crate) fn observed_usage(&self) -> (Option<u32>, Option<u32>) {
         (self.usage.0.or(Some(self.prompt_estimate)),
             self.usage.1.or(Some(self.chars.div_ceil(4))))
     }
@@ -224,7 +235,7 @@ pub fn record_model_usage(
     success: bool,
     prompt_tokens: Option<u32>,
     completion_tokens: Option<u32>,
-    tokens_reported: bool,
+    tokens_reported: impl Into<crate::metadata::usage::TokenSources>,
     latency_ms: Option<u64>,
 ) {
     if let Some(meta) = model_meta {
@@ -816,18 +827,23 @@ pub fn model_deployment_cooldown_seconds_from_state(state: Option<&DeploymentSta
 /// 判定只拦「必然 0 token」的死请求，任何识别不了的形态一律放行（宁漏不误杀）：
 /// - messages 为空；
 /// - sanitize 之后所有消息都没有有效内容（无文本、无 tool_calls、无其他模态），
-///   且请求没带非空 tools 定义。
+///   且请求没带工具定义（包含旧版 functions）。已知的 assistant 扩展载荷也不能误判为死请求。
 pub(crate) fn validate_chat_request_shape(
     request: &crate::models::ChatCompletionRequest,
 ) -> Option<String> {
     if request.messages.is_empty() {
         return Some("messages must not be empty".to_string());
     }
+    let nonempty_text = |value: Option<&serde_json::Value>| {
+        value.and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty())
+    };
     let has_tools = request
         .extra
         .get("tools")
         .and_then(|v| v.as_array())
-        .map_or(false, |a| !a.is_empty());
+        .map_or(false, |a| !a.is_empty())
+        || request.extra.get("functions").and_then(|v| v.as_array())
+            .is_some_and(|functions| functions.iter().any(|f| nonempty_text(f.get("name"))));
     if has_tools {
         return None;
     }
@@ -837,6 +853,16 @@ pub(crate) fn validate_chat_request_shape(
                 .as_ref()
                 .and_then(|v| v.as_array())
                 .map_or(false, |a| !a.is_empty())
+            // These are documented assistant payloads forwarded by ChatMessage.extra.
+            // Do not let unrelated flattened metadata bypass C5.
+            || (m.role == "assistant" && (
+                m.extra.get("function_call").is_some_and(|call| {
+                    nonempty_text(call.get("name"))
+                        && call.get("arguments").and_then(|v| v.as_str()).is_some()
+                })
+                || nonempty_text(m.extra.get("refusal"))
+                || m.extra.get("audio").is_some_and(|audio| nonempty_text(audio.get("id")))
+            ))
     });
     if has_payload {
         None
@@ -985,6 +1011,21 @@ pub fn report_real_model_key_cooldown_with(
             let cooldown_s = keyhub.report_quota_exhausted(provider, key, error.http_status(), error.retry_after_seconds());
             return Some(cooldown_s);
         }
+        // Explicit upstream Key-local throttling must reach the same atomic
+        // KeyHub gate used by Standard. A diagnostic duration alone does not
+        // prevent another Auto request from immediately reserving this Key.
+        // Leave unknown delays, quota exhaustion and provider-wide throttling
+        // on their existing paths.
+        if reason == "rate_limit" && error.is_key_attributable_failure()
+            && honor_retry_after
+            && let GatewayError::HttpError {
+                status: 429, retry_after_seconds: Some(delay), ..
+            } = error
+            && *delay > 0
+        {
+            keyhub.report_failure_with_retry_after(provider, key, 429, Some(*delay));
+            return Some(*delay);
+        }
         use crate::error_classifier::classify_error;
         let classified = classify_error(
             error.http_status(),
@@ -1004,6 +1045,32 @@ pub fn report_real_model_key_cooldown_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_key_retry_after_updates_admission_without_cooling_sibling() {
+        let hub = KeyHub::new(crate::config::RoutingConfig::default());
+        hub.register_provider("loopback", vec![
+            serde_yaml::from_str("value: fake-a\ntier: free\n").unwrap(),
+            serde_yaml::from_str("value: fake-b\ntier: free\n").unwrap(),
+        ]);
+        let local = GatewayError::http_error(429, "Rate limited", Some(10));
+        assert_eq!(report_real_model_key_cooldown_with(&hub, "loopback", "fake-a", "m", &local, true), Some(10));
+        let shared = GatewayError::http_error(429, "upstream_provider_shared_pool: Rate limited", Some(10));
+        assert_eq!(report_real_model_key_cooldown_with(&hub, "loopback", "fake-b", "m", &shared, true), None);
+        let text_hint = GatewayError::http_error(429, "Rate limited; retry-after: 10", None);
+        report_real_model_key_cooldown_with(&hub, "loopback", "fake-b", "m", &text_hint, true);
+        report_real_model_key_cooldown_with(&hub, "loopback", "fake-b", "m", &local, false);
+        let snapshot = hub.snapshot();
+        let keys = &snapshot[0].1;
+        let a_id = crate::keyhub::key_fingerprint("fake-a");
+        let b_id = crate::keyhub::key_fingerprint("fake-b");
+        let a = keys.iter().find(|key| key.key_id == a_id).unwrap();
+        let b = keys.iter().find(|key| key.key_id == b_id).unwrap();
+        assert_eq!(a.cooldown_source.as_deref(), Some("upstream_retry_after"));
+        assert_eq!(a.cooldown_until.unwrap() - a.status_updated_at.unwrap(), 10);
+        assert_eq!(a.fail_count, 1);
+        assert_eq!(b.cooldown_until, None);
+    }
 
     #[test]
     fn insufficient_balance_429_is_a_key_level_cooldown() {

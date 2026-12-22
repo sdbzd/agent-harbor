@@ -75,7 +75,19 @@ routing:
   quality_guard: {{enabled: false}}
   confirmed_free_models:
     local: [mock-model, paid-model]
-adaptive_routing: {{enabled: true}}
+adaptive_routing:
+  enabled: true
+  auto_models:
+    coding-auto: {{task: coding}}
+  routing_groups:
+    allowed: {{enabled: true, providers: [local], models: [mock-model]}}
+    restricted: {{enabled: true, providers: [local], models: [other-model]}}
+    stopped: {{enabled: false, providers: [disabled-only], models: [disabled-only-model]}}
+  agent_profiles:
+    allowed-agent: {{enabled: true, provider_groups: [allowed]}}
+    orphan-agent: {{enabled: true, provider_groups: [missing]}}
+    stopped-agent: {{enabled: false, provider_groups: [allowed]}}
+    restricted-agent: {{enabled: true, provider_groups: [restricted]}}
 models:
   mock-model: {{provider: local, model: mock-model}}
   paid-model: {{provider: local, model: paid-model}}
@@ -154,6 +166,65 @@ providers:
                 assert MockUpstream.dispatched_models[seen:] == ["mock-model", "mock-model"]
                 print("Paid and unconfirmed routes blocked before dispatch; free fallback verified")
 
+                # Exercise every real adaptive namespace, not only pure selection tests.
+                for route in ("/auto", "/local", "/provider-groups/allowed", "/agents/allowed-agent"):
+                    for model in ("auto", "coding-auto", "mock-model"):
+                        for stream in (False, True):
+                            seen = len(MockUpstream.dispatched_models)
+                            status, response = request(route + "/v1/chat/completions", {
+                                "model": model, "stream": stream,
+                                "messages": [{"role": "user", "content": "clean"}],
+                            })
+                            assert status == 200, (route, model, stream, status, response)
+                            assert MockUpstream.dispatched_models[seen:] == ["mock-model"], (route, model, stream)
+                for route in ("/provider-groups/restricted", "/provider-groups/stopped",
+                              "/provider-groups/missing", "/agents/orphan-agent",
+                              "/agents/stopped-agent", "/agents/restricted-agent"):
+                    for model in ("auto", "mock-model"):
+                        for stream in (False, True):
+                            seen = len(MockUpstream.dispatched_models)
+                            status, response = request(route + "/v1/chat/completions", {
+                                "model": model, "stream": stream,
+                                "messages": [{"role": "user", "content": "clean"}],
+                            })
+                            assert status >= 400, (route, model, stream, status, response)
+                            assert MockUpstream.dispatched_models[seen:] == [], (route, model, stream)
+                status, body = request("/provider-groups/allowed/v1/models")
+                assert status == 200 and {x["id"] for x in json.loads(body)["data"]} == {"mock-model"}, body
+                status, body = request("/agents/orphan-agent/v1/models")
+                assert status >= 400 or not json.loads(body)["data"], body
+                print("All Auto namespaces: model locking, group isolation, stream/nonstream verified")
+
+                # Console's actual diagnostic and trace HTTP contract.
+                seen = len(MockUpstream.dispatched_models)
+                status, body = request("/admin/routing/diagnostics/resolve?model=auto")
+                assert status == 200, body
+                data = json.loads(body)
+                assert data["sample_only"] is True, data
+                candidates = data["auto_diagnostics"]["candidates"]
+                assert candidates and {x["model"] for x in candidates} == {"mock-model"}, data
+                for candidate in candidates:
+                    assert isinstance(candidate["quota_headroom_known"], bool), candidate
+                    assert "known_request_slots" in candidate and "estimated_completion_ms" in candidate
+                    assert {"reliability", "task_fit", "performance", "quota"} <= candidate["breakdown"].keys()
+                assert b"local-only" not in body
+                # Telemetry is eventually consistent; do not block inference on SQLite.
+                deadline = time.monotonic() + 5
+                while True:
+                    status, body = request("/admin/metadata/attempts/recent?limit=20")
+                    assert status == 200, body
+                    traces = json.loads(body)["traces"]
+                    if traces and any(n["dispatched"] for t in traces for n in t["attempts"]):
+                        break
+                    assert time.monotonic() < deadline, body
+                    time.sleep(.05)
+                assert traces and any(n["dispatched"] for t in traces for n in t["attempts"]), body
+                assert all(isinstance(n["dispatched"], bool) for t in traces for n in t["attempts"])
+                assert b"local-only" not in body
+                assert MockUpstream.dispatched_models[seen:] == []
+                print("Console HTTP contract: Auto diagnostics and trace dispatch fields verified")
+
+
                 def model_usage(db):
                     return db.execute("""
                         SELECT COALESCE(SUM(success_count), 0), COALESCE(SUM(error_count), 0),
@@ -161,6 +232,16 @@ providers:
                         FROM model_usage WHERE provider = 'local' AND model_id = 'mock-model'
                     """).fetchone()
 
+                # Allow previous fixture events to reach the database before baselining.
+                deadline = time.monotonic() + 5
+                while True:
+                    with contextlib.closing(sqlite3.connect(root / "state.db")) as db:
+                        count = db.execute("SELECT COUNT(*) FROM request_attempts WHERE provider = 'local' AND model_id = 'mock-model' AND success = 1").fetchone()[0]
+                    if count >= 26:
+                        break
+                    assert time.monotonic() < deadline, count
+                    time.sleep(.05)
+                time.sleep(.4)
                 for route in ("/v1/chat/completions", "/auto/v1/chat/completions"):
                     for prompt in ("clean", "truncated"):
                         with contextlib.closing(sqlite3.connect(root / "state.db")) as db:
@@ -183,14 +264,18 @@ providers:
                             assert b'"error"' not in body, body
                         else:
                             assert b"data: [DONE]" not in body and b'"stream_error"' in body, body
-                        with contextlib.closing(sqlite3.connect(root / "state.db")) as db:
-                            rows = db.execute("select success from request_attempts where request_id = ?", (request_id,)).fetchall()
-                            assert rows == [(int(prompt == "clean"),)], (request_id, rows, body)
-                            if route.startswith("/auto/"):
+                        deadline = time.monotonic() + 5
+                        expected = (1, 0, 7, 3) if prompt == "clean" else (0, 1, 0, 0)
+                        while True:
+                            with contextlib.closing(sqlite3.connect(root / "state.db")) as db:
+                                rows = db.execute("select success from request_attempts where request_id = ?", (request_id,)).fetchall()
                                 after = model_usage(db)
-                                delta = tuple(end - start for start, end in zip(before, after))
-                                expected = (1, 0, 7, 3) if prompt == "clean" else (0, 1, 0, 0)
-                                assert delta == expected, (request_id, delta, expected)
+                            delta = tuple(end - start for start, end in zip(before, after))
+                            if rows == [(int(prompt == "clean"),)] and (not route.startswith("/auto/") or delta == expected):
+                                break
+                            assert time.monotonic() < deadline, (request_id, rows, delta, expected, body)
+                            time.sleep(.05)
+                        time.sleep(.4)
                         print(route, prompt, "HTTP, SSE, and SQLite attempt verified")
                 for route in ("/v1/chat/completions", "/auto/v1/chat/completions"):
                     for prompt, phase in [("timeout-headers", "response_headers"),
@@ -215,3 +300,10 @@ providers:
                 app.terminate()
                 app.wait(timeout=10)
                 upstream.shutdown()
+
+# Independent, isolated Console live-flow contract.
+for concurrency in (1, 8, 32, 128):
+    subprocess.run([sys.executable, str(Path(__file__).with_name("smoke_live_flow.py")), str(exe), str(concurrency)], check=True)
+
+# Cover both protocols through the same CI smoke suite on Linux and Windows.
+subprocess.run([sys.executable, str(Path(__file__).with_name("smoke_observation_scope.py")), str(exe)], check=True)

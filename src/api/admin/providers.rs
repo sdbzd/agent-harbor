@@ -157,10 +157,8 @@ pub async fn admin_provider_refresh(
     let mut last_error = String::new();
 
     for (api_key, _tier) in state.keyhub.model_probe_keys(&provider_name) {
-        let is_disabled_probe = matches!(
-            state.keyhub.key_status(&provider_name, &api_key),
-            Some(KeyStatus::Disabled)
-        );
+        let Some(status) = state.keyhub.model_probe_status(&provider_name, &api_key) else { continue; };
+        let is_disabled_probe = status == KeyStatus::Disabled;
         let reserved = if is_disabled_probe {
             false
         } else {
@@ -843,9 +841,31 @@ pub async fn admin_provider_models_toggle(
     State(state): State<AppState>,
     Path((provider_name, model_id)): Path<(String, String)>,
 ) -> Json<serde_json::Value> {
+    let runtime = super::super::routes::runtime_relay_lease();
+    match tokio::task::spawn_blocking(move || {
+        let _runtime = runtime;
+        toggle_released_model(&state, provider_name, model_id)
+    }).await {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::error!(%error, "Model gate toggle worker did not complete");
+            Json(json!({"success": false, "message": "Toggle result unavailable; refresh before retrying"}))
+        }
+    }
+}
+
+fn toggle_released_model(
+    state: &AppState,
+    provider_name: String,
+    model_id: String,
+) -> Json<serde_json::Value> {
     // 准入闸只有一个：provider_gates（渠道 → 放行名单）。未配置名单 = 该渠道
     // 不放行（fail-closed，用户 2026-11-02 裁定）。这个开关直接改这份名单：
     // 开 = 加入名单，关 = 移出名单。写完立即落盘 state.json，热生效。
+    // Preserve ordering of mutation, persistence and events between toggles.
+    // The generation read lease separately excludes structural changes.
+    static MODEL_TOGGLE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _toggle = MODEL_TOGGLE.lock();
     let mut gates = state.provider_gates.write();
     let list = gates.entry(provider_name.clone()).or_default();
     let was_enabled = list.iter().any(|m| m == &model_id || m == "*");
@@ -862,16 +882,29 @@ pub async fn admin_provider_models_toggle(
             expanded.dedup();
             *list = expanded;
         }
-        list.retain(|m| m != &model_id);
+        // A configured alias for this exact deployment must not keep the
+        // withdrawn model reachable. Aliases on other providers stay intact.
+        let config = state.config.load();
+        let qualified = format!("{provider_name}/{model_id}");
+        list.retain(|m| {
+            m != &model_id && m != &qualified
+                && !config.models.get(m).is_some_and(|alias| {
+                    alias.provider == provider_name && alias.model == model_id
+                })
+        });
         false
     } else {
         list.push(model_id.clone());
         true
     };
     drop(gates);
-    if let Err(e) = crate::api::admin::state::persist_state(&state) {
-        tracing::warn!(error = %e, "Failed to persist provider gates after model toggle");
-    }
+    let persisted = match crate::api::admin::state::persist_state(state) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "Failed to persist provider gates after model toggle");
+            false
+        }
+    };
 
     // Broadcast SSE event
     let _ = state.sse_tx.send(
@@ -901,6 +934,7 @@ pub async fn admin_provider_models_toggle(
         "model": model_id,
         "enabled": now_enabled,
         "released": now_enabled,
+        "persisted": persisted,
     }))
 }
 
@@ -967,19 +1001,13 @@ pub async fn admin_provider_gate_put(
 }
 // ── ㉑ key 状态只读 + 禁用开关 ────────────────────────────────────
 
-/// GET /admin/providers/{name}/keys/status —— 每把 key 明文+状态+用量
+/// GET /admin/providers/{name}/keys/status — masked keys and current admission state.
 pub async fn admin_provider_keys_status(
     State(state): State<crate::AppState>,
     Path(name): Path<String>,
 ) -> Json<serde_json::Value> {
     let snap = state.keyhub.snapshot();
     let entry = snap.iter().find(|(p, _)| p == &name);
-    let cfg = state.config.load();
-    let disabled_set: std::collections::HashSet<String> = cfg
-        .providers
-        .get(name.as_str())
-        .map(|p| p.disabled_keys.iter().cloned().collect())
-        .unwrap_or_default();
     let mut keys = Vec::new();
     if let Some((_, ks)) = entry {
         for k in ks {
@@ -990,7 +1018,9 @@ pub async fn admin_provider_keys_status(
                 "fingerprint": fp,
                 "status": k.status,
                 "availability_reason": k.availability_reason,
-                "operator_disabled": disabled_set.contains(&fp),
+                "operator_disabled": k.admission_disabled(),
+                "disabled_by_config": k.disabled_by_config,
+                "in_flight": k.in_flight.load(std::sync::atomic::Ordering::Relaxed),
                 "tier": k.tier,
                 "cooldown_until": k.cooldown_until,
                 "fail_count": k.fail_count,
@@ -1011,31 +1041,52 @@ pub async fn admin_provider_key_disable(
     Path((name, fingerprint)): Path<(String, String)>,
     RequestJson(body): RequestJson<serde_json::Value>,
 ) -> Json<serde_json::Value> {
-    let disabled = body.get("disabled").and_then(|v| v.as_bool()).unwrap_or(true);
-    // 1) 内存热生效（keyhub 状态翻转）
-    let updated = state.keyhub.set_key_disabled(&name, &fingerprint, disabled);
-    if updated.is_none() {
-        return Json(json!({"error": "key not found", "provider": name}));
-    }
-    // 2) 持久：config 内存 disabled_keys + persist_state（写 state.json.disabled_keys）
-    let new_cfg = {
-        let mut cfg = (*state.config.load()).clone();
-        if let Some(p) = cfg.providers.get_mut(name.as_str()) {
-            if disabled {
-                if !p.disabled_keys.contains(&fingerprint) {
-                    p.disabled_keys.push(fingerprint.clone());
-                }
-            } else {
-                p.disabled_keys.retain(|x| x != &fingerprint);
-            }
-        }
-        std::sync::Arc::new(cfg)
+    let Some(disabled) = body.get("disabled").and_then(|value| value.as_bool()) else {
+        return Json(json!({"error": "disabled must be a boolean"}));
     };
-    state.config.store(new_cfg);
-    if let Err(e) = crate::api::admin::state::persist_state(&state) {
-        return Json(json!({"error": e}));
+    let runtime = super::super::routes::runtime_relay_lease();
+    match tokio::task::spawn_blocking(move || {
+        let _runtime = runtime;
+        set_runtime_key_disabled(&state, name, fingerprint, disabled)
+    }).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            tracing::error!(%error, "Key toggle worker did not complete");
+            Json(json!({"error": "Toggle result unavailable; refresh before retrying"}))
+        }
     }
-    Json(json!({"ok": true, "disabled": disabled, "fingerprint": fingerprint}))
+}
+
+fn set_runtime_key_disabled(
+    state: &AppState,
+    name: String,
+    fingerprint: String,
+    disabled: bool,
+) -> Json<serde_json::Value> {
+    // Keep acknowledged switch updates and their durable writes in order.
+    static KEY_TOGGLE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _toggle = KEY_TOGGLE.lock();
+    let Some(key) = state.keyhub.set_key_disabled(&name, &fingerprint, disabled) else {
+        return Json(json!({"error": "key not found", "provider": name}));
+    };
+    if !disabled && key.disabled_by_config {
+        return Json(json!({"error": "key is disabled by configuration", "disabled_by_config": true}));
+    }
+    let persisted = match crate::api::admin::state::persist_state(state) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "Key switch applied but could not be persisted");
+            false
+        }
+    };
+    Json(json!({
+        "ok": true,
+        "disabled": key.admission_disabled(),
+        "fingerprint": fingerprint,
+        "persisted": persisted,
+        "in_flight": key.in_flight.load(std::sync::atomic::Ordering::Relaxed),
+        "disabled_by_config": key.disabled_by_config,
+    }))
 }
 
 /// ─── 渠道规则库（provider-rules.db）────────────────────────────────

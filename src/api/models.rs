@@ -17,7 +17,7 @@ pub async fn list_models(State(state): State<AppState>) -> Json<ModelsResponse> 
     // ⑰修订公布（默认允许语义）：各 enabled 渠道的「有效目录」并集——
     // 未配置名单的渠道公布其目录；配置了名单的渠道公布 名单∩目录。
     // 与路由 4a serving 同源（目录 ∧ gates），公布=可被路由。
-    let gates = state.provider_gates.read();
+    let gates = state.provider_gates.read().clone();
     let catalog = state.keyhub.known_free_models();
     let priced = match &state.model_meta {
         Some(store) => match store.positive_price_models() {
@@ -95,7 +95,7 @@ pub async fn list_models(State(state): State<AppState>) -> Json<ModelsResponse> 
         {
             let chains = state.fallback_chains.read();
             for (name, members) in chains.iter() {
-                if members.iter().any(|m| crate::model_permitted_anywhere(&state, m)) {
+                if members.iter().any(|m| crate::model_permitted_in_snapshot(&config, &gates, m)) {
                     model_list.push(ModelInfo {
                         id: format!("auto:{name}"),
                         object: "model".into(),

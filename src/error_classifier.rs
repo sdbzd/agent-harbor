@@ -341,12 +341,25 @@ pub fn classify_error(status: u16, _headers: &reqwest::header::HeaderMap, body: 
                 ErrorKind::RequestInvalid
             }
         }
-        401 | 403 => {
-            let body_lower = body.to_lowercase();
-            if is_model_entitlement_denied(&body_lower) {
+        401 => {
+            if is_model_entitlement_denied(&body.to_lowercase()) {
                 ErrorKind::ModelNotEntitled
             } else {
                 ErrorKind::AuthenticationFailed
+            }
+        }
+        403 => {
+            // Router calls can supply GatewayError's Display form. Use the same
+            // upstream evidence and boundaries as KeyHub's raw-message checks.
+            use crate::error::ForbiddenKind;
+            let body = body.strip_prefix("HTTP error 403: ").unwrap_or(body);
+            match crate::error::classify_forbidden(body) {
+                ForbiddenKind::Credential => ErrorKind::AuthenticationFailed,
+                ForbiddenKind::Quota => ErrorKind::QuotaExhausted,
+                ForbiddenKind::Model | ForbiddenKind::Region => ErrorKind::ModelNotEntitled,
+                // Non-penalizing 4xx: a proxy or vague upstream refusal does not
+                // establish a broken key, model, or caller. Wire 403 is unchanged.
+                ForbiddenKind::Waf | ForbiddenKind::Unattributed => ErrorKind::RequestInvalid,
             }
         }
         500..=599 => {

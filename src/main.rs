@@ -26,6 +26,7 @@ use free_agent_gateway::{
 
 /// Gateway version, embedded at compile time.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const BUILD_ID: &str = env!("HARBOR_BUILD_ID");
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -33,7 +34,14 @@ async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [flag] if flag == "--version" || flag == "-V" => {
-            println!("Agent Harbor {VERSION}");
+            println!("Agent Harbor {VERSION} ({BUILD_ID})");
+            return Ok(());
+        }
+        [flag] if flag == "--owned-drain-version" && cfg!(windows) => {
+            // Preflight only: no config, state, tracing or listeners. Version 1
+            // requires persisted config and SQLite to remain readable after restoring
+            // the previous executable. A breaking migration must use a new version.
+            println!("1");
             return Ok(());
         }
         [flag] if flag == "--help" || flag == "-h" => {
@@ -63,7 +71,8 @@ async fn main() -> anyhow::Result<()> {
     );
     start_log_cleanup_task(config.logging.clone());
 
-    tracing::info!("🦀 Agent Harbor v{}", VERSION);
+    tracing::info!(stage = "gateway_start", version = VERSION, build_id = BUILD_ID,
+        log_schema = 2, "🦀 Agent Harbor v{}", VERSION);
     tracing::info!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 
     // ─── Initialize state ──────────────────────────────────────────
@@ -213,6 +222,8 @@ async fn main() -> anyhow::Result<()> {
     }
     let persisted_state = Arc::new(parking_lot::RwLock::new(persisted.clone()));
 
+    keyhub.load_operator_switches(persisted.disabled_keys.clone());
+
     // ─── Register providers ────────────────────────────────────────
     for (name, provider_config) in &config.providers {
         if !provider_config.enabled {
@@ -266,7 +277,10 @@ async fn main() -> anyhow::Result<()> {
 
     // ─── Initialize metadata database ───────────────────────────────
     let model_meta = match ModelMetaStore::open(&meta_db_path) {
-        Ok(store) => {
+        Ok(mut store) => {
+            if let Err(error) = store.enable_telemetry_batching() {
+                tracing::warn!(%error, "Could not start telemetry batch worker; using synchronous writes");
+            }
             tracing::info!("📚 Model metadata DB opened: {meta_db_path}");
             Some(store)
         }
@@ -302,7 +316,7 @@ async fn main() -> anyhow::Result<()> {
                     model_meta.clone(),
                     route_learning.clone(),
                     circuit_breaker_registry.clone(),
-                ));
+                ).with_tinybrain_shadow().await);
 
     // ─── Build app state ──────────────────────────────────────────
         // Hot reload: watch config.yaml for provider/key changes (created
@@ -348,8 +362,40 @@ async fn main() -> anyhow::Result<()> {
             _sync_handle: Arc::new(parking_lot::Mutex::new(None)),
         };
 
+    // Auto history is refreshed off the request path; live feedback remains
+    // in the existing RuntimeLearning and KeyHub. One task, no idle polling of requests.
+    if let Some(meta) = model_meta.clone() {
+        let live = live_config.clone();
+        let days = live.load().adaptive_routing.learning_window_days.clamp(1,30);
+        let initial = meta.clone();
+        match tokio::task::spawn_blocking(move || initial.refresh_routing_history(days)).await {
+            Ok(Ok(())) => {},
+            Ok(Err(error)) => tracing::warn!(%error, "Initial routing history unavailable"),
+            Err(error) => tracing::warn!(%error, "Initial routing history worker failed"),
+        }
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                let cfg = live.load();
+                if !cfg.adaptive_routing.enabled { continue; }
+                let days = cfg.adaptive_routing.learning_window_days.clamp(1,30);
+                drop(cfg);
+                let store = meta.clone();
+                match tokio::task::spawn_blocking(move || store.refresh_routing_history(days)).await {
+                    Ok(Ok(())) => {},
+                    Ok(Err(error)) => tracing::warn!(%error, "Routing history refresh failed; retaining previous snapshot"),
+                    Err(error) => tracing::warn!(%error, "Routing history worker failed"),
+                }
+            }
+        });
+    }
+
     // ─── Start metadata sync scheduler ───────────────────────────────
-    if let Some(ref meta_store) = model_meta {
+    // Local-only validation can skip public network catalog discovery without
+    // disabling the SQLite metadata store or changing paid-model admission.
+    if std::env::var("HARBOR_OFFLINE_PUBLIC_CATALOG").as_deref() == Ok("1") {
+        tracing::info!("Public catalog network sync disabled by HARBOR_OFFLINE_PUBLIC_CATALOG");
+    } else if let Some(ref meta_store) = model_meta {
         let sync_scheduler = Arc::new(SyncScheduler::new(
             meta_store.clone(),
             reqwest::Client::new(),
@@ -404,9 +450,27 @@ async fn main() -> anyhow::Result<()> {
     });
 }
 
-tokio::spawn(async move {
-        watcher_task.run().await;
-    });
+// Retry local checkpoint reads independently of upstream health checks.
+    // One blocking maintenance round at a time; no disk work on async workers.
+    {
+        let recovery_hub = keyhub.clone();
+        let recovery_config = live_config.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                let hub = recovery_hub.clone();
+                let runtime = recovery_config.runtime_read().await;
+                match tokio::task::spawn_blocking(move || {
+                    let _runtime = runtime;
+                    hub.retry_pending_quota_restores()
+                }).await {
+                    Ok(n) if n > 0 => tracing::info!(recovered=n, "Local quota recovery completed"),
+                    Ok(_) => {},
+                    Err(error) => tracing::warn!(%error, "Local quota maintenance failed"),
+                }
+            }
+        });
+    }
 
     // ─── Hot reload: start polling (created earlier, before AppState) ─────
     hot_reloader.clone().spawn();
@@ -419,6 +483,12 @@ tokio::spawn(async move {
     } else {
         tracing::info!("Initial model discovery skipped by watcher.startup_check=false");
     }
+
+    // The synchronous startup check owns the first scan when enabled.
+    let initial_checked = config.watcher.startup_check;
+    tokio::spawn(async move {
+        watcher_task.run_after_startup(initial_checked).await;
+    });
 
     // ─── Spawn periodic persisted-state sync task ────────────────────
     let save_config = config.clone();
@@ -622,7 +692,9 @@ tokio::spawn(async move {
     }
 
     let shutdown_state = state.clone();
-    let app = api::routes::build(state, &config);
+    let owned_gate = (cfg!(windows) && std::env::var("HARBOR_LOCAL_DRAIN_PROTOTYPE").as_deref() == Ok("1"))
+        .then(api::routes::owned_drain::Gate::new);
+    let app = api::routes::build_with_owned_drain(state, &config, owned_gate.clone());
 
 
     // ─── Start server ─────────────────────────────────────────────
@@ -662,14 +734,37 @@ tokio::spawn(async move {
     tracing::info!("🛑 Press Ctrl+C to stop the gateway gracefully",);
     tracing::info!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 
+    let owner_stop = owned_gate.map(spawn_owned_drain_prototype);
     // Connect info is required by the auth guard to recognise loopback callers.
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async {
+        let owned = async {
+            if let Some(rx) = owner_stop {
+                if rx.await.is_ok() { return; }
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! { _ = shutdown_signal() => {}, _ = owned => {} }
+    })
         .await?;
 
+    shutdown_state.router.shutdown_tinybrain_shadow().await;
+    if let Some(meta) = shutdown_state.model_meta.clone() {
+        match tokio::task::spawn_blocking(move || meta.flush_telemetry()).await {
+            Ok(Ok(())) => {},
+            Ok(Err(error)) => tracing::warn!(%error, "Telemetry shutdown flush failed"),
+            Err(error) => tracing::warn!(%error, "Telemetry shutdown worker failed"),
+        }
+    }
+    let quota_keys = shutdown_state.keyhub.clone();
+    match tokio::task::spawn_blocking(move || quota_keys.retry_idle_dirty_settlements()).await {
+        Ok(repaired) if repaired > 0 => tracing::info!(repaired, "Idle quota settlements reconciled before shutdown"),
+        Ok(_) => {},
+        Err(error) => tracing::warn!(%error, "Quota shutdown reconciliation worker failed"),
+    }
     free_agent_gateway::api::admin::state::persist_state(&shutdown_state).map_err(anyhow::Error::msg)?;
     tracing::info!("Gateway shutdown complete");
     Ok(())
@@ -854,4 +949,60 @@ async fn shutdown_signal() {
             tracing::info!("SIGTERM received, shutting down gracefully...");
         }
     }
+}
+
+// Experimental fixture: caller owns the child and its private stdin. No HTTP entry.
+fn spawn_owned_drain_prototype(gate: std::sync::Arc<api::routes::owned_drain::Gate>) -> tokio::sync::oneshot::Receiver<()> {
+    use api::routes::owned_drain::Finish;
+    use std::{io::{BufRead, Read}, time::{Duration, Instant}};
+    let (stop, rx) = tokio::sync::oneshot::channel();
+    let prefix = match std::env::var("HARBOR_OWNED_DRAIN_NONCE") {
+        Ok(nonce) if nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit()) => format!("OWNED_DRAIN {nonce}"),
+        Err(std::env::VarError::NotPresent) => "OWNED_DRAIN".into(),
+        _ => return rx,
+    };
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut input = stdin.lock();
+        let mut pending = None;
+        eprintln!("{prefix} ready {}", std::process::id());
+        loop {
+            let mut line = Vec::new();
+            let Ok(count) = input.by_ref().take(65).read_until(b'\n', &mut line) else { break };
+            if count == 0 || count > 64 || line.last() != Some(&b'\n') { break; }
+            let Ok(line) = std::str::from_utf8(&line) else { break };
+            let mut words = line.split_ascii_whitespace();
+            let cmd = words.next();
+            let id = words.next();
+            if words.next().is_some() { eprintln!("{prefix} unknown"); continue; }
+            let now = Instant::now();
+            match (cmd,id) {
+                (Some("prepare"),None) => {
+                    if let Some(epoch) = gate.prepare(now, Duration::from_secs(30)) {
+                        pending = Some(epoch);
+                        eprintln!("{prefix} prepared {epoch}");
+                    } else { eprintln!("{prefix} rejected"); }
+                }
+                (Some("cancel"),Some(id)) => match id.parse::<u64>() {
+                    Ok(epoch) if gate.cancel(epoch, now) => {
+                        pending = None;
+                        eprintln!("{prefix} cancelled {epoch}");
+                    }
+                    _ => eprintln!("{prefix} stale"),
+                },
+                (Some("commit"),Some(id)) => match id.parse::<u64>().ok().map(|epoch| gate.commit(epoch, now)) {
+                    Some(Finish::Committed) => {
+                        eprintln!("{prefix} committed");
+                        let _ = stop.send(());
+                        return;
+                    }
+                    Some(Finish::Busy) => eprintln!("{prefix} busy"),
+                    _ => eprintln!("{prefix} stale"),
+                },
+                _ => eprintln!("{prefix} unknown"),
+            }
+        }
+        if let Some(epoch) = pending { gate.cancel(epoch, Instant::now()); }
+    });
+    rx
 }
