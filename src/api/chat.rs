@@ -317,6 +317,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct SlowProvider {
         unpolled: Option<Arc<UnpolledProbe>>,
+        nonstream_captured: Option<Arc<ParkingMutex<Vec<serde_json::Value>>>>,
     }
 
     #[derive(Debug, Default)]
@@ -358,8 +359,16 @@ mod tests {
         async fn chat(
             &self,
             _api_key: &str,
-            _request: ChatCompletionRequest,
+            request: ChatCompletionRequest,
         ) -> GatewayResult<ChatResponse> {
+            if let Some(captured) = &self.nonstream_captured {
+                captured.lock().push(serde_json::to_value(&request).unwrap());
+                return Ok(ChatResponse::new(serde_json::json!({
+                    "id":"chatcmpl-fixture",
+                    "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+                }), 200, None));
+            }
             tokio::time::sleep(Duration::from_secs(3)).await;
             Ok(ChatResponse::new(
                 serde_json::json!({"id": "too-late"}),
@@ -592,6 +601,96 @@ let provider_gates = Arc::new(parking_lot::RwLock::new(std::collections::HashMap
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn standard_nonstream_route_rejects_empty_and_cleans_null_parts_before_dispatch() {
+        use crate::api::routes::{build_with_owned_drain, owned_drain::Gate};
+        use axum::{body::{Body, to_bytes}, extract::ConnectInfo, http::Request};
+        use std::net::SocketAddr;
+        use tower::Service;
+
+        async fn dispatch(mut app: axum::Router, mut body: serde_json::Value) -> axum::response::Response {
+            body["model"] = serde_json::json!("slow");
+            body["stream"] = serde_json::json!(false);
+            let mut req = Request::builder()
+                .method("POST").uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string())).unwrap();
+            req.extensions_mut().insert(ConnectInfo(
+                "127.0.0.1:49999".parse::<SocketAddr>().unwrap(),
+            ));
+            std::future::poll_fn(|cx|
+                <axum::Router as Service<Request<Body>>>::poll_ready(&mut app, cx),
+            ).await.unwrap();
+            <axum::Router as Service<Request<Body>>>::call(&mut app, req).await.unwrap()
+        }
+
+        let captured = Arc::new(ParkingMutex::new(Vec::new()));
+        let (state, config) = fixture(SlowProvider {
+            nonstream_captured: Some(captured.clone()), ..Default::default()
+        }, 1);
+        let app = build_with_owned_drain(state.clone(), &config, Some(Gate::new()));
+        let start_count = state.keyhub.snapshot()[0].1[0].rpd_count;
+        for body in [
+            serde_json::json!({"messages":[]}),
+            serde_json::json!({"messages":[{"role":"user","content":[{"type":"text","text":null}]}]}),
+            // Arbitrary metadata and empty/invalid extension placeholders are not payloads.
+            serde_json::json!({"messages":[{"role":"assistant","content":null,
+                "function_call":{"name":"","arguments":"{}"},"audio":{"id":""},
+                "refusal":" ","metadata":{"tag":"not input"}}],
+                "functions":[{"description":"missing required name"}]}),
+        ] {
+            let bad = dispatch(app.clone(), body).await;
+            assert_eq!(bad.status(), axum::http::StatusCode::BAD_REQUEST);
+            let body = to_bytes(bad.into_body(), 8192).await.unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]["type"], "invalid_request");
+            assert!(captured.lock().is_empty(), "dead request reached provider");
+            assert_eq!(state.keyhub.snapshot()[0].1[0].rpd_count, start_count);
+        }
+
+        let valid_part = serde_json::json!({"type":"text","text":"hello"});
+        let image_part = serde_json::json!({"type":"image_url","image_url":{"url":"https://example.invalid/image.png"}});
+        let mixed = serde_json::json!({"messages":[{"role":"system","content":""},
+            {"role":"user","content":[{"type":"text","text":null}, valid_part.clone(), image_part.clone()]}]});
+        let cleaned = serde_json::json!([{"role":"system","content":""},
+            {"role":"user","content":[valid_part, image_part]}]);
+        // Both history forms have real serialized payload despite no visible text.
+        let modern = serde_json::json!({"messages":[{"role":"assistant","content":null,
+            "tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"call_1","content":""}]});
+        let legacy = serde_json::json!({"messages":[{"role":"assistant","content":null,
+            "function_call":{"name":"lookup","arguments":"{}"}},
+            {"role":"function","name":"lookup","content":""}]});
+        let functions = serde_json::json!({"messages":[{"role":"user","content":""}],
+            "functions":[{"name":"lookup","parameters":{"type":"object","properties":{}}}],
+            "function_call":{"name":"lookup"}});
+        let refusal = serde_json::json!({"messages":[{"role":"assistant","content":"","refusal":"Cannot complete."}]});
+        let audio = serde_json::json!({"messages":[{"role":"assistant","content":"","audio":{"id":"audio_1"}}]});
+        let cases = [
+            (mixed, cleaned),
+            (modern.clone(), modern["messages"].clone()),
+            (legacy.clone(), legacy["messages"].clone()),
+            (functions.clone(), functions["messages"].clone()),
+            (refusal.clone(), refusal["messages"].clone()),
+            (audio.clone(), audio["messages"].clone()),
+        ];
+        for (idx, (body, expected_messages)) in cases.into_iter().enumerate() {
+            let good = dispatch(app.clone(), body.clone()).await;
+            assert_eq!(good.status(), axum::http::StatusCode::OK);
+            let result = to_bytes(good.into_body(), 8192).await.unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&result).unwrap()["choices"][0]["message"]["content"], "ok");
+            let seen = captured.lock();
+            assert_eq!(seen.len(), idx + 1);
+            assert_eq!(seen[idx]["model"], "slow-model");
+            assert_eq!(seen[idx]["messages"], expected_messages);
+            for field in ["functions", "function_call"] {
+                if let Some(value) = body.get(field) {
+                    assert_eq!(&seen[idx][field], value);
+                }
+            }
+            assert_eq!(state.keyhub.snapshot()[0].1[0].rpd_count, start_count + (idx as u32) + 1);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn unpolled_responses_body_releases_owned_drain_and_admission() {
         use crate::api::routes::{build_with_owned_drain, owned_drain::{Finish, Gate}};
         use axum::{body::{Body, to_bytes}, extract::ConnectInfo, http::Request};
@@ -619,7 +718,9 @@ let provider_gates = Arc::new(parking_lot::RwLock::new(std::collections::HashMap
         }
 
         let probe = Arc::new(UnpolledProbe::default());
-        let (state, config) = fixture(SlowProvider { unpolled: Some(probe.clone()) }, 1);
+        let (state, config) = fixture(SlowProvider {
+            unpolled: Some(probe.clone()), ..Default::default()
+        }, 1);
         let gate = Gate::new();
         let app = build_with_owned_drain(state.clone(), &config, Some(gate.clone()));
         let in_flight = || state.keyhub.snapshot()[0].1[0].in_flight.load(Ordering::Relaxed);

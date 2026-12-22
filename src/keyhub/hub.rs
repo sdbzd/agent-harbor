@@ -24,8 +24,7 @@ fn provider_cooling_locked(
         return true;
     }
     if deadline != 0 {
-        pool.provider_cooldown_until.store(0, Ordering::Relaxed);
-        pool.provider_fail_count.store(0, Ordering::Relaxed);
+        pool.clear_provider_aggregate();
     }
     false
 }
@@ -110,6 +109,22 @@ impl KeyHub {
         if let Some(pool) = self.pools.get(provider_name) {
             pool.report_quality_failure(key, category);
         }
+    }
+
+    /// Called immediately before an explicit, real Key validation dispatch.
+    pub(crate) fn begin_aggregate_recovery_validation(
+        &self, provider: &str, key: &str,
+    ) -> Option<super::AggregateRecoveryProbe> {
+        self.pools.get(provider)?.begin_aggregate_recovery_validation(key)
+    }
+
+    /// Only local KeyPool aggregate state is eligible for early recovery.
+    /// The separate provider/model circuit breaker and quota gates are unchanged.
+    pub(crate) fn finish_aggregate_recovery_validation(
+        &self, provider: &str, key: &str, probe: super::AggregateRecoveryProbe,
+    ) -> bool {
+        self.pools.get(provider).is_some_and(|pool|
+            pool.finish_aggregate_recovery_validation(key, probe))
     }
 
     /// Remove a provider and all its keys (hot reload: provider deleted).

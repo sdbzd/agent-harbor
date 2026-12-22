@@ -827,18 +827,23 @@ pub fn model_deployment_cooldown_seconds_from_state(state: Option<&DeploymentSta
 /// 判定只拦「必然 0 token」的死请求，任何识别不了的形态一律放行（宁漏不误杀）：
 /// - messages 为空；
 /// - sanitize 之后所有消息都没有有效内容（无文本、无 tool_calls、无其他模态），
-///   且请求没带非空 tools 定义。
+///   且请求没带工具定义（包含旧版 functions）。已知的 assistant 扩展载荷也不能误判为死请求。
 pub(crate) fn validate_chat_request_shape(
     request: &crate::models::ChatCompletionRequest,
 ) -> Option<String> {
     if request.messages.is_empty() {
         return Some("messages must not be empty".to_string());
     }
+    let nonempty_text = |value: Option<&serde_json::Value>| {
+        value.and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty())
+    };
     let has_tools = request
         .extra
         .get("tools")
         .and_then(|v| v.as_array())
-        .map_or(false, |a| !a.is_empty());
+        .map_or(false, |a| !a.is_empty())
+        || request.extra.get("functions").and_then(|v| v.as_array())
+            .is_some_and(|functions| functions.iter().any(|f| nonempty_text(f.get("name"))));
     if has_tools {
         return None;
     }
@@ -848,6 +853,16 @@ pub(crate) fn validate_chat_request_shape(
                 .as_ref()
                 .and_then(|v| v.as_array())
                 .map_or(false, |a| !a.is_empty())
+            // These are documented assistant payloads forwarded by ChatMessage.extra.
+            // Do not let unrelated flattened metadata bypass C5.
+            || (m.role == "assistant" && (
+                m.extra.get("function_call").is_some_and(|call| {
+                    nonempty_text(call.get("name"))
+                        && call.get("arguments").and_then(|v| v.as_str()).is_some()
+                })
+                || nonempty_text(m.extra.get("refusal"))
+                || m.extra.get("audio").is_some_and(|audio| nonempty_text(audio.get("id")))
+            ))
     });
     if has_payload {
         None

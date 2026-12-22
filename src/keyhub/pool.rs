@@ -34,6 +34,9 @@ pub struct KeyPool {
     pub(super) provider_fail_count: AtomicU64,
     /// Epoch seconds when provider-level cooldown expires. 0 = not in cooldown.
     pub(super) provider_cooldown_until: AtomicU64,
+    /// A generation exists only for an aggregate built from multiple independent
+    /// Key-local transient failures. Access under the existing keys lock.
+    transient_aggregate_generation: parking_lot::Mutex<Option<std::sync::Arc<()>>>,
     /// 轮转计数器，供 round-robin 选 key 使用。
     ///
     /// 属于本池，不跨池共享。多池共用一个计数器时，一次请求会推进「池数」步，
@@ -42,6 +45,14 @@ pub struct KeyPool {
     /// [`KeyPool::next_rotation_shift`]。
     round_robin: AtomicU64,
     quota_retry_cursor: AtomicU64,
+}
+
+/// Opaque evidence sampled before a real, explicitly requested Key validation.
+pub(crate) struct AggregateRecoveryProbe {
+    generation: std::sync::Arc<()>,
+    key_identity: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    provider_fail_count: u64,
+    key_failures: u64,
 }
 
 type DirtySettlements = parking_lot::Mutex<std::collections::HashMap<
@@ -81,6 +92,7 @@ impl KeyPool {
             round_robin: AtomicU64::new(0),
             quota_retry_cursor: AtomicU64::new(0),
             provider_cooldown_until: AtomicU64::new(0),
+            transient_aggregate_generation: Default::default(),
         }
     }
 
@@ -502,6 +514,67 @@ impl KeyPool {
         }
     }
 
+    /// Caller must hold the same key-pool write lock used by failure reporting.
+    pub(super) fn clear_provider_aggregate(&self) {
+        let had_cooldown = self.provider_cooldown_until.load(Ordering::Relaxed) != 0;
+        self.provider_fail_count.store(0, Ordering::Relaxed);
+        self.provider_cooldown_until.store(0, Ordering::Relaxed);
+        // Ordinary successful inference (no aggregate) keeps the existing
+        // atomic-only path and never acquires the generation mutex.
+        if had_cooldown {
+            *self.transient_aggregate_generation.lock() = None;
+        }
+    }
+
+    /// Capture only currently eligible credentials before a fresh real validation.
+    /// Merely adding a Key or observing a due timer does not end the aggregate.
+    pub(super) fn begin_aggregate_recovery_validation(&self, key: &str) -> Option<AggregateRecoveryProbe> {
+        let mut keys = self.keys.write();
+        let now = chrono::Utc::now().timestamp() as u64;
+        if self.provider_cooldown_until.load(Ordering::Relaxed) <= now {
+            return None;
+        }
+        let generation = self.transient_aggregate_generation.lock().clone()?;
+        self.recover_expired(&mut keys);
+        let k = keys.iter().find(|k| k.key == key)?;
+        if k.tier != crate::config::KeyTier::Free || !is_request_selectable(k, now) {
+            return None;
+        }
+        Some(AggregateRecoveryProbe {
+            generation,
+            key_identity: k.in_flight.clone(),
+            provider_fail_count: self.provider_fail_count.load(Ordering::Relaxed),
+            key_failures: k.total_fail_count,
+        })
+    }
+
+    /// Consume pre-dispatch evidence only after a real, matching, successful
+    /// validation. Recheck under the admission lock; an old response cannot
+    /// release a newer aggregate, a replaced credential or a newly limited Key.
+    pub(super) fn finish_aggregate_recovery_validation(&self, key: &str, probe: AggregateRecoveryProbe) -> bool {
+        let keys = self.keys.write();
+        let now = chrono::Utc::now().timestamp() as u64;
+        if self.provider_cooldown_until.load(Ordering::Relaxed) <= now
+            || self.provider_fail_count.load(Ordering::Relaxed) != probe.provider_fail_count
+        {
+            return false;
+        }
+        let same_generation = self.transient_aggregate_generation.lock().as_ref()
+            .is_some_and(|current| std::sync::Arc::ptr_eq(current, &probe.generation));
+        if !same_generation || !keys.iter().any(|k| k.key == key
+            && std::sync::Arc::ptr_eq(&k.in_flight, &probe.key_identity)
+            && k.total_fail_count == probe.key_failures
+            && k.tier == crate::config::KeyTier::Free
+            && is_request_selectable(k, now))
+        {
+            return false;
+        }
+        self.clear_provider_aggregate();
+        tracing::info!(provider = %self.provider_name, key_id = %key_fingerprint(key),
+            stage = "aggregate_recovery", "Fresh Key validation released local transient aggregate cooldown");
+        true
+    }
+
     /// Report a successful request for a key.
     /// `prompt_tokens` and `completion_tokens` are optional for rate tracking.
     pub fn report_success(
@@ -537,10 +610,9 @@ impl KeyPool {
             self.checkpoint(k, self.pending_tokens_for_key_id(&key_fingerprint(key)), false);
         }
 
-        // Any success resets provider-level failure tracking
+        // An ordinary or late success cannot cancel an active aggregate.
         if self.provider_cooldown_until.load(Ordering::Relaxed) <= now {
-            self.provider_fail_count.store(0, Ordering::Relaxed);
-            self.provider_cooldown_until.store(0, Ordering::Relaxed);
+            self.clear_provider_aggregate();
         }
     }
 
@@ -864,8 +936,7 @@ impl KeyPool {
         }
 
         if self.provider_cooldown_until.load(Ordering::Relaxed) <= now {
-            self.provider_fail_count.store(0, Ordering::Relaxed);
-            self.provider_cooldown_until.store(0, Ordering::Relaxed);
+            self.clear_provider_aggregate();
         }
     }
 
@@ -1314,14 +1385,23 @@ impl KeyPool {
         // policy when there is only one active credential and no sibling to harm.
         let mut active = keys.iter().filter(|key| key.effective_status() != KeyStatus::Disabled);
         let Some(first) = active.next() else { return; };
-        if let Some(second) = active.next() {
+        let independently_transient = if let Some(second) = active.next() {
             let cooling = |key: &KeyState| {
                 key.status == KeyStatus::Cooldown && key.cooldown_until.is_some_and(|until| until > now)
             };
             if !cooling(first) || !cooling(second) || !active.all(cooling) {
                 return;
             }
-        }
+            keys.iter().filter(|key| key.effective_status() != KeyStatus::Disabled)
+                .all(|key| key.availability_reason.as_deref() == Some("transient_failures"))
+        } else {
+            false
+        };
+        // The only early-recovery evidence is a fresh successful validation of
+        // a selectable Key against THIS multi-Key transient generation. Preserve
+        // full configured cooldown for sole-Key or quality/mixed aggregates.
+        *self.transient_aggregate_generation.lock() =
+            independently_transient.then(|| std::sync::Arc::new(()));
         let cooldown_until = now + self.routing.provider_aggregate_cooldown_seconds;
         self.provider_cooldown_until
             .store(cooldown_until, Ordering::Relaxed);
@@ -1745,6 +1825,140 @@ mod provider_aggregate_scope_tests {
             > chrono::Utc::now().timestamp() as u64);
         assert_eq!(pool.reserve_key_with_provenance("fake-b", 0, Some("eligible")).err(),
             Some(AdmissionDenial::ProviderCooldown));
+    }
+
+    fn add_fresh_c(pool: &KeyPool) {
+        pool.update_keys(["fake-a", "fake-b", "fake-c"].into_iter().map(|key|
+            serde_yaml::from_str(&format!("value: {key}\ntier: free\n")).unwrap()
+        ).collect());
+        for key in pool.keys.write().iter_mut() {
+            if key.key == "fake-c" { key.models.push("eligible".into()); }
+        }
+    }
+
+    fn cool_all_transient(pool: &KeyPool) -> u64 {
+        for key in ["fake-a", "fake-b"] {
+            for _ in 0..3 { pool.report_transient_failure(key, 504); }
+        }
+        let deadline = pool.provider_cooldown_until.load(Ordering::Relaxed);
+        assert!(deadline > chrono::Utc::now().timestamp() as u64);
+        deadline
+    }
+
+    #[test]
+    fn fresh_validated_key_releases_only_its_old_local_aggregate() {
+        let pool = pool();
+        let deadline = cool_all_transient(&pool);
+        add_fresh_c(&pool);
+        assert_eq!(pool.reserve_key_with_provenance("fake-c", 0, Some("eligible")).err(),
+            Some(AdmissionDenial::ProviderCooldown));
+        // No early release on a reload or an ordinary success bookkeeping call.
+        let proof = pool.begin_aggregate_recovery_validation("fake-c").unwrap();
+        pool.report_success("fake-c", None, None);
+        assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), deadline);
+        assert!(pool.finish_aggregate_recovery_validation("fake-c", proof));
+        assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.provider_fail_count.load(Ordering::Relaxed), 0);
+        for key in ["fake-a", "fake-b"] {
+            assert_eq!(pool.reserve_key_with_provenance(key, 0, Some("eligible")).err(),
+                Some(AdmissionDenial::KeyCooldown));
+        }
+        assert!(pool.reserve_key_with_provenance("fake-c", 0, Some("eligible")).is_ok());
+    }
+
+    #[test]
+    fn expired_local_timer_needs_fresh_validation_before_early_release() {
+        let pool = pool();
+        let deadline = cool_all_transient(&pool);
+        pool.keys.write()[0].cooldown_until = Some(0);
+        assert_eq!(pool.reserve_key_with_provenance("fake-a", 0, Some("eligible")).err(),
+            Some(AdmissionDenial::ProviderCooldown));
+        assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), deadline);
+        let proof = pool.begin_aggregate_recovery_validation("fake-a").unwrap();
+        pool.report_success("fake-a", None, None);
+        assert!(pool.finish_aggregate_recovery_validation("fake-a", proof));
+        assert!(pool.reserve_key_with_provenance("fake-a", 0, Some("eligible")).is_ok());
+        assert_eq!(pool.reserve_key_with_provenance("fake-b", 0, Some("eligible")).err(),
+            Some(AdmissionDenial::KeyCooldown));
+    }
+
+    #[test]
+    fn validation_older_than_later_key_limit_or_new_aggregate_cannot_release() {
+        let pool = pool();
+        let deadline = cool_all_transient(&pool);
+        add_fresh_c(&pool);
+        let proof = pool.begin_aggregate_recovery_validation("fake-c").unwrap();
+        pool.report_failure_with_retry_after("fake-c", 429, Some(600));
+        let limit_until = pool.keys.read().iter().find(|k| k.key == "fake-c").unwrap().cooldown_until;
+        pool.report_success("fake-c", None, None);
+        assert!(!pool.finish_aggregate_recovery_validation("fake-c", proof));
+        assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), deadline);
+        let keys = pool.keys.read();
+        let c = keys.iter().find(|k| k.key == "fake-c").unwrap();
+        assert_eq!(c.status, KeyStatus::RateLimited);
+        assert_eq!(c.cooldown_until, limit_until);
+        drop(keys);
+        // A fresh pool proves a newer multi-Key aggregate may be created in
+        // the very same epoch second, so using deadline alone is insufficient.
+        let renewed = self::pool();
+        cool_all_transient(&renewed);
+        add_fresh_c(&renewed);
+        let stale = renewed.begin_aggregate_recovery_validation("fake-c").unwrap();
+        for _ in 0..3 { renewed.report_transient_failure("fake-c", 504); }
+        let current = renewed.transient_aggregate_generation.lock().clone().unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&current, &stale.generation));
+        renewed.report_success("fake-c", None, None);
+        assert!(!renewed.finish_aggregate_recovery_validation("fake-c", stale));
+        assert!(renewed.provider_cooldown_until.load(Ordering::Relaxed) > chrono::Utc::now().timestamp() as u64);
+    }
+
+    #[test]
+    fn replaced_key_cannot_consume_previous_validation_evidence() {
+        let pool = pool();
+        let deadline = cool_all_transient(&pool);
+        add_fresh_c(&pool);
+        let proof = pool.begin_aggregate_recovery_validation("fake-c").unwrap();
+        assert!(pool.remove_key("fake-c"));
+        add_fresh_c(&pool);
+        pool.report_success("fake-c", None, None);
+        assert!(!pool.finish_aggregate_recovery_validation("fake-c", proof));
+        assert_eq!(pool.provider_cooldown_until.load(Ordering::Relaxed), deadline);
+    }
+
+    #[test]
+    fn quality_and_single_key_aggregates_have_no_early_validation_generation() {
+        let mut quality = pool();
+        quality.routing.fail_threshold = 1;
+        quality.routing.quality_threshold = 1;
+        for key in ["fake-a", "fake-b"] { quality.report_quality_failure(key, "synthetic"); }
+        assert!(quality.provider_cooldown_until.load(Ordering::Relaxed) > chrono::Utc::now().timestamp() as u64);
+        add_fresh_c(&quality);
+        assert!(quality.begin_aggregate_recovery_validation("fake-c").is_none());
+
+        let single = pool();
+        single.remove_key("fake-b");
+        for _ in 0..3 { single.report_transient_failure("fake-a", 504); }
+        assert!(single.provider_cooldown_until.load(Ordering::Relaxed) > chrono::Utc::now().timestamp() as u64);
+        add_fresh_c(&single);
+        assert!(single.begin_aggregate_recovery_validation("fake-c").is_none());
+    }
+
+    #[test]
+    fn independent_shared_capacity_breaker_remains_open_after_local_recovery() {
+        use crate::circuit_breaker::{CircuitBreaker, CircuitState};
+        use crate::error_classifier::ErrorKind;
+        let shared = CircuitBreaker::new("loopback::eligible", Default::default());
+        shared.record_failure_with_retry_after(ErrorKind::UpstreamSharedRateLimit, Some(90));
+        assert_eq!(shared.peek(), (false, CircuitState::Open));
+        let pool = pool();
+        cool_all_transient(&pool);
+        add_fresh_c(&pool);
+        let proof = pool.begin_aggregate_recovery_validation("fake-c").unwrap();
+        pool.report_success("fake-c", None, None);
+        assert!(pool.finish_aggregate_recovery_validation("fake-c", proof));
+        // The router still consults its provider+model breaker separately.
+        assert_eq!(shared.peek(), (false, CircuitState::Open));
+        assert!(shared.cooldown_remaining_secs() > 0);
     }
 
     #[test]

@@ -91,6 +91,13 @@ impl crate::Router {
         &self,
         request: &ChatCompletionRequest,
     ) -> GatewayResult<ChatResponse> {
+        // The public nonstream endpoint uses this fallback wrapper directly,
+        // so it must apply the same pre-dispatch C5 checks as the other entry points.
+        let mut request = request.clone();
+        crate::router::core::sanitize_null_text_parts(&mut request);
+        if let Some(reason) = crate::router::core::validate_chat_request_shape(&request) {
+            return Err(GatewayError::InvalidRequest(reason));
+        }
         let request_id = request.request_id.clone()
             .unwrap_or_else(|| format!("req-{}", Uuid::new_v4()));
         let mut budget = {
