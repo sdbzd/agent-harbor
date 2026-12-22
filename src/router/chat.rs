@@ -536,7 +536,7 @@ impl crate::Router {
                             circuit_breaker.record_failure_with_retry_after(error_kind, error.retry_after_seconds());
                         }
                         if error_kind.penalizes_key() {
-                            key_circuit_breaker.record_failure(error_kind);
+                            key_circuit_breaker.record_key_failure(error_kind, &error, true);
                         }
 
                         // A failure the provider owns (5xx, timeout, connection) must not
@@ -1057,7 +1057,7 @@ impl crate::Router {
                                     &cb_registry, &keyhub, &model_meta, &route_learning,
                                     &disabled_models, &provider_cb_key, &key_cb_key,
                                     &provider_name, &api_key, &route_model, &request_id,
-                                    &error,
+                                    &error, true,
                                 );
                                 // The stream is already committed; never splice another model into it.
 

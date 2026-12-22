@@ -205,7 +205,7 @@ pub(super) async fn open_failover_stream(
                     provider_cb.record_failure_with_retry_after(error_kind, error.retry_after_seconds());
                 }
                 if error_kind.penalizes_key() {
-                    key_cb.record_failure(error_kind);
+                    key_cb.record_key_failure(error_kind, &error, true);
                 }
 
                 if error_kind.penalizes_key() {
@@ -290,7 +290,7 @@ pub(super) async fn open_failover_stream(
                 record_stream_failure(
                     cb_registry, keyhub, model_meta, route_learning, disabled_models,
                     &candidate.provider_cb_key, &candidate.key_cb_key,
-                    &candidate.provider_name, &candidate.api_key, &candidate.model, request_id, &error,
+                    &candidate.provider_name, &candidate.api_key, &candidate.model, request_id, &error, true,
                 );
                 if blocks_sibling_candidates_for_request(&candidate.provider_name, &error) {
                     failed_deployments.insert(candidate.provider_cb_key.clone());
@@ -324,7 +324,7 @@ pub(super) async fn open_failover_stream(
                 record_stream_failure(
                     cb_registry, keyhub, model_meta, route_learning, disabled_models,
                     &candidate.provider_cb_key, &candidate.key_cb_key,
-                    &candidate.provider_name, &candidate.api_key, &candidate.model, request_id, &error,
+                    &candidate.provider_name, &candidate.api_key, &candidate.model, request_id, &error, true,
                 );
                 let kind = classify_error(error.http_status(), &reqwest::header::HeaderMap::new(), &error.to_string());
                 let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::Timeout
@@ -364,7 +364,7 @@ pub(super) async fn open_failover_stream(
                 record_stream_failure(
                     cb_registry, keyhub, model_meta, route_learning, disabled_models,
                     &candidate.provider_cb_key, &candidate.key_cb_key,
-                    &candidate.provider_name, &candidate.api_key, &candidate.model, request_id, &error,
+                    &candidate.provider_name, &candidate.api_key, &candidate.model, request_id, &error, true,
                 );
                 // A timeout does not indicate the request itself is oversized;
                 // keep trying the remaining candidates.

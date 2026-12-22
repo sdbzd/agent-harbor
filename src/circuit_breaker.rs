@@ -301,12 +301,30 @@ impl CircuitBreaker {
         self.record_failure_with_retry_after(kind, None);
     }
 
+    /// Use the same explicit upstream recovery time as KeyHub for key-local
+    /// throttling. Do not let a text-derived retry hint shorten this breaker,
+    /// or override the local terminal auth/quota policies.
+    pub(crate) fn record_key_failure(&self, kind: ErrorKind, error: &crate::error::GatewayError, honor_retry_after: bool) {
+        let delay = match error {
+            crate::error::GatewayError::HttpError {
+                status: 429, retry_after_seconds: Some(delay), ..
+            } if kind == ErrorKind::RateLimitTransient && honor_retry_after
+                && *delay > 0 && error.is_key_attributable_failure() => Some(*delay),
+            _ => None,
+        };
+        self.record_failure_with_retry_after(kind, delay);
+    }
+
     pub(crate) fn record_failure_with_retry_after(&self, kind: ErrorKind, retry_after: Option<u64>) {
         // A confirmed shared-capacity delay is the provider's requested wait,
         // not an estimate of key quota. Do not cap it at the local 300s ceiling.
         let explicit_shared_delay = if kind == ErrorKind::UpstreamSharedRateLimit {
             retry_after.filter(|seconds| *seconds > 0)
         } else { None };
+        let explicit_key_delay = if kind == ErrorKind::RateLimitTransient {
+            retry_after.filter(|seconds| *seconds > 0)
+        } else { None };
+        let explicit_delay = explicit_shared_delay.or(explicit_key_delay);
         if kind.failure_scope() == FailureScope::None {
             tracing::debug!(
                 circuit = %self.name,
@@ -344,7 +362,7 @@ impl CircuitBreaker {
             cooldown
         };
 
-        let cooldown = explicit_shared_delay.unwrap_or(cooldown);
+        let cooldown = explicit_delay.unwrap_or(cooldown);
         let mut state = self.state.write();
         self.probe_epoch.fetch_add(1, Ordering::Relaxed);
         let failures = self.failure_count.fetch_add(1, Ordering::Relaxed) + 1;
@@ -356,7 +374,7 @@ impl CircuitBreaker {
                 *state = CircuitState::Open;
                 self.open_until.store(next, Ordering::Relaxed);
                 tracing::warn!(circuit = %self.name, error_kind = ?kind, failures,
-                    cooldown_seconds = cooldown, cooldown_source = if explicit_shared_delay.is_some() { "upstream_retry_after" } else { "local_policy" },
+                    cooldown_seconds = cooldown, cooldown_source = if explicit_delay.is_some() { "upstream_retry_after" } else { "local_policy" },
                     "Circuit breaker opened");
             }
             CircuitState::HalfOpen => {
@@ -365,7 +383,10 @@ impl CircuitBreaker {
                 tracing::warn!(circuit = %self.name, error_kind = ?kind, cooldown_seconds = cooldown,
                     "Circuit breaker reopened from half-open");
             }
-            CircuitState::Open if explicit_shared_delay.is_some() => {
+            // A short explicit throttling window must not discard a later
+            // terminal credential/quota failure already in flight.
+            CircuitState::Open if explicit_delay.is_some()
+                || matches!(kind, ErrorKind::QuotaExhausted | ErrorKind::AuthenticationFailed) => {
                 self.open_until.fetch_max(next, Ordering::Relaxed);
             }
             _ => {}
@@ -815,6 +836,61 @@ mod outcome_epoch_tests {
         let count = cb.failure_count();
         older.success();
         assert_eq!(cb.failure_count(), count);
+    }
+    #[test]
+    fn explicit_key_retry_delay_matches_keyhub_without_shortening_other_gates() {
+        use crate::error::GatewayError;
+        let short = GatewayError::http_error(429, "key request rate limit reached", Some(5));
+        let long = GatewayError::http_error(429, "key request rate limit reached", Some(60));
+        let key = Arc::new(CircuitBreaker::new("mock::model::key-a", CircuitBreakerConfig::default()));
+        key.record_key_failure(ErrorKind::RateLimitTransient, &short, true);
+        assert_eq!(key.state(), CircuitState::Closed); // unchanged failure threshold
+        key.record_key_failure(ErrorKind::RateLimitTransient, &short, true);
+        assert_eq!(key.state(), CircuitState::Open);
+        assert!((4..=5).contains(&key.cooldown_remaining_secs()));
+        assert!(key.acquire().is_none());
+        // A later shorter Retry-After must not shorten an already open gate.
+        key.record_key_failure(ErrorKind::RateLimitTransient, &long, true);
+        let long_deadline = key.open_deadline();
+        key.record_key_failure(ErrorKind::RateLimitTransient, &short, true);
+        assert_eq!(key.open_deadline(), long_deadline);
+        assert!(key.cooldown_remaining_secs() >= 59);
+        key.open_until.store(chrono::Utc::now().timestamp() as u64, Ordering::Relaxed);
+        assert!(key.acquire().is_some());
+
+        // Body-derived, zero or disabled Retry-After retain the existing
+        // per-kind local cooldown. A body text that says "retry in 1s" is
+        // not the structured response header used to shorten the breaker.
+        for (error, honor) in [
+            (GatewayError::http_error(429, "retry in 1 second", None), true),
+            (GatewayError::http_error(429, "rate limited", Some(0)), true),
+            (GatewayError::http_error(429, "rate limited", Some(1)), false),
+        ] {
+            let cb = CircuitBreaker::new("key-local-fallback", CircuitBreakerConfig::default());
+            cb.record_key_failure(ErrorKind::RateLimitTransient, &error, honor);
+            cb.record_key_failure(ErrorKind::RateLimitTransient, &error, honor);
+            assert!((19..=20).contains(&cb.cooldown_remaining_secs()));
+        }
+        for (kind, status, body, min) in [
+            (ErrorKind::QuotaExhausted, 429, "insufficient balance", 3599),
+            (ErrorKind::AuthenticationFailed, 401, "invalid key", 86399),
+        ] {
+            let cb = CircuitBreaker::new("key-terminal", CircuitBreakerConfig::default());
+            let terminal = GatewayError::http_error(status, body, Some(1));
+            cb.record_key_failure(kind, &terminal, true);
+            assert!(cb.cooldown_remaining_secs() >= min);
+            // A late terminal response while a short throttle is already
+            // open must still establish its stronger deadline. A subsequent
+            // short upstream delay cannot reduce that deadline.
+            let late = CircuitBreaker::new("key-late-terminal", CircuitBreakerConfig::default());
+            late.record_key_failure(ErrorKind::RateLimitTransient, &short, true);
+            late.record_key_failure(ErrorKind::RateLimitTransient, &short, true);
+            late.record_key_failure(kind, &terminal, true);
+            assert!(late.cooldown_remaining_secs() >= min);
+            let terminal_deadline = late.open_deadline();
+            late.record_key_failure(ErrorKind::RateLimitTransient, &short, true);
+            assert_eq!(late.open_deadline(), terminal_deadline);
+        }
     }
     #[test]
     fn shared_capacity_uses_explicit_retry_delay() {

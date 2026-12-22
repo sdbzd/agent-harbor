@@ -37,10 +37,6 @@ pub(super) async fn report_adaptive_failure(
         state.circuit_breaker_registry.get_or_create(&format!("{}::{}", selection.provider, selection.model))
             .record_failure_with_retry_after(kind, error.retry_after_seconds());
     }
-    if kind.penalizes_key() {
-        state.circuit_breaker_registry.get_or_create(&format!("{}::{}::{}", selection.provider, selection.model, key_fingerprint(&selection.api_key)))
-            .record_failure(kind);
-    }
     let honor_retry_after = state
         .config
         .load()
@@ -49,6 +45,10 @@ pub(super) async fn report_adaptive_failure(
         .as_ref()
         .map(|r| r.honor_retry_after)
         .unwrap_or(true);
+    if kind.penalizes_key() {
+        state.circuit_breaker_registry.get_or_create(&format!("{}::{}::{}", selection.provider, selection.model, key_fingerprint(&selection.api_key)))
+            .record_key_failure(kind, error, honor_retry_after);
+    }
     // Do not route provider/request failures through key-wide cooldown.
     // Authentication must reach the persistent KeyHub state, even when the
     // model-level cooldown helper returns a duration.
@@ -889,6 +889,8 @@ pub async fn chat_stream(
                             &route_model,
                             &stream_request_id,
                             &error,
+                            outcome_state.config.load().routing.retry.as_ref()
+                                .map(|r| r.honor_retry_after).unwrap_or(true),
                         );
 
                         yield Err(error);
@@ -928,5 +930,7 @@ pub(super) fn report_stream_failure(
         &selection.model,
         request_id,
         error,
+        state.config.load().routing.retry.as_ref()
+            .map(|r| r.honor_retry_after).unwrap_or(true),
     );
 }
