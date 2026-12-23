@@ -10,15 +10,49 @@ pub async fn admin_provider_key_restore(
     State(state): State<AppState>,
     Path((provider_name, key_id)): Path<(String, String)>,
 ) -> Json<serde_json::Value> {
-    let auth_restore = state.circuit_breaker_registry.begin_key_auth_restore(&provider_name, &key_id);
-    match state.keyhub.restore_key(&provider_name, &key_id) {
-        Ok(key) => {
-            // The explicit restore permits only this credential's stale
-            // authentication-only gates to be cleared. An operator/YAML stop
-            // remains stronger, as do newer or non-authentication circuits.
-            let auth_circuit_resets = if key.status == crate::models::KeyStatus::Available {
-                auth_restore.complete()
-            } else { 0 };
+    // Serialize only credential-auth observations with explicit restore. Each
+    // prior observation has finished its authority update and FIFO enqueue;
+    // each later observation is outside this restore generation.
+    let restored = {
+        let auth_transition = state.model_meta.as_ref().map(|meta| meta.lock_auth_restore());
+        let auth_restore = state.circuit_breaker_registry.begin_key_auth_restore(&provider_name, &key_id);
+        state.keyhub.restore_key(&provider_name, &key_id).map(|key| {
+            let available = key.status == crate::models::KeyStatus::Available;
+            let auth_circuit_resets = if available { auth_restore.complete() } else { 0 };
+            let history_restore = if available {
+                auth_transition.as_ref().map(|guard| guard.queue(&provider_name, &key_id))
+            } else { None };
+            (key, auth_circuit_resets, history_restore)
+        })
+    };
+    match restored {
+        Ok((key, auth_circuit_resets, history_restore)) => {
+            // No async/network/SQLite wait while holding the auth transition,
+            // KeyHub or breaker locks. A timed-out FIFO restore remains explicitly
+            // pending; it cannot erase a newer auth event queued behind it.
+            let mut auth_deployment_resets = None;
+            let auth_deployment_recovery = match history_restore {
+                Some(Ok(receipt)) => match tokio::time::timeout(std::time::Duration::from_secs(3), receipt).await {
+                    Ok(Ok(Ok(count))) => {
+                        auth_deployment_resets = Some(count);
+                        let days = state.config.load().adaptive_routing.learning_window_days;
+                        let meta = state.model_meta.as_ref().expect("history receipt has store").clone();
+                        match tokio::time::timeout(std::time::Duration::from_secs(3),
+                            tokio::task::spawn_blocking(move || meta.refresh_routing_history(days))).await {
+                            Ok(Ok(Ok(()))) => "committed",
+                            _ => "committed_snapshot_pending",
+                        }
+                    }
+                    Err(_) => "queued",
+                    _ => "failed",
+                },
+                Some(Err(error)) => {
+                    tracing::warn!(%error, provider=%provider_name, key_id=%key_id,
+                        "Auth deployment history restore was not queued");
+                    "not_queued"
+                }
+                None => "not_applicable",
+            };
             let _ = state.sse_tx.send(
                 json!({
                     "type": "key_restore",
@@ -37,6 +71,8 @@ pub async fn admin_provider_key_restore(
                 "provider": provider_name,
                 "key_id": key_id,
                 "auth_circuit_resets": auth_circuit_resets,
+                "auth_deployment_resets": auth_deployment_resets,
+                "auth_deployment_recovery": auth_deployment_recovery,
                 "key": {
                     "key_id": key.key_id,
                     "key": key.masked_key(),

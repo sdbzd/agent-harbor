@@ -596,7 +596,15 @@ impl crate::Router {
                         // open_failover_stream 补齐，这里补非流式路径。
                         // attempt_index 用 provider 索引 * 100 + key 索引，
                         // 否则同一 provider 的多个 key 会记成同一条。
-                        crate::router::core::record_request_attempt(
+                        // Record the failure on whichever breaker owns it.
+                        let error_kind = classify_error(
+                            error.http_status(),
+                            &reqwest::header::HeaderMap::new(),
+                            &error.to_string(),
+                        );
+                        {
+                        let auth = crate::router::core::begin_deployment_attempt(&self.model_meta, provider_name, api_key, &error, false);
+                        crate::router::core::record_request_attempt_with_auth(
                             &self.model_meta,
                             &request_id,
                             dispatch_id,
@@ -609,12 +617,7 @@ impl crate::Router {
                             Some(&crate::error::sanitize_diagnostic(&error.to_string())),
                             crate::router::core::attempt_ledger_cooldown_seconds(&error),
                             dispatch_id > 1,
-                        );
-                        // Record the failure on whichever breaker owns it.
-                        let error_kind = classify_error(
-                            error.http_status(),
-                            &reqwest::header::HeaderMap::new(),
-                            &error.to_string(),
+                            auth.as_ref(),
                         );
 
                         if error_kind.penalizes_key() {
@@ -640,6 +643,7 @@ impl crate::Router {
                         }
                         if error_kind.penalizes_key() {
                             key_circuit_breaker.record_key_failure(error_kind, &error, true, provider_name, api_key);
+                        }
                         }
 
                         // A failure the provider owns (5xx, timeout, connection) must not
@@ -1156,6 +1160,8 @@ impl crate::Router {
                                 }
                                 // Partial content was already delivered: no
                                 // further failover, but record the failure.
+                                {
+                                let auth = crate::router::core::begin_deployment_attempt(&model_meta, &provider_name, &api_key, &error, false);
                                 record_stream_failure(
                                     &cb_registry, &keyhub, &model_meta, &route_learning,
                                     &disabled_models, &provider_cb_key, &key_cb_key,
@@ -1167,7 +1173,7 @@ impl crate::Router {
                                 // Trace the attempt itself. Success is never booked for a
                                 // body that died, so without this the failure left no record
                                 // in the per-attempt trace at all.
-                                crate::router::core::record_request_attempt(
+                                crate::router::core::record_request_attempt_with_auth(
                                     &model_meta,
                                     &request_id,
                                     attempt_index,
@@ -1180,7 +1186,9 @@ impl crate::Router {
                                     Some(&crate::error::sanitize_diagnostic(&error.to_string())),
                                     crate::router::core::attempt_ledger_cooldown_seconds(&error),
                                     attempt_index > 1,
+                                    auth.as_ref(),
                                 );
+                                }
                                 yield Err(error);
                                 return;
                             }
@@ -1370,12 +1378,14 @@ impl crate::Router {
                     Err(error) => {
                         in_flight_guard.mark_if_rejected(&error);
                         let status_code = error.http_status();
-                        crate::router::core::record_request_attempt(&self.model_meta, &request_id, dispatch_id,
-                            &provider_name, &upstream_model, api_key, false, error.category(),
-                            Some(status_code), Some(&crate::error::sanitize_diagnostic(&error.to_string())),
-                            crate::router::core::attempt_ledger_cooldown_seconds(&error), dispatch_id > 1);
-                        self.keyhub
-                            .report_gateway_error(&provider_name, api_key, &error);
+                        {
+                            let auth = crate::router::core::begin_deployment_attempt(&self.model_meta, &provider_name, api_key, &error, false);
+                            crate::router::core::record_request_attempt_with_auth(&self.model_meta, &request_id, dispatch_id,
+                                &provider_name, &upstream_model, api_key, false, error.category(),
+                                Some(status_code), Some(&crate::error::sanitize_diagnostic(&error.to_string())),
+                                crate::router::core::attempt_ledger_cooldown_seconds(&error), dispatch_id > 1, auth.as_ref());
+                            self.keyhub.report_gateway_error(&provider_name, api_key, &error);
+                        }
                         if let Some(ref meta) = self.model_meta {
                             meta.learn_from_failure(
                                 &provider_name,

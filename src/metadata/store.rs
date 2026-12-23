@@ -18,6 +18,15 @@ pub struct ModelMetaStore {
     telemetry: Option<mpsc::SyncSender<TelemetryMessage>>,
     telemetry_rejected: Arc<std::sync::atomic::AtomicU64>,
     routing_history: Arc<parking_lot::RwLock<Option<Arc<RoutingHistory>>>>,
+    routing_history_refresh: Arc<Mutex<()>>,
+    // Only failure observations with possible positive deployment cooldown and
+    // explicit key restore use this lock. Never acquired on success.
+    auth_transition: Arc<Mutex<()>>,
+    // Captured once when this DB opens, before the telemetry worker starts.
+    // Previous process markers cannot certify a recovery in this session.
+    auth_session_floor: i64,
+    // Sticky since startup. A missing telemetry event can hide a competing gate.
+    auth_recovery_tainted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Soft historical evidence, refreshed outside the request path.
@@ -27,9 +36,89 @@ pub(crate) struct RoutingHistory {
     pub(crate) deployments: std::collections::HashMap<(String,String,String), super::DeploymentStateRow>,
 }
 
+/// Exact typed ownership of an observed credential rejection. The guard spans
+/// the authority updates and the attempt enqueue, not an upstream request.
+pub(crate) struct AuthAttemptGuard<'a> {
+    store: &'a ModelMetaStore,
+    _guard: parking_lot::MutexGuard<'a, ()>,
+    provider: String,
+    key_id: String,
+    typed_auth: bool,
+}
+impl AuthAttemptGuard<'_> {
+    pub(super) fn orders(&self, store: &ModelMetaStore) -> bool {
+        Arc::ptr_eq(&self.store.auth_transition, &store.auth_transition)
+    }
+    pub(super) fn owns(&self, store: &ModelMetaStore, provider: &str, key_id: &str) -> bool {
+        self.typed_auth && self.orders(store)
+            && self.provider == provider && self.key_id == key_id
+    }
+}
+
+pub(crate) struct AuthRestoreGuard<'a> {
+    store: &'a ModelMetaStore,
+    _guard: parking_lot::MutexGuard<'a, ()>,
+}
+impl AuthRestoreGuard<'_> {
+    pub(crate) fn queue(&self, provider: &str, key_id: &str)
+        -> GatewayResult<tokio::sync::oneshot::Receiver<GatewayResult<usize>>> {
+        self.store.queue_auth_deployment_restore(provider, key_id)
+    }
+}
+
 impl ModelMetaStore {
+    pub(crate) fn begin_deployment_attempt(&self, provider: &str, api_key: &str,
+        error: &crate::error::GatewayError, possible_positive_cooldown: bool) -> Option<AuthAttemptGuard<'_>> {
+        // A 401 may mean provider/model entitlement, not credential rejection.
+        // The typed classifier is the same authority used by KeyHub/breakers.
+        let typed_auth = error.is_auth_failure() && matches!(error.http_status(), 401 | 403)
+            && !api_key.is_empty()
+            && crate::error_classifier::classify_error(error.http_status(),
+                &reqwest::header::HeaderMap::new(), &error.to_string())
+                == crate::error_classifier::ErrorKind::AuthenticationFailed;
+        if !typed_auth && !possible_positive_cooldown { return None; }
+        Some(AuthAttemptGuard { store: self, _guard: self.auth_transition.lock(),
+            provider: provider.to_owned(), key_id: crate::keyhub::key_fingerprint(api_key), typed_auth })
+    }
+
+    pub(super) fn auth_session_floor(&self) -> i64 { self.auth_session_floor }
+
+    /// For untyped/direct callers, serialize positive cooldown enqueue (and
+    /// any enqueue rejection) with the recovery control boundary as well.
+    pub(super) fn lock_positive_cooldown_order(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.auth_transition.lock()
+    }
+
+    /// The caller must hold this only across synchronous authority updates and
+    /// enqueuing the restore; never across await or a network call.
+    pub(crate) fn lock_auth_restore(&self) -> AuthRestoreGuard<'_> {
+        AuthRestoreGuard { store: self, _guard: self.auth_transition.lock() }
+    }
+
+    /// Ordered control record in the same FIFO as attempted auth failures.
+    /// Its receipt comes only after the independent transaction commits.
+    fn queue_auth_deployment_restore(&self, provider: &str, key_id: &str)
+        -> GatewayResult<tokio::sync::oneshot::Receiver<GatewayResult<usize>>> {
+        if self.auth_recovery_tainted.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(auth_evidence_lost());
+        }
+        let (ack, receipt) = tokio::sync::oneshot::channel();
+        if let Some(sender) = &self.telemetry {
+            sender.try_send(TelemetryMessage::RestoreAuth(provider.to_owned(), key_id.to_owned(), ack))
+                .map_err(|_| crate::error::GatewayError::StateError("Auth deployment restore queue unavailable".into()))?;
+        } else {
+            let result = restore_auth_transaction(&self.db, provider, key_id, self.auth_session_floor);
+            if result.is_err() { self.auth_recovery_tainted.store(true, std::sync::atomic::Ordering::SeqCst); }
+            let _ = ack.send(result);
+        }
+        Ok(receipt)
+    }
+
     /// Refresh the scoring snapshot. Keep the last good snapshot on read failure.
     pub fn refresh_routing_history(&self, days: i64) -> GatewayResult<()> {
+        // Serialize the entire read/publish with explicit restoration's refresh.
+        // A slow old snapshot may not overwrite a fresh post-restore snapshot.
+        let _publish = self.routing_history_refresh.lock();
         let cutoff = super::unix_timestamp().saturating_sub(days.clamp(1,30)*86400);
         let models = {
             let db = self.report_read_lock();
@@ -82,8 +171,19 @@ impl ModelMetaStore {
             telemetry: None,
             telemetry_rejected: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             routing_history: Arc::new(parking_lot::RwLock::new(None)),
+            routing_history_refresh: Arc::new(Mutex::new(())),
+            auth_transition: Arc::new(Mutex::new(())),
+            auth_session_floor: 0,
+            auth_recovery_tainted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         store.migrate()?;
+        // Main holds the process lock before opening the store. No writer
+        // worker exists yet. This is not a queue cutoff computed after an ACK.
+        let floor: i64 = {
+            let db = store.db.lock();
+            db.query_row("SELECT COALESCE(MAX(id),0) FROM request_attempts", [], |row| row.get(0))?
+        };
+        store.auth_session_floor = floor;
         if path != Path::new(":memory:") && !path.as_os_str().is_empty() {
             let open_reader = || -> GatewayResult<Arc<Mutex<Connection>>> {
                 let reader = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -102,8 +202,10 @@ impl ModelMetaStore {
         if self.telemetry.is_some() { return Ok(()); }
         let (sender, receiver) = mpsc::sync_channel(8192);
         let db = self.db.clone();
+        let floor = self.auth_session_floor;
+        let tainted = self.auth_recovery_tainted.clone();
         std::thread::Builder::new().name("harbor-telemetry".into())
-            .spawn(move || telemetry_worker(db, receiver))
+            .spawn(move || telemetry_worker(db, receiver, floor, tainted))
             .map_err(|e| crate::error::GatewayError::StateError(e.to_string()))?;
         self.telemetry = Some(sender);
         Ok(())
@@ -115,6 +217,8 @@ impl ModelMetaStore {
         if let Some(sender) = &self.telemetry {
             sender.try_send(TelemetryMessage::Write(Box::new(job)))
                 .map_err(|e| {
+                    // Sticky for this process, not reset by a normal Flush.
+                    self.auth_recovery_tainted.store(true, std::sync::atomic::Ordering::SeqCst);
                     let count = self.telemetry_rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     let reason = match e {
                         mpsc::TrySendError::Full(_) => "SQLite telemetry queue full",
@@ -126,11 +230,15 @@ impl ModelMetaStore {
                     crate::error::GatewayError::StateError(reason.into())
                 })
         } else {
-            let mut conn = self.request_write_lock()?;
-            let tx = conn.transaction()?;
-            job(&tx)?;
-            tx.commit()?;
-            Ok(())
+            let result = (|| -> GatewayResult<()> {
+                let mut conn = self.request_write_lock()?;
+                let tx = conn.transaction()?;
+                job(&tx)?;
+                tx.commit()?;
+                Ok(())
+            })();
+            if result.is_err() { self.auth_recovery_tainted.store(true, std::sync::atomic::Ordering::SeqCst); }
+            result
         }
     }
 
@@ -418,6 +526,17 @@ impl ModelMetaStore {
             db.execute("ALTER TABLE request_attempts ADD COLUMN observation_id TEXT", [])?;
         }
         db.execute_batch("CREATE INDEX IF NOT EXISTS idx_request_attempts_observation ON request_attempts(observation_id, id) WHERE observation_id IS NOT NULL;")?;
+        // Legacy combined max cooldowns have no reliable ownership. They stay
+        // NULL here and can never be cleared using an inferred last category.
+        let has_auth_generation: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('deployment_state') WHERE name = 'auth_only_generation')",
+            [], |row| row.get(0),
+        )?;
+        if !has_auth_generation {
+            db.execute("ALTER TABLE deployment_state ADD COLUMN auth_only_generation INTEGER", [])?;
+        }
+        db.execute_batch("CREATE INDEX IF NOT EXISTS idx_request_attempts_positive_deployment
+            ON request_attempts(provider,model_id,key_id,id) WHERE success=0 AND cooldown_seconds>0;")?;
         let _ = db.execute(
             "ALTER TABLE model_usage ADD COLUMN token_reported_requests INTEGER DEFAULT 0",
             [],
@@ -533,6 +652,36 @@ mod reader_isolation_tests {
     use super::*;
 
     #[test]
+    fn strict_pricing_read_does_not_treat_lock_contention_as_no_price() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelMetaStore::open(dir.path().join("meta.db")).unwrap();
+        {
+            let db = store.db.lock();
+            db.execute_batch("INSERT INTO model_meta
+                (provider,model_id,pricing_prompt,pricing_completion,first_seen_at,last_updated_at)
+                VALUES ('p','prompt-paid',0.01,0,1,1),('p','completion-paid',NULL,0.02,1,1),
+                       ('p','free',0,0,1,1),('p','unknown-price',NULL,NULL,1,1);").unwrap();
+        }
+        assert!(store.model_has_positive_price("p", "prompt-paid").unwrap());
+        assert!(store.model_has_positive_price("p", "completion-paid").unwrap());
+        assert!(!store.model_has_positive_price("p", "free").unwrap());
+        assert!(!store.model_has_positive_price("p", "unknown-price").unwrap());
+        assert!(!store.model_has_positive_price("p", "missing").unwrap());
+
+        let held = store.pricing_read_lock().unwrap();
+        assert!(store.try_get_model("p", "prompt-paid").unwrap().is_none());
+        assert!(store.model_has_positive_price("p", "prompt-paid").is_err());
+        assert!(store.model_has_positive_price("p", "free").is_err());
+        drop(held);
+
+        // The lock release restores strict pricing evidence, not the model's
+        // admission state. Legacy metadata callers retain their old contract.
+        assert!(store.try_get_model("p", "prompt-paid").unwrap().is_some());
+        assert!(store.model_has_positive_price("p", "prompt-paid").unwrap());
+        assert!(!store.model_has_positive_price("p", "free").unwrap());
+    }
+
+    #[test]
     fn report_and_pricing_reads_do_not_hold_telemetry_writer() {
         let dir = tempfile::tempdir().unwrap();
         let store = ModelMetaStore::open(dir.path().join("meta.db")).unwrap();
@@ -555,19 +704,38 @@ type TelemetryJob = Box<dyn FnOnce(&Connection) -> GatewayResult<()> + Send>;
 enum TelemetryMessage {
     Write(TelemetryJob),
     Flush(mpsc::Sender<GatewayResult<()>>),
+    RestoreAuth(String, String, tokio::sync::oneshot::Sender<GatewayResult<usize>>),
 }
 
-fn telemetry_worker(db: Arc<Mutex<Connection>>, receiver: mpsc::Receiver<TelemetryMessage>) {
+fn auth_evidence_lost() -> crate::error::GatewayError {
+    crate::error::GatewayError::StateError("Auth deployment recovery unavailable: telemetry evidence lost in this session".into())
+}
+
+fn restore_auth_transaction(db: &Mutex<Connection>, provider: &str, key_id: &str, session_floor: i64) -> GatewayResult<usize> {
+    let mut conn = db.try_lock_for(Duration::from_millis(250))
+        .ok_or_else(|| crate::error::GatewayError::StateError("Auth deployment restore DB lock busy".into()))?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let rows = super::sync_attempts::clear_owned_auth_cooldowns(&tx, provider, key_id, session_floor)?;
+    tx.commit()?;
+    Ok(rows)
+}
+
+fn telemetry_worker(db: Arc<Mutex<Connection>>, receiver: mpsc::Receiver<TelemetryMessage>,
+    session_floor: i64, tainted: Arc<std::sync::atomic::AtomicBool>) {
     let mut failed = false;
     while let Ok(first) = receiver.recv() {
         let mut jobs = Vec::with_capacity(128);
         let mut barrier = None;
+        let mut auth_restore = None;
         let deadline = Instant::now() + Duration::from_millis(200);
         let mut next = Some(first);
         while let Some(message) = next.take() {
             match message {
                 TelemetryMessage::Write(job) => jobs.push(job),
                 TelemetryMessage::Flush(ack) => { barrier = Some(ack); break; }
+                TelemetryMessage::RestoreAuth(provider, key_id, ack) => {
+                    auth_restore = Some((provider, key_id, ack)); break;
+                }
             }
             if jobs.len() >= 128 { break; }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -591,6 +759,7 @@ fn telemetry_worker(db: Arc<Mutex<Connection>>, receiver: mpsc::Receiver<Telemet
                         Ok(()) => tx.execute_batch("RELEASE telemetry_event")?,
                         Err(error) => {
                             failed = true;
+                            tainted.store(true, std::sync::atomic::Ordering::SeqCst);
                             tracing::warn!(%error, stage = "sqlite_write_failed", "Telemetry event rolled back");
                             tx.execute_batch("ROLLBACK TO telemetry_event; RELEASE telemetry_event")?;
                         }
@@ -614,10 +783,24 @@ fn telemetry_worker(db: Arc<Mutex<Connection>>, receiver: mpsc::Receiver<Telemet
             };
             if let Err(error) = result {
                 failed = true;
+                tainted.store(true, std::sync::atomic::Ordering::SeqCst);
                 tracing::warn!(%error, count, phase, begin_retries, stage = "sqlite_write_failed", "Telemetry batch failed; no automatic replay after execution");
             } else if begin_retries > 0 {
                 tracing::debug!(count, begin_retries, stage="sqlite_write_recovered", "Telemetry batch recovered before execution");
             }
+        }
+        if let Some((provider, key_id, ack)) = auth_restore {
+            // Check sticky uncertainty only AFTER the preceding batch finishes.
+            // A dropped positive observation cannot certify absence of a later
+            // competing gate. Subsequent accepted jobs are still outside this
+            // ordered restore; ordinary Flush must not erase the sticky proof.
+            let result = if tainted.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(auth_evidence_lost())
+            } else {
+                restore_auth_transaction(&db, &provider, &key_id, session_floor)
+            };
+            if result.is_err() { tainted.store(true, std::sync::atomic::Ordering::SeqCst); }
+            let _ = ack.send(result);
         }
         if let Some(ack) = barrier {
             let result = if failed {
@@ -661,6 +844,130 @@ mod telemetry_batch_tests {
         store.record_task_usage("p","m",None,"coding",true,1,None,None).unwrap();
         assert!(store.record_task_usage("p","m",None,"coding",true,1,None,None).is_err());
         assert_eq!(store.telemetry_rejected_count(),1);
+    }
+
+    fn seed_auth_gate(store: &ModelMetaStore) {
+        let guard=store.begin_deployment_attempt("p","fixture",&crate::error::GatewayError::AuthFailed,true).unwrap();
+        store.record_request_attempt_owned("auth",1,"p","m",&crate::keyhub::key_fingerprint("fixture"),
+            false,"auth_failed",Some(401),None,Some(86400),false,Some(&guard)).unwrap();
+    }
+
+    fn gate_still_present(store: &ModelMetaStore) {
+        let state=store.get_deployment_states().unwrap().into_iter()
+            .find(|row| row.provider=="p" && row.model_id=="m" && row.key_id==crate::keyhub::key_fingerprint("fixture")).unwrap();
+        assert!(state.cooldown_until.is_some_and(|t| t>super::super::unix_timestamp()));
+    }
+
+    #[test]
+    fn classifier_auth_ownership_does_not_claim_entitlement_quota_region_or_waf() {
+        let store=ModelMetaStore::open(":memory:").unwrap();
+        let key=crate::keyhub::key_fingerprint("fixture");
+        for (model,status,message,owned) in [
+            ("auth401",401,"Invalid API key",true),
+            ("auth403",403,"Invalid API key",true),
+            ("entitlement401",401,"model is not enabled for my account",false),
+            ("quota403",403,"Your account balance is insufficient",false),
+            ("region403",403,"This model is not available in your region.",false),
+            ("waf403",403,"Access denied | Cloudflare Error code: 1009",false),
+        ] {
+            let error=crate::error::GatewayError::http_error(status,message,None);
+            let guard=store.begin_deployment_attempt("p","fixture",&error,true).unwrap();
+            assert_eq!(guard.owns(&store,"p",&key),owned,"{model}");
+            store.record_request_attempt_owned("test",1,"p",model,&key,false,error.category(),
+                Some(status),None,Some(600),false,Some(&guard)).unwrap();
+        }
+        let guard=store.lock_auth_restore();
+        assert_eq!(guard.queue("p",&key).unwrap().blocking_recv().unwrap().unwrap(),2);
+        for state in store.get_deployment_states().unwrap() {
+            assert_eq!(state.cooldown_until.is_none(),matches!(state.model_id.as_str(),"auth401"|"auth403"),"{}",state.model_id);
+        }
+    }
+
+    #[test]
+    fn rejected_positive_attempt_orders_before_restore_and_taints_session() {
+        let mut store=ModelMetaStore::open(":memory:").unwrap();
+        seed_auth_gate(&store);
+        let (sender,_receiver)=mpsc::sync_channel(1);
+        store.telemetry=Some(sender);
+        store.record_rtk_totals(1,1,10,2,1).unwrap(); // queue is full
+        let writer=store.clone();
+        let (entered,entered_rx)=mpsc::channel();
+        let (release,release_rx)=mpsc::channel();
+        let failure=std::thread::spawn(move || {
+            let err=crate::error::GatewayError::http_error(429,"shared provider pool",Some(90));
+            let guard=writer.begin_deployment_attempt("p","fixture",&err,true).unwrap();
+            entered.send(()).unwrap();
+            release_rx.recv().unwrap();
+            assert!(writer.record_request_attempt_owned("quota",1,"p","m",&crate::keyhub::key_fingerprint("fixture"),
+                false,"rate_limited",Some(429),None,Some(90),false,Some(&guard)).is_err());
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let restorer=store.clone();
+        let (done,done_rx)=mpsc::channel();
+        let task=std::thread::spawn(move || {
+            let guard=restorer.lock_auth_restore();
+            done.send(guard.queue("p",&crate::keyhub::key_fingerprint("fixture")).is_err()).unwrap();
+        });
+        assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        release.send(()).unwrap();
+        failure.join().unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        task.join().unwrap();
+        assert_eq!(store.telemetry_rejected_count(),1);
+        store.telemetry=None;
+        gate_still_present(&store);
+        assert!(store.lock_auth_restore().queue("p",&crate::keyhub::key_fingerprint("fixture")).is_err());
+        // Normal success accounting is still available.
+        store.record_request_attempt("ok",1,"p","good","other",true,"success",Some(200),None,None,false).unwrap();
+    }
+
+    #[test]
+    fn failed_prior_worker_event_blocks_queued_restore_after_normal_flush() {
+        let mut store=ModelMetaStore::open(":memory:").unwrap();
+        seed_auth_gate(&store);
+        store.enable_telemetry_batching().unwrap();
+        let held=store.db.lock();
+        store.write_telemetry(|db| {
+            db.execute_batch("INSERT INTO nonexistent_table VALUES (1)")?;
+            Ok(())
+        }).unwrap();
+        // Worker cannot commit/reject the earlier job until held DB lock drops.
+        let receipt=store.lock_auth_restore().queue("p",&crate::keyhub::key_fingerprint("fixture")).unwrap();
+        drop(held);
+        assert!(receipt.blocking_recv().unwrap().is_err());
+        assert!(store.flush_telemetry().is_err());
+        store.flush_telemetry().unwrap(); // ordinary local error latch reset
+        gate_still_present(&store);
+        assert!(store.lock_auth_restore().queue("p",&crate::keyhub::key_fingerprint("fixture")).is_err());
+        store.record_rtk_totals(1,1,10,2,1).unwrap();
+        store.flush_telemetry().unwrap();
+        assert_eq!(store.rtk_totals_json().unwrap()["requests"],1);
+    }
+
+    #[test]
+    fn failed_prior_batch_commit_blocks_auth_restore() {
+        let mut store=ModelMetaStore::open(":memory:").unwrap();
+        seed_auth_gate(&store);
+        {
+            let db=store.db.lock();
+            db.execute_batch("PRAGMA foreign_keys=ON;
+                CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY);
+                CREATE TABLE fixture_child(id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);").unwrap();
+        }
+        store.enable_telemetry_batching().unwrap();
+        let held=store.db.lock();
+        store.write_telemetry(|db| {
+            db.execute("INSERT INTO fixture_child VALUES (123)", [])?;
+            Ok(())
+        }).unwrap();
+        // Individual savepoint succeeds; transaction COMMIT must fail.
+        let receipt=store.lock_auth_restore().queue("p",&crate::keyhub::key_fingerprint("fixture")).unwrap();
+        drop(held);
+        assert!(receipt.blocking_recv().unwrap().is_err());
+        assert!(store.flush_telemetry().is_err());
+        store.flush_telemetry().unwrap();
+        gate_still_present(&store);
+        assert!(store.lock_auth_restore().queue("p",&crate::keyhub::key_fingerprint("fixture")).is_err());
     }
 
     #[test]

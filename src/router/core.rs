@@ -287,6 +287,18 @@ pub fn record_usage_failure(
     }
 }
 
+/// Serialize actual failures that may create a positive deployment cooldown
+/// with explicit restore before either live authority mutation or ledger write.
+pub(crate) fn begin_deployment_attempt<'a>(
+    model_meta: &'a Option<ModelMetaStore>, provider: &str, api_key: &str, error: &GatewayError,
+    force_order: bool,
+) -> Option<crate::metadata::store::AuthAttemptGuard<'a>> {
+    let meta = model_meta.as_ref()?;
+    let positive = force_order
+        || attempt_ledger_cooldown_seconds(error).is_some_and(|seconds| seconds>0);
+    meta.begin_deployment_attempt(provider, api_key, error, positive)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_request_attempt(
     model_meta: &Option<ModelMetaStore>,
@@ -302,6 +314,26 @@ pub(crate) fn record_request_attempt(
     cooldown_seconds: Option<i64>,
     fallback: bool,
 ) {
+    record_request_attempt_with_auth(model_meta, request_id, attempt_index, provider, model, api_key,
+        success, error_category, http_status, error_message, cooldown_seconds, fallback, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_request_attempt_with_auth(
+    model_meta: &Option<ModelMetaStore>,
+    request_id: &str,
+    attempt_index: i64,
+    provider: &str,
+    model: &str,
+    api_key: &str,
+    success: bool,
+    error_category: &str,
+    http_status: Option<u16>,
+    error_message: Option<&str>,
+    cooldown_seconds: Option<i64>,
+    fallback: bool,
+    auth: Option<&crate::metadata::store::AuthAttemptGuard<'_>>,
+) {
     // Keep the diagnostic event even when the optional SQLite store is down.
     tracing::info!(
         request_id, attempt_index, provider, model,
@@ -313,7 +345,7 @@ pub(crate) fn record_request_attempt(
     let Some(meta) = model_meta else {
         return;
     };
-    if let Err(error) = meta.record_request_attempt(
+    if let Err(error) = meta.record_request_attempt_owned(
         request_id,
         attempt_index,
         provider,
@@ -325,6 +357,7 @@ pub(crate) fn record_request_attempt(
         error_message,
         cooldown_seconds,
         fallback,
+        auth,
     ) {
         tracing::warn!(
             request_id,

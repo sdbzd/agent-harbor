@@ -78,6 +78,13 @@ pub(super) fn select_model_candidates_with_profile(
         let mut known = inventory.iter().filter(|(provider, model)|
             provider_allowed(provider, &constraints) && model == requested).peekable();
         if known.peek().is_none() {
+            // A credential rejected by upstream still has known exact model
+            // inventory. Do not turn temporary unavailability (manual Key
+            // recovery) into model deletion. This is only error classification;
+            // candidate collection and the effective model catalog are unchanged.
+            if has_released_auth_disabled_model(state, requested, &constraints) {
+                return Err(GatewayError::AllProvidersFailed);
+            }
             return Err(GatewayError::ModelNotFound(request.model.clone()));
         }
         let gates = state.provider_gates.read();
@@ -92,6 +99,41 @@ pub(super) fn select_model_candidates_with_profile(
     }
 
     Ok(selections)
+}
+
+/// Diagnose an exact released free model that has only auth-disabled
+/// credential evidence. Do not reveal policy-excluded or unconfirmed models.
+fn has_released_auth_disabled_model(state: &AppState, requested: &str, constraints: &RouteConstraints) -> bool {
+    let providers = state.keyhub.auth_disabled_free_model_providers(requested);
+    if providers.is_empty() { return false; }
+    let config = state.config.load();
+    let gates = state.provider_gates.read().clone();
+    let allowlist = crate::model_allowlist::allowlist();
+    providers.into_iter().any(|provider| {
+        if !provider_allowed(&provider, constraints)
+            || !constraints.group_allows_model(&provider, requested)
+            || crate::provider_blocked_by_disabled_group(state, &provider)
+            || crate::model_blocked_by_disabled_group(state, requested)
+            || !gate_permits(&gates, &provider, requested)
+            || !crate::router::core::model_confirmed_free(&config.routing, &provider, requested)
+            || (allowlist.is_enabled() && !allowlist.permits_on(requested, &provider)) {
+            return false;
+        }
+        let Some(pcfg) = config.providers.get(&provider).filter(|p| p.enabled) else {
+            return false;
+        };
+        if crate::providers::openai_compatible::is_openrouter(&provider, &pcfg.base_url)
+            && !crate::providers::openai_compatible::is_openrouter_free_model(requested) {
+            return false;
+        }
+        // Unlike try_get_model, this bounded pricing reader distinguishes a
+        // missing row from a busy lock or failed query. Never disclose model
+        // knowledge if a present metadata store cannot establish the price.
+        match state.model_meta.as_ref() {
+            Some(store) => matches!(store.model_has_positive_price(&provider, requested), Ok(false)),
+            None => true,
+        }
+    })
 }
 
 /// Log virtual Auto plans, not secrets or request inputs. Counts are
