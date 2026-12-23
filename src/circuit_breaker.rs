@@ -88,6 +88,13 @@ impl Default for CircuitBreakerConfig {
     }
 }
 
+/// An authentication-only breaker has evidence for one exact credential.
+#[derive(Debug, PartialEq, Eq)]
+struct AuthBreakerOwner {
+    provider: String,
+    key_id: String,
+}
+
 /// Circuit breaker for a single provider/key/model combination.
 pub struct CircuitBreaker {
     state: Arc<parking_lot::RwLock<CircuitState>>,
@@ -99,6 +106,9 @@ pub struct CircuitBreaker {
     /// failure do not share one hard-coded window. 0 = derive from
     /// `last_failure_time + config.timeout_seconds`.
     open_until: AtomicU64,
+    /// Present only if the active gate is solely credential-auth evidence.
+    /// Read/write under the state lock; never infer the owner from a name.
+    auth_open_owner: parking_lot::Mutex<Option<AuthBreakerOwner>>,
     half_open_requests: AtomicU32,
     probe_epoch: AtomicU64,
     /// ⑧ 最近一次放行半开探测的时刻（Unix 秒）：活锁自救的窗口基准
@@ -173,6 +183,7 @@ impl CircuitBreaker {
             success_count: AtomicU32::new(0),
             last_failure_time: AtomicU64::new(0),
             open_until: AtomicU64::new(0),
+            auth_open_owner: parking_lot::Mutex::new(None),
             half_open_requests: AtomicU32::new(0),
             probe_epoch: AtomicU64::new(0),
             last_probe_at: AtomicU64::new(0),
@@ -282,6 +293,7 @@ impl CircuitBreaker {
                 let successes = self.success_count.fetch_add(1, Ordering::Relaxed) + 1;
                 if successes >= self.config.success_threshold {
                     *state = CircuitState::Closed;
+                    *self.auth_open_owner.lock() = None;
                     self.failure_count.store(0, Ordering::Relaxed);
                     self.half_open_requests.store(0, Ordering::Relaxed);
                     self.probe_epoch.fetch_add(1, Ordering::Relaxed);
@@ -301,12 +313,42 @@ impl CircuitBreaker {
         self.record_failure_with_retry_after(kind, None);
     }
 
+    /// Use the same explicit upstream recovery time as KeyHub for key-local
+    /// throttling. Do not let a text-derived retry hint shorten this breaker,
+    /// or override the local terminal auth/quota policies.
+    pub(crate) fn record_key_failure(&self, kind: ErrorKind, error: &crate::error::GatewayError, honor_retry_after: bool,
+        provider: &str, api_key: &str,
+    ) {
+        let delay = match error {
+            crate::error::GatewayError::HttpError {
+                status: 429, retry_after_seconds: Some(delay), ..
+            } if kind == ErrorKind::RateLimitTransient && honor_retry_after
+                && *delay > 0 && error.is_key_attributable_failure() => Some(*delay),
+            _ => None,
+        };
+        let auth_owner = if kind == ErrorKind::AuthenticationFailed && error.is_auth_failure() {
+            Some(AuthBreakerOwner {
+                provider: provider.to_owned(),
+                key_id: crate::keyhub::key_fingerprint(api_key),
+            })
+        } else { None };
+        self.record_failure_inner(kind, delay, auth_owner);
+    }
+
     pub(crate) fn record_failure_with_retry_after(&self, kind: ErrorKind, retry_after: Option<u64>) {
+        self.record_failure_inner(kind, retry_after, None);
+    }
+
+    fn record_failure_inner(&self, kind: ErrorKind, retry_after: Option<u64>, auth_owner: Option<AuthBreakerOwner>) {
         // A confirmed shared-capacity delay is the provider's requested wait,
         // not an estimate of key quota. Do not cap it at the local 300s ceiling.
         let explicit_shared_delay = if kind == ErrorKind::UpstreamSharedRateLimit {
             retry_after.filter(|seconds| *seconds > 0)
         } else { None };
+        let explicit_key_delay = if kind == ErrorKind::RateLimitTransient {
+            retry_after.filter(|seconds| *seconds > 0)
+        } else { None };
+        let explicit_delay = explicit_shared_delay.or(explicit_key_delay);
         if kind.failure_scope() == FailureScope::None {
             tracing::debug!(
                 circuit = %self.name,
@@ -344,7 +386,7 @@ impl CircuitBreaker {
             cooldown
         };
 
-        let cooldown = explicit_shared_delay.unwrap_or(cooldown);
+        let cooldown = explicit_delay.unwrap_or(cooldown);
         let mut state = self.state.write();
         self.probe_epoch.fetch_add(1, Ordering::Relaxed);
         let failures = self.failure_count.fetch_add(1, Ordering::Relaxed) + 1;
@@ -354,19 +396,30 @@ impl CircuitBreaker {
         match *state {
             CircuitState::Closed if failures >= failure_threshold || explicit_shared_delay.is_some() => {
                 *state = CircuitState::Open;
+                *self.auth_open_owner.lock() = auth_owner;
                 self.open_until.store(next, Ordering::Relaxed);
                 tracing::warn!(circuit = %self.name, error_kind = ?kind, failures,
-                    cooldown_seconds = cooldown, cooldown_source = if explicit_shared_delay.is_some() { "upstream_retry_after" } else { "local_policy" },
+                    cooldown_seconds = cooldown, cooldown_source = if explicit_delay.is_some() { "upstream_retry_after" } else { "local_policy" },
                     "Circuit breaker opened");
             }
             CircuitState::HalfOpen => {
                 *state = CircuitState::Open;
+                *self.auth_open_owner.lock() = auth_owner;
                 self.open_until.store(next, Ordering::Relaxed);
                 tracing::warn!(circuit = %self.name, error_kind = ?kind, cooldown_seconds = cooldown,
                     "Circuit breaker reopened from half-open");
             }
-            CircuitState::Open if explicit_shared_delay.is_some() => {
+            // A short explicit throttling window must not discard a later
+            // terminal credential/quota failure already in flight.
+            CircuitState::Open if explicit_delay.is_some()
+                || matches!(kind, ErrorKind::QuotaExhausted | ErrorKind::AuthenticationFailed) => {
                 self.open_until.fetch_max(next, Ordering::Relaxed);
+                // An existing non-auth gate (or a different owner) must not
+                // become eligible for an authentication-only manual restore.
+                let mut owner = self.auth_open_owner.lock();
+                if owner.as_ref() != auth_owner.as_ref() {
+                    *owner = None;
+                }
             }
             _ => {}
         }
@@ -380,13 +433,37 @@ impl CircuitBreaker {
     /// Manually reset the circuit breaker (admin action).
     pub fn reset(&self) {
         let mut state = self.state.write();
+        self.reset_locked(&mut state);
+        tracing::info!(circuit = %self.name, "Circuit breaker manually reset");
+    }
+
+    fn reset_locked(&self, state: &mut CircuitState) {
         *state = CircuitState::Closed;
+        *self.auth_open_owner.lock() = None;
         self.probe_epoch.fetch_add(1, Ordering::Relaxed);
         self.failure_count.store(0, Ordering::Relaxed);
         self.success_count.store(0, Ordering::Relaxed);
         self.half_open_requests.store(0, Ordering::Relaxed);
         self.open_until.store(0, Ordering::Relaxed);
-        tracing::info!(circuit = %self.name, "Circuit breaker manually reset");
+    }
+
+    fn auth_restore_generation(&self, owner: &AuthBreakerOwner) -> Option<u64> {
+        let state = self.state.read();
+        if *state == CircuitState::Open && self.auth_open_owner.lock().as_ref() == Some(owner) {
+            Some(self.probe_epoch.load(Ordering::Relaxed))
+        } else { None }
+    }
+
+    fn restore_auth_if_current(&self, owner: &AuthBreakerOwner, generation: u64) -> bool {
+        let mut state = self.state.write();
+        if *state != CircuitState::Open || self.probe_epoch.load(Ordering::Relaxed) != generation {
+            return false;
+        }
+        let same_owner = self.auth_open_owner.lock().as_ref() == Some(owner);
+        if !same_owner { return false; }
+        self.reset_locked(&mut state);
+        tracing::info!(circuit = %self.name, "Explicit Key restore cleared matching authentication-only circuit");
+        true
     }
 
     /// Restore persisted state (hot restart recovery).
@@ -422,12 +499,27 @@ impl CircuitBreaker {
     pub fn force_open(&self) {
         let mut state = self.state.write();
         *state = CircuitState::Open;
+        *self.auth_open_owner.lock() = None;
         self.probe_epoch.fetch_add(1, Ordering::Relaxed);
         let now = chrono::Utc::now().timestamp() as u64;
         self.last_failure_time.store(now, Ordering::Relaxed);
         self.open_until
             .store(now.saturating_add(self.config.timeout_seconds), Ordering::Relaxed);
         tracing::warn!(circuit = %self.name, "Circuit breaker force opened");
+    }
+}
+
+/// Capture before restoring KeyHub. A late failure/force-open changes the
+/// generation, so completion cannot erase an independently newer gate.
+pub(crate) struct KeyAuthRestore {
+    owner: AuthBreakerOwner,
+    breakers: Vec<(Arc<CircuitBreaker>, u64)>,
+}
+impl KeyAuthRestore {
+    pub(crate) fn complete(self) -> usize {
+        let Self { owner, breakers } = self;
+        breakers.into_iter().filter(|(cb, generation)|
+            cb.restore_auth_if_current(&owner, *generation)).count()
     }
 }
 
@@ -515,6 +607,17 @@ impl CircuitBreakerRegistry {
     /// Remove a circuit breaker (e.g., when key is removed).
     pub fn remove(&self, key: &str) {
         self.breakers.remove(key);
+    }
+
+    /// Only an explicit operator Key restore obtains this snapshot. No
+    /// provider/model or quota breaker is selected, even with a similar name.
+    pub(crate) fn begin_key_auth_restore(&self, provider: &str, key_id: &str) -> KeyAuthRestore {
+        let owner = AuthBreakerOwner { provider: provider.to_owned(), key_id: key_id.to_owned() };
+        let breakers = self.breakers.iter().filter_map(|entry| {
+            let cb = entry.value();
+            cb.auth_restore_generation(&owner).map(|generation| (cb.clone(), generation))
+        }).collect();
+        KeyAuthRestore { owner, breakers }
     }
 
     /// Get all circuit breakers for admin UI.
@@ -816,6 +919,146 @@ mod outcome_epoch_tests {
         older.success();
         assert_eq!(cb.failure_count(), count);
     }
+    #[test]
+    fn explicit_key_retry_delay_matches_keyhub_without_shortening_other_gates() {
+        use crate::error::GatewayError;
+        let short = GatewayError::http_error(429, "key request rate limit reached", Some(5));
+        let long = GatewayError::http_error(429, "key request rate limit reached", Some(60));
+        let key = Arc::new(CircuitBreaker::new("mock::model::key-a", CircuitBreakerConfig::default()));
+        key.record_key_failure(ErrorKind::RateLimitTransient, &short, true, "mock", "fake-key");
+        assert_eq!(key.state(), CircuitState::Closed); // unchanged failure threshold
+        key.record_key_failure(ErrorKind::RateLimitTransient, &short, true, "mock", "fake-key");
+        assert_eq!(key.state(), CircuitState::Open);
+        assert!((4..=5).contains(&key.cooldown_remaining_secs()));
+        assert!(key.acquire().is_none());
+        // A later shorter Retry-After must not shorten an already open gate.
+        key.record_key_failure(ErrorKind::RateLimitTransient, &long, true, "mock", "fake-key");
+        let long_deadline = key.open_deadline();
+        key.record_key_failure(ErrorKind::RateLimitTransient, &short, true, "mock", "fake-key");
+        assert_eq!(key.open_deadline(), long_deadline);
+        assert!(key.cooldown_remaining_secs() >= 59);
+        key.open_until.store(chrono::Utc::now().timestamp() as u64, Ordering::Relaxed);
+        assert!(key.acquire().is_some());
+
+        // Body-derived, zero or disabled Retry-After retain the existing
+        // per-kind local cooldown. A body text that says "retry in 1s" is
+        // not the structured response header used to shorten the breaker.
+        for (error, honor) in [
+            (GatewayError::http_error(429, "retry in 1 second", None), true),
+            (GatewayError::http_error(429, "rate limited", Some(0)), true),
+            (GatewayError::http_error(429, "rate limited", Some(1)), false),
+        ] {
+            let cb = CircuitBreaker::new("key-local-fallback", CircuitBreakerConfig::default());
+            cb.record_key_failure(ErrorKind::RateLimitTransient, &error, honor, "mock", "fake-key");
+            cb.record_key_failure(ErrorKind::RateLimitTransient, &error, honor, "mock", "fake-key");
+            assert!((19..=20).contains(&cb.cooldown_remaining_secs()));
+        }
+        for (kind, status, body, min) in [
+            (ErrorKind::QuotaExhausted, 429, "insufficient balance", 3599),
+            (ErrorKind::AuthenticationFailed, 401, "invalid key", 86399),
+        ] {
+            let cb = CircuitBreaker::new("key-terminal", CircuitBreakerConfig::default());
+            let terminal = GatewayError::http_error(status, body, Some(1));
+            cb.record_key_failure(kind, &terminal, true, "mock", "fake-key");
+            assert!(cb.cooldown_remaining_secs() >= min);
+            // A late terminal response while a short throttle is already
+            // open must still establish its stronger deadline. A subsequent
+            // short upstream delay cannot reduce that deadline.
+            let late = CircuitBreaker::new("key-late-terminal", CircuitBreakerConfig::default());
+            late.record_key_failure(ErrorKind::RateLimitTransient, &short, true, "mock", "fake-key");
+            late.record_key_failure(ErrorKind::RateLimitTransient, &short, true, "mock", "fake-key");
+            late.record_key_failure(kind, &terminal, true, "mock", "fake-key");
+            assert!(late.cooldown_remaining_secs() >= min);
+            let terminal_deadline = late.open_deadline();
+            late.record_key_failure(ErrorKind::RateLimitTransient, &short, true, "mock", "fake-key");
+            assert_eq!(late.open_deadline(), terminal_deadline);
+        }
+    }
+    #[test]
+    fn explicit_restore_only_clears_same_auth_owner_and_generation() {
+        use crate::error::GatewayError;
+        let auth = GatewayError::http_error(401, "invalid api key", None);
+        let quota = GatewayError::http_error(429, "insufficient balance", Some(1));
+        let shared = GatewayError::http_error(429, "upstream_provider_shared_pool", Some(90));
+        let owner = AuthBreakerOwner {
+            provider: "mock".into(), key_id: crate::keyhub::key_fingerprint("fake-a"),
+        };
+        let wrong_owner = AuthBreakerOwner {
+            provider: "mock::other".into(), key_id: owner.key_id.clone(),
+        };
+        let cb = CircuitBreaker::new("opaque", CircuitBreakerConfig::default());
+        cb.record_key_failure(ErrorKind::AuthenticationFailed, &auth, true, "mock", "fake-a");
+        let generation = cb.auth_restore_generation(&owner).unwrap();
+        assert!(cb.cooldown_remaining_secs() >= 86399);
+        assert!(!cb.restore_auth_if_current(&wrong_owner, generation));
+        assert!(!cb.restore_auth_if_current(&owner, generation.wrapping_add(1)));
+        assert!(cb.restore_auth_if_current(&owner, generation));
+        assert_eq!(cb.state(), CircuitState::Closed);
+        assert!(cb.auth_restore_generation(&owner).is_none());
+
+        cb.record_key_failure(ErrorKind::AuthenticationFailed, &auth, true, "mock", "fake-a");
+        let old = cb.auth_restore_generation(&owner).unwrap();
+        cb.record_key_failure(ErrorKind::AuthenticationFailed, &auth, true, "mock", "fake-a");
+        assert!(!cb.restore_auth_if_current(&owner, old)); // later auth
+        let old = cb.auth_restore_generation(&owner).unwrap();
+        cb.record_key_failure(ErrorKind::QuotaExhausted, &quota, true, "mock", "fake-a");
+        assert!(!cb.restore_auth_if_current(&owner, old)); // later quota
+        assert!(cb.auth_restore_generation(&owner).is_none());
+
+        cb.reset();
+        cb.record_key_failure(ErrorKind::QuotaExhausted, &quota, true, "mock", "fake-a");
+        cb.record_key_failure(ErrorKind::AuthenticationFailed, &auth, true, "mock", "fake-a");
+        assert!(cb.auth_restore_generation(&owner).is_none()); // earlier quota
+
+        cb.reset();
+        cb.record_key_failure(ErrorKind::AuthenticationFailed, &auth, true, "mock", "fake-a");
+        let old = cb.auth_restore_generation(&owner).unwrap();
+        cb.force_open();
+        assert!(!cb.restore_auth_if_current(&owner, old));
+        assert!(cb.auth_restore_generation(&owner).is_none());
+
+        cb.reset();
+        cb.record_failure_with_retry_after(ErrorKind::UpstreamSharedRateLimit, shared.retry_after_seconds());
+        assert!(cb.auth_restore_generation(&owner).is_none());
+        assert!(cb.cooldown_remaining_secs() >= 89);
+    }
+
+    #[test]
+    fn registry_restore_uses_recorded_exact_credential_and_preserves_other_breakers() {
+        use crate::error::GatewayError;
+        let reg = CircuitBreakerRegistry::default();
+        let auth = GatewayError::http_error(401, "invalid api key", None);
+        let quota = GatewayError::http_error(429, "insufficient balance", None);
+        let id = crate::keyhub::key_fingerprint("fake-a");
+        let open_auth = |name: &str, provider: &str, key: &str| {
+            let cb = reg.get_or_create(name);
+            cb.record_key_failure(ErrorKind::AuthenticationFailed, &auth, true, provider, key);
+            cb
+        };
+        let a = open_auth("mock::aliased::model::key", "mock", "fake-a");
+        let a2 = open_auth("mock::other-model::key", "mock", "fake-a");
+        let sibling = open_auth("mock::sibling::key", "mock", "fake-b");
+        let other_provider = open_auth("mock::other::model::key", "mock::other", "fake-a");
+        let later = open_auth("mock::later::key", "mock", "fake-a");
+        let forced_later = open_auth("mock::force::key", "mock", "fake-a");
+        let quota_cb = reg.get_or_create("mock::quota::key");
+        quota_cb.record_key_failure(ErrorKind::QuotaExhausted, &quota, true, "mock", "fake-a");
+        let provider_cb = reg.get_or_create("mock::model");
+        provider_cb.record_failure_with_retry_after(ErrorKind::UpstreamSharedRateLimit, Some(90));
+        let ticket = reg.begin_key_auth_restore("mock", &id);
+        later.record_key_failure(ErrorKind::AuthenticationFailed, &auth, true, "mock", "fake-a");
+        forced_later.force_open();
+        let after_capture = open_auth("mock::new::key", "mock", "fake-a");
+        assert_eq!(ticket.complete(), 2);
+        for cb in [&a, &a2] {
+            assert_eq!(cb.state(), CircuitState::Closed);
+            assert!(cb.peek().0);
+        }
+        for cb in [&sibling, &other_provider, &later, &forced_later, &quota_cb, &provider_cb, &after_capture] {
+            assert_eq!(cb.state(), CircuitState::Open);
+        }
+    }
+
     #[test]
     fn shared_capacity_uses_explicit_retry_delay() {
         let cb = CircuitBreaker::new("capacity", CircuitBreakerConfig::default());

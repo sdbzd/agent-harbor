@@ -410,6 +410,14 @@ impl ModelMetaStore {
                 ON deployment_state(cooldown_until);
             ",
         )?;
+        let has_observation_id: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('request_attempts') WHERE name = 'observation_id')",
+            [], |row| row.get(0),
+        )?;
+        if !has_observation_id {
+            db.execute("ALTER TABLE request_attempts ADD COLUMN observation_id TEXT", [])?;
+        }
+        db.execute_batch("CREATE INDEX IF NOT EXISTS idx_request_attempts_observation ON request_attempts(observation_id, id) WHERE observation_id IS NOT NULL;")?;
         let _ = db.execute(
             "ALTER TABLE model_usage ADD COLUMN token_reported_requests INTEGER DEFAULT 0",
             [],
@@ -447,10 +455,14 @@ impl ModelMetaStore {
                 [],
             );
         }
+        // Legacy inference is only for wholly unclassified counters, never
+        // for new rows with either reported or estimated axis provenance.
         db.execute(
             "UPDATE model_usage
              SET token_reported_requests = request_count
              WHERE token_reported_requests = 0
+               AND reported_prompt_tokens = 0 AND reported_completion_tokens = 0
+               AND estimated_prompt_tokens = 0 AND estimated_completion_tokens = 0
                AND (prompt_tokens > 0 OR completion_tokens > 0)",
             [],
         )?;
@@ -462,6 +474,7 @@ impl ModelMetaStore {
                          reported_completion_tokens = completion_tokens
                      WHERE reported_prompt_tokens = 0
                        AND reported_completion_tokens = 0
+                       AND estimated_prompt_tokens = 0 AND estimated_completion_tokens = 0
                        AND token_reported_requests >= request_count
                        AND (prompt_tokens > 0 OR completion_tokens > 0)"
                 ),
@@ -474,11 +487,21 @@ impl ModelMetaStore {
                          estimated_completion_tokens = completion_tokens
                      WHERE estimated_prompt_tokens = 0
                        AND estimated_completion_tokens = 0
+                       AND reported_prompt_tokens = 0 AND reported_completion_tokens = 0
                        AND token_reported_requests = 0
                        AND (prompt_tokens > 0 OR completion_tokens > 0)"
                 ),
                 [],
             )?;
+        }
+        // Run the same ALTER on fresh and legacy DBs so generated empty
+        // templates and upgraded runtime schema have an identical column.
+        let has_speed_exclusion: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('model_usage') WHERE name = 'unmeasured_failure_completion_tokens')",
+            [], |row| row.get(0),
+        )?;
+        if !has_speed_exclusion {
+            db.execute("ALTER TABLE model_usage ADD COLUMN unmeasured_failure_completion_tokens INTEGER NOT NULL DEFAULT 0", [])?;
         }
         Ok(())
     }

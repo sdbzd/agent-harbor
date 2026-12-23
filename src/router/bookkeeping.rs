@@ -16,6 +16,8 @@ pub(crate) fn record_stream_failure(
     model: &str,
     request_id: &str,
     error: &GatewayError,
+    honor_retry_after: bool,
+    reported_usage: (Option<u32>, Option<u32>),
 ) {
     if error.is_client_disconnect() { return; }
     let error_kind = classify_error(
@@ -35,7 +37,7 @@ pub(crate) fn record_stream_failure(
     if error_kind.penalizes_key() {
         cb_registry
             .get_or_create(key_cb_key)
-            .record_failure(error_kind);
+            .record_key_failure(error_kind, error, honor_retry_after, provider_name, api_key);
 
         // Feed key state machine (per-key 429/auth handling, cooldowns).
         keyhub.report_gateway_error(provider_name, api_key, error);
@@ -44,11 +46,12 @@ pub(crate) fn record_stream_failure(
     // Provider/model learning is only meaningful for failures they own.
     if error_kind.failure_scope() != FailureScope::None {
         if let Some(meta) = model_meta {
-            meta.learn_from_failure(
+            meta.learn_from_failure_with_reported_usage(
                 provider_name,
                 model,
                 &error.to_string(),
                 error.http_status(),
+                reported_usage,
             );
         }
 

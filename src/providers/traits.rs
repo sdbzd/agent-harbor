@@ -130,6 +130,11 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
     /// Provider base URL.
     fn base_url(&self) -> &str;
 
+    /// Whether successful nonstream chat response usage is raw upstream JSON.
+    /// Normalizing adapters may synthesize missing usage axes as zero, so the
+    /// default must not use their body fields as authoritative quota settlement.
+    fn nonstream_chat_usage_is_raw(&self) -> bool { false }
+
     /// List available models from this provider.
         /// For Cloudflare Workers AI, pass the account_id as the second parameter.
         async fn list_models(&self, api_key: &str, account_id: Option<&str>) -> GatewayResult<Vec<String>>;

@@ -37,10 +37,6 @@ pub(super) async fn report_adaptive_failure(
         state.circuit_breaker_registry.get_or_create(&format!("{}::{}", selection.provider, selection.model))
             .record_failure_with_retry_after(kind, error.retry_after_seconds());
     }
-    if kind.penalizes_key() {
-        state.circuit_breaker_registry.get_or_create(&format!("{}::{}::{}", selection.provider, selection.model, key_fingerprint(&selection.api_key)))
-            .record_failure(kind);
-    }
     let honor_retry_after = state
         .config
         .load()
@@ -49,6 +45,10 @@ pub(super) async fn report_adaptive_failure(
         .as_ref()
         .map(|r| r.honor_retry_after)
         .unwrap_or(true);
+    if kind.penalizes_key() {
+        state.circuit_breaker_registry.get_or_create(&format!("{}::{}::{}", selection.provider, selection.model, key_fingerprint(&selection.api_key)))
+            .record_key_failure(kind, error, honor_retry_after, &selection.provider, &selection.api_key);
+    }
     // Do not route provider/request failures through key-wide cooldown.
     // Authentication must reach the persistent KeyHub state, even when the
     // model-level cooldown helper returns a duration.
@@ -438,8 +438,8 @@ pub async fn chat_stream(
             "Dispatch adaptive upstream stream");
         crate::live_flow::attempt(&selection.provider, &selection.model, dispatch_id, "waiting");
         in_flight_guard.mark_dispatched();
-        let opened = match tokio::time::timeout_at(
-            first_event_deadline, provider.chat_stream(&selection.api_key, attempt_request),
+        let (opened, observed_http_status) = match tokio::time::timeout_at(
+            first_event_deadline, crate::live_flow::observe_http_error(provider.chat_stream(&selection.api_key, attempt_request)),
         ).await {
             Ok(result) => result,
             Err(_) if tokio::time::Instant::now() >= deadline => {
@@ -456,7 +456,7 @@ pub async fn chat_stream(
                 );
                 return Err(adaptive_budget_error());
             }
-            Err(_) => Err(GatewayError::Timeout("adaptive stream open timed out".into())),
+            Err(_) => (Err(GatewayError::Timeout("adaptive stream open timed out".into())), None),
         };
         let headers_elapsed = started.elapsed();
         if opened.is_ok() && let Some(attempt) = &mut shadow_attempt {
@@ -494,7 +494,9 @@ pub async fn chat_stream(
                 )
                 .await;
                 plan.on_failure(&selection, &error);
-                crate::live_flow::attempt(&selection.provider, &selection.model, dispatch_id, error.category());
+                crate::live_flow::attempt_with_http_error(
+                    &selection.provider, &selection.model, dispatch_id, error.category(), observed_http_status,
+                );
                 last_error = Some(error);
                 continue;
             }
@@ -662,13 +664,14 @@ pub async fn chat_stream(
             // A complete upstream usage pair can settle the reservation.
             // Without it, keep the existing uncertain hold (do not charge
             // observed estimates on top of the same reservation).
-            if precommit_usage.0.is_some() && precommit_usage.1.is_some() {
+            let settled_usage = if precommit_usage.0.is_some() && precommit_usage.1.is_some() {
                 state.keyhub.add_stream_token_usage(&selection.provider, &selection.api_key,
                     precommit_usage.0, precommit_usage.1);
                 in_flight_guard.mark_accounted();
-            }
+                precommit_usage
+            } else { (None, None) };
             state.scoring.adaptive_learning.observe_error(&selection.provider, &selection.model, &profile, &error);
-            report_stream_failure(state, &selection, &request_id, &error);
+            report_stream_failure(state, &selection, &request_id, &error, settled_usage);
             record_request_attempt(
                 &state.model_meta, &request_id, dispatch_id,
                 &selection.provider, &selection.model, &selection.api_key,
@@ -718,7 +721,7 @@ pub async fn chat_stream(
                     "upstream closed stream without data".into(),
                 );
                 state.scoring.adaptive_learning.observe_error(&selection.provider, &selection.model, &profile, &error);
-            report_stream_failure(state, &selection, &request_id, &error);
+            report_stream_failure(state, &selection, &request_id, &error, (None, None));
             record_request_attempt(
                 &state.model_meta, &request_id, dispatch_id,
                 &selection.provider, &selection.model, &selection.api_key,
@@ -887,6 +890,9 @@ pub async fn chat_stream(
                             &route_model,
                             &stream_request_id,
                             &error,
+                            outcome_state.config.load().routing.retry.as_ref()
+                                .map(|r| r.honor_retry_after).unwrap_or(true),
+                            last_usage,
                         );
 
                         yield Err(error);
@@ -912,6 +918,7 @@ pub(super) fn report_stream_failure(
     selection: &AdaptiveSelection,
     request_id: &str,
     error: &GatewayError,
+    reported_usage: (Option<u32>, Option<u32>),
 ) {
     crate::router::chat::record_stream_failure(
         &state.circuit_breaker_registry,
@@ -926,5 +933,8 @@ pub(super) fn report_stream_failure(
         &selection.model,
         request_id,
         error,
+        state.config.load().routing.retry.as_ref()
+            .map(|r| r.honor_retry_after).unwrap_or(true),
+        reported_usage,
     );
 }
