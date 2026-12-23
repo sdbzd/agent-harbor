@@ -565,6 +565,148 @@ let provider_gates = Arc::new(parking_lot::RwLock::new(std::collections::HashMap
         (state, config)
     }
 
+    // Standard must keep independently admitted credentials after key-scoped
+    // failures, matching the existing Auto classifier/plan contract.
+    #[derive(Debug, Clone, Copy)]
+    enum TransportFault { Timeout, Connection, Shared429, Server500 }
+
+    impl TransportFault {
+        fn error(self) -> GatewayError {
+            match self {
+                Self::Timeout => GatewayError::Timeout("fixture upstream timeout".into()),
+                Self::Connection => GatewayError::UpstreamError("fixture connection refused".into()),
+                Self::Shared429 => GatewayError::http_error(429,
+                    r#"{"error":{"metadata":{"limit_source":"upstream_provider_shared_pool"}}}"#, None),
+                Self::Server500 => GatewayError::http_error(500, "fixture server failure", None),
+            }
+        }
+        fn sibling_expected(self) -> bool {
+            matches!(self, Self::Timeout | Self::Connection)
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum FaultPhase { Nonstream, Headers, FirstEvent, Committed }
+
+    #[derive(Debug)]
+    struct TransportSiblingProvider {
+        fault: TransportFault,
+        phase: FaultPhase,
+        dispatches: Arc<ParkingMutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Provider for TransportSiblingProvider {
+        fn name(&self) -> &str { "slow" }
+        fn base_url(&self) -> &str { "http://slow" }
+        async fn list_models(&self, _: &str, _: Option<&str>) -> GatewayResult<Vec<String>> {
+            Ok(vec!["slow-model".into()])
+        }
+        async fn chat(&self, key: &str, _: ChatCompletionRequest) -> GatewayResult<ChatResponse> {
+            self.dispatches.lock().push(key.to_owned());
+            if key == "bad-key" { return Err(self.fault.error()); }
+            Ok(ChatResponse::new(serde_json::json!({
+                "id":"fixture","choices":[{"index":0,"message":{"role":"assistant","content":"healthy-sibling"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+            }), 200, None))
+        }
+        async fn chat_stream(&self, key: &str, _: ChatCompletionRequest) -> GatewayResult<StreamResponse> {
+            use bytes::Bytes;
+            use futures::stream;
+            self.dispatches.lock().push(key.to_owned());
+            if key == "bad-key" && matches!(self.phase, FaultPhase::Headers) {
+                return Err(self.fault.error());
+            }
+            if key == "bad-key" && matches!(self.phase, FaultPhase::FirstEvent) {
+                return Ok(Box::pin(stream::iter([Err(self.fault.error())])));
+            }
+            let chunk = serde_json::json!({
+                "id":"fixture","object":"chat.completion.chunk","created":1,"model":"slow-model",
+                "choices":[{"index":0,"delta":{"role":"assistant","content":
+                    if key == "bad-key" { "committed-primary" } else { "healthy-sibling" }},
+                    "finish_reason":null}]
+            });
+            let first = Ok(Bytes::from(format!("data: {chunk}\n\n")));
+            if key == "bad-key" {
+                return Ok(Box::pin(stream::iter([first, Err(self.fault.error())])));
+            }
+            Ok(Box::pin(stream::iter([first,
+                Ok(Bytes::from_static(b"data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"slow-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")),
+                Ok(Bytes::from_static(b"data: [DONE]\n\n"))
+            ])))
+        }
+        async fn health_check(&self, _: &str) -> GatewayResult<u64> { Ok(1) }
+        fn health_check_model(&self) -> &str { "slow-model" }
+        fn timeout_seconds(&self) -> u64 { 1 }
+        fn priority(&self) -> u32 { 0 }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn standard_transport_failure_preserves_only_admitted_healthy_siblings() {
+        use futures::StreamExt;
+        for phase in [FaultPhase::Nonstream, FaultPhase::Headers, FaultPhase::FirstEvent, FaultPhase::Committed] {
+            for fault in [TransportFault::Timeout, TransportFault::Connection, TransportFault::Shared429, TransportFault::Server500] {
+                let (state, config) = fixture(SlowProvider::default(), 64);
+                let dispatches = Arc::new(ParkingMutex::new(Vec::new()));
+                state.providers.insert("slow".into(), Box::new(TransportSiblingProvider {
+                    fault, phase, dispatches: dispatches.clone(),
+                }) as crate::providers::BoxedProvider);
+                let mut routing = config.routing.clone();
+                routing.strategy = RoutingStrategy::Priority;
+                state.keyhub.update_routing(&routing);
+                state.keyhub.register_provider("slow", vec![
+                    KeyConfig::detailed("bad-key", KeyTier::Free),
+                    KeyConfig::detailed("healthy-key", KeyTier::Free),
+                ]);
+                for key in ["bad-key", "healthy-key"] {
+                    state.keyhub.update_models("slow", key, vec!["slow-model".into()]);
+                }
+                state.provider_gates.write().insert("slow".into(), vec!["slow".into(), "slow-model".into()]);
+                let stream = !matches!(phase, FaultPhase::Nonstream);
+                let request = ChatCompletionRequest {
+                    model: "slow".into(),
+                    messages: vec![ChatMessage { role: "user".into(), content: serde_json::json!("hello"),
+                        name: None, tool_calls: None, tool_call_id: None, extra: serde_json::Map::new() }],
+                    temperature: None, top_p: None, n: None, stream: Some(stream), stop: None,
+                    max_tokens: None, presence_penalty: None, frequency_penalty: None, user: None,
+                    request_id: Some(format!("transport-{phase:?}-{fault:?}")), agent_name: None,
+                    extra: serde_json::Map::new(),
+                };
+                let committed = matches!(phase, FaultPhase::Committed);
+                let should_switch = fault.sibling_expected() && !committed;
+                if stream {
+                    match state.router.chat_stream_with_fallbacks(&request).await {
+                        Ok(mut response) => {
+                            let mut body = String::new();
+                            while let Some(frame) = response.next().await {
+                                match frame {
+                                    Ok(bytes) => body.push_str(&String::from_utf8_lossy(&bytes)),
+                                    Err(_) => break,
+                                }
+                            }
+                            assert!(should_switch || committed, "{phase:?}/{fault:?}: unexpected successful opening");
+                            if should_switch {
+                                assert!(body.contains("healthy-sibling") && body.contains("[DONE]"), "{phase:?}/{fault:?}: {body}");
+                            } else {
+                                assert!(body.contains("committed-primary"), "{phase:?}/{fault:?}: {body}");
+                                assert!(!body.contains("healthy-sibling"), "{phase:?}/{fault:?}: replay after commit");
+                            }
+                        }
+                        Err(error) => assert!(!should_switch && !committed, "{phase:?}/{fault:?}: {error}"),
+                    }
+                } else {
+                    let result = state.router.chat_with_fallbacks(&request).await;
+                    assert_eq!(result.is_ok(), should_switch, "{phase:?}/{fault:?}: {result:?}");
+                    if let Ok(response) = result {
+                        assert_eq!(response.body["choices"][0]["message"]["content"], "healthy-sibling");
+                    }
+                }
+                let expected = if should_switch { vec!["bad-key", "healthy-key"] } else { vec!["bad-key"] };
+                assert_eq!(*dispatches.lock(), expected, "{phase:?}/{fault:?}: unexpected dispatch");
+            }
+        }
+    }
+
     /// The real standard and Auto route entry points share the selected
     /// provider adapter. The private fixture switch never impersonates Agnes:
     /// all HTTP is loopback and aliases/keys are synthetic.

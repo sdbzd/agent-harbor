@@ -242,9 +242,7 @@ pub(super) async fn open_failover_stream(
                 }
 
                 let kind = classify_error(error.http_status(), &reqwest::header::HeaderMap::new(), &error.to_string());
-                let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::Timeout
-                    | crate::error_classifier::ErrorKind::ConnectionError
-                    | crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
+                let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
                     | crate::error_classifier::ErrorKind::ServerError);
                 if stop_siblings { failed_deployments.insert(candidate.provider_cb_key.clone()); }
                 tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
@@ -307,9 +305,7 @@ pub(super) async fn open_failover_stream(
                     return OpenedStream::Failed(error);
                 }
                 let kind = classify_error(error.http_status(), &reqwest::header::HeaderMap::new(), &error.to_string());
-                let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::Timeout
-                    | crate::error_classifier::ErrorKind::ConnectionError
-                    | crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
+                let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
                     | crate::error_classifier::ErrorKind::ServerError);
                 if stop_siblings { failed_deployments.insert(candidate.provider_cb_key.clone()); }
                 tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
@@ -333,9 +329,7 @@ pub(super) async fn open_failover_stream(
                     &candidate.provider_name, &candidate.api_key, &candidate.model, request_id, &error, true, (None, None),
                 );
                 let kind = classify_error(error.http_status(), &reqwest::header::HeaderMap::new(), &error.to_string());
-                let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::Timeout
-                    | crate::error_classifier::ErrorKind::ConnectionError
-                    | crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
+                let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
                     | crate::error_classifier::ErrorKind::ServerError);
                 if stop_siblings { failed_deployments.insert(candidate.provider_cb_key.clone()); }
                 tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
@@ -375,9 +369,7 @@ pub(super) async fn open_failover_stream(
                 // A timeout does not indicate the request itself is oversized;
                 // keep trying the remaining candidates.
                 let kind = classify_error(error.http_status(), &reqwest::header::HeaderMap::new(), &error.to_string());
-                let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::Timeout
-                    | crate::error_classifier::ErrorKind::ConnectionError
-                    | crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
+                let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
                     | crate::error_classifier::ErrorKind::ServerError);
                 if stop_siblings { failed_deployments.insert(candidate.provider_cb_key.clone()); }
                 tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,

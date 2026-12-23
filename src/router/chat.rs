@@ -691,8 +691,7 @@ impl crate::Router {
                         );
 
                         let stop_siblings = matches!(error_kind,
-                            crate::error_classifier::ErrorKind::Timeout | crate::error_classifier::ErrorKind::ConnectionError
-                            | crate::error_classifier::ErrorKind::UpstreamSharedRateLimit | crate::error_classifier::ErrorKind::ServerError);
+                            crate::error_classifier::ErrorKind::UpstreamSharedRateLimit | crate::error_classifier::ErrorKind::ServerError);
                         tracing::info!(request_id = %request_id, provider = %provider_name, model = %route.model,
                             key_id = %crate::keyhub::key_fingerprint(api_key), stage = "attempt_end", outcome = "error",
                             error_kind = ?error_kind, elapsed_ms = started.elapsed().as_millis() as u64, stop_siblings,

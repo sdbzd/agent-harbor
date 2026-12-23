@@ -27,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 42 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' && '3' || '1' }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' && '3' || '1' }}
       - name: Bind the validated Windows Core tree to the Test.8 staging identity
         if: runner.os == 'Windows' && github.event_name == 'pull_request' && github.event.pull_request.number == 42 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218'
         shell: pwsh
@@ -146,6 +146,79 @@ jobs:
           "HARBOR_CORE_TEST9_TREE=$headTree" | Add-Content -LiteralPath $env:GITHUB_ENV
           "HARBOR_BUILD_ID=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
           "Test.9 full Windows validation: commit $head, tree $headTree; no parent test receipt reused." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+      - name: Bind Core 0.3.3-test.1 Windows validation to the exact integration head
+        if: runner.os == 'Windows' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' && github.base_ref == 'main'
+        shell: pwsh
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $head = (git rev-parse --verify "$($env:EXPECTED_HEAD)^{commit}").Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:EXPECTED_HEAD -or $head -cnotmatch '^[0-9a-f]{40}$') { throw 'Candidate is not the exact integration head' }
+          $manifest = @(git show "$($head):Cargo.toml")
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read exact candidate manifest' }
+          if ($manifest -cnotcontains 'version = "0.3.3-test.1"') {
+            Write-Host 'Not Core 0.3.3-test.1; continue ordinary Windows CI without this staging identity.'
+            exit 0
+          }
+          $base = '965f3dd46a76c2a65b0b1522ec6876b532d211b9'
+          if ($env:EXPECTED_BASE -cne $base) { throw 'Core 0.3.3-test.1 requires the exact audited formal base' }
+          if ($env:HARBOR_CORE_STAGE_SOURCE -or $env:HARBOR_CORE_TEST9_SOURCE) { throw 'Do not inherit an older staging or validation receipt' }
+          $baseTree = (git rev-parse --verify "$($base)^{tree}").Trim()
+          if ($LASTEXITCODE -ne 0 -or $baseTree -cne '8c701a058df5e65f773bfe160fa19ef4a254b9e9') { throw 'Audited formal base tree changed' }
+          $parentLine = (git rev-list --parents -n 1 $head).Trim()
+          if ($LASTEXITCODE -ne 0 -or $parentLine -cne "$head $base") { throw 'Expected one new candidate commit directly on the audited formal main' }
+
+          # Lock every reviewed non-workflow blob and preserve its base file mode.
+          # The workflow cannot pin its own blob; the exact head tree is captured
+          # in the build receipt and the portable ZIP metadata.
+          $expectedBlobs = @{
+              'Cargo.lock' = '417ad0544021714ccbfc9636d28461b025592cc2'
+              'Cargo.toml' = '2969307216e1c358954e89879ae9e5b0d0c3c644'
+              'scripts/pack_test_windows.py' = '8f05f1fe039157bb288600cefb735a90ff9d4a02'
+              'src/context_compression.rs' = '4f4f0ff87f0e316502551d6e79b853c7330fef32'
+              'src/router/chat.rs' = '9931f16b67ab74fdc21ac71bcde3043f4cceba4d'
+              'src/router/stream.rs' = '4c88e81a7e01f2a1452d42ed73e8d44737b34452'
+              'src/api/chat.rs' = '1d468474b2fbe25e54a8fbc092ffee542605192c'
+          }
+          $expectedPaths = @('.github/workflows/ci.yml') + @($expectedBlobs.Keys)
+          $expectedChanges = @($expectedPaths | ForEach-Object { "M`t$_" })
+          $actualChanges = @(git diff --name-status --no-renames $base $head --)
+          if ($LASTEXITCODE -ne 0 -or $actualChanges.Count -ne $expectedChanges.Count -or @(Compare-Object $actualChanges $expectedChanges -CaseSensitive).Count -ne 0) { throw 'Unexpected Core 0.3.3-test.1 file changes' }
+          foreach ($path in $expectedPaths) {
+            $oldEntry = @(git ls-tree $base -- $path)
+            if ($LASTEXITCODE -ne 0 -or $oldEntry.Count -ne 1) { throw "Invalid base file: $path" }
+            $oldMatch = [regex]::Match($oldEntry[0], '^(100644|100755) blob [0-9a-f]{40}\t')
+            if (!$oldMatch.Success) { throw "Invalid base file: $path" }
+            $entry = @(git ls-tree $head -- $path)
+            if ($LASTEXITCODE -ne 0 -or $entry.Count -ne 1) { throw "Invalid candidate file: $path" }
+            $newMatch = [regex]::Match($entry[0], '^(100644|100755) blob ([0-9a-f]{40})\t')
+            if (!$newMatch.Success -or $newMatch.Groups[1].Value -cne $oldMatch.Groups[1].Value) { throw "Candidate file mode changed: $path" }
+            if ($expectedBlobs.ContainsKey($path) -and $newMatch.Groups[2].Value -cne $expectedBlobs[$path]) { throw "Audited candidate blob changed: $path" }
+          }
+          $headTree = (git rev-parse --verify "$($head)^{tree}").Trim()
+          if ($LASTEXITCODE -ne 0 -or $headTree -cnotmatch '^[0-9a-f]{40}$') { throw 'Cannot bind exact candidate tree' }
+          $initial = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $initial -cne $env:GITHUB_SHA) { throw 'Unexpected initial checkout' }
+          if ($initial -cne $head) {
+            $mergeLine = (git rev-list --parents -n 1 $initial).Trim()
+            if ($LASTEXITCODE -ne 0 -or $mergeLine -cne "$initial $base $head") { throw 'Unexpected integration merge parents' }
+            $mergeTree = (git rev-parse "$($initial)^{tree}").Trim()
+            if ($LASTEXITCODE -ne 0 -or $mergeTree -cne $headTree) { throw 'Synthetic merge differs from audited head' }
+          }
+          git checkout --detach $head
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot check out the candidate head' }
+          $actualHead = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actualHead -cne $head) { throw 'Candidate head mismatch' }
+          $actualTree = (git rev-parse 'HEAD^{tree}').Trim()
+          if ($LASTEXITCODE -ne 0 -or $actualTree -cne $headTree) { throw 'Candidate tree mismatch' }
+          $dirty = @(git status --porcelain=v1 --untracked-files=no)
+          if ($LASTEXITCODE -ne 0 -or $dirty.Count -ne 0) { throw 'Candidate checkout is not clean' }
+          "HARBOR_CORE_TEST033_SOURCE=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "HARBOR_CORE_TEST033_TREE=$headTree" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "HARBOR_BUILD_ID=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "Core 0.3.3-test.1 full Windows validation: commit $head, tree $headTree; no previous test receipt reused." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - uses: dtolnay/rust-toolchain@stable
       - if: env.HARBOR_CORE_STAGE_SOURCE == ''
         run: cargo check --locked --all-targets
@@ -228,10 +301,20 @@ jobs:
           name: harbor-core-v0.3.2-test.9-windows-x64-staging
           path: ${{ runner.temp }}/harbor-core-test9/
           if-no-files-found: error
+      - name: Stage fully validated exact Windows Core 0.3.3-test.1 without publishing
+        if: runner.os == 'Windows' && env.HARBOR_CORE_TEST033_SOURCE != ''
+        shell: bash
+        run: python scripts/pack_test_windows.py target/release/free-agent-gateway.exe "$RUNNER_TEMP/harbor-core-test033"
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows' && env.HARBOR_CORE_TEST033_SOURCE != ''
+        with:
+          name: harbor-core-v0.3.3-test.1-windows-x64-staging
+          path: ${{ runner.temp }}/harbor-core-test033/
+          if-no-files-found: error
       # A successful compilation is useful for manual testing even when smoke fails.
       # The workflow still fails on any validation error; this is not a release.
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && env.HARBOR_CORE_STAGE_SOURCE == '' && env.HARBOR_CORE_TEST9_SOURCE == '' && steps.release_build.outcome == 'success' }}
+        if: ${{ !cancelled() && env.HARBOR_CORE_STAGE_SOURCE == '' && env.HARBOR_CORE_TEST9_SOURCE == '' && env.HARBOR_CORE_TEST033_SOURCE == '' && steps.release_build.outcome == 'success' }}
         with:
           name: gateway-test-${{ matrix.os }}-${{ github.sha }}
           path: |

@@ -24,6 +24,7 @@ static ORIGINAL_CHARS: AtomicU64 = AtomicU64::new(0);
 static SAVED_CHARS: AtomicU64 = AtomicU64::new(0);
 static TOTAL_MS: AtomicU64 = AtomicU64::new(0);
 static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static VERIFIED_NO_BENEFIT_DUPLICATE_SKIPS: AtomicU64 = AtomicU64::new(0);
 static BUSY_SKIPS: AtomicU64 = AtomicU64::new(0);
 static PROCESS_STARTS: AtomicU64 = AtomicU64::new(0);
 static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
@@ -86,6 +87,7 @@ pub fn metrics_snapshot() -> serde_json::Value {
         "scope": "since_process_start",
         "attempts": ATTEMPTS.load(Ordering::Relaxed),
         "cache_hits": CACHE_HITS.load(Ordering::Relaxed),
+        "verified_no_benefit_duplicate_skips": VERIFIED_NO_BENEFIT_DUPLICATE_SKIPS.load(Ordering::Relaxed),
         "rtk_process_starts": PROCESS_STARTS.load(Ordering::Relaxed),
         "busy_skips": BUSY_SKIPS.load(Ordering::Relaxed),
         "timeouts": TIMEOUTS.load(Ordering::Relaxed),
@@ -165,12 +167,39 @@ pub fn est_tokens(text: &str) -> u32 {
 /// `json` 必须给文件路径）——统一策略：写 `%TEMP%` 临时文件、传路径，跑完即删。
 /// 这也顺带规避了 Windows 管道的编码坑。
 pub async fn compress_text(command: &str, text: &str, timeout_secs: u64) -> String {
+    compress_text_observed(command, text, timeout_secs).await.output
+}
+
+/// Only a completed successful child with valid unchanged output certifies
+/// no benefit. Failed, busy, timed out, invalid and empty results never do.
+struct TextCompression {
+    output: String,
+    verified_unchanged: bool,
+}
+
+impl TextCompression {
+    fn passthrough(text: &str) -> Self {
+        Self { output: text.to_string(), verified_unchanged: false }
+    }
+
+    fn completed(text: &str, bytes: Vec<u8>) -> Self {
+        let Ok(s) = String::from_utf8(bytes) else { return Self::passthrough(text); };
+        let s = s.trim_end();
+        if s.is_empty() || s.len() >= text.len() {
+            Self { output: text.to_string(), verified_unchanged: !s.is_empty() && s == text }
+        } else {
+            Self { output: s.to_string(), verified_unchanged: false }
+        }
+    }
+}
+
+async fn compress_text_observed(command: &str, text: &str, timeout_secs: u64) -> TextCompression {
     if text.trim().is_empty() || text.len() > CACHE_ITEM_BYTES || classify(text) == ContentKind::Json || is_anchor_like(text) {
-        return text.to_string();
+        return TextCompression::passthrough(text);
     }
     let Ok(_slot) = RTK_SLOTS.try_acquire() else {
         BUSY_SKIPS.fetch_add(1, Ordering::Relaxed);
-        return text.to_string();
+        return TextCompression::passthrough(text);
     };
     let (sub, mut args) = match classify(text) {
         // --keys-only 只留结构不留值：上下文里通常只需要知道「这坨 JSON 长什么样」
@@ -186,10 +215,10 @@ pub async fn compress_text(command: &str, text: &str, timeout_secs: u64) -> Stri
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let Ok(mut file) = options.open(&path) else { return text.to_string(); };
+    let Ok(mut file) = options.open(&path) else { return TextCompression::passthrough(text); };
     let temp = TempOutput(path);
     use std::io::Write;
-    if file.write_all(text.as_bytes()).is_err() { return text.to_string(); }
+    if file.write_all(text.as_bytes()).is_err() { return TextCompression::passthrough(text); }
     drop(file);
     args.push(temp.0.to_string_lossy().into_owned());
     let mut process = Command::new(command);
@@ -206,11 +235,11 @@ pub async fn compress_text(command: &str, text: &str, timeout_secs: u64) -> Stri
         Ok(child) => child,
         Err(_) => {
             tracing::warn!(stage = "rtk_spawn_failed", "RTK unavailable; passing through");
-            return text.to_string();
+            return TextCompression::passthrough(text);
         }
     };
     PROCESS_STARTS.fetch_add(1, Ordering::Relaxed);
-    let Some(stdout) = child.stdout.take() else { return text.to_string(); };
+    let Some(stdout) = child.stdout.take() else { return TextCompression::passthrough(text); };
     // Bound child stdout by input size: anything larger cannot save context.
     let limit = text.len() as u64 + 1;
     let output = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
@@ -235,17 +264,10 @@ pub async fn compress_text(command: &str, text: &str, timeout_secs: u64) -> Stri
             if count.is_power_of_two() {
                 tracing::warn!(stage="rtk_passthrough",reason,count,"RTK returned original text");
             }
-            return text.to_string();
+            return TextCompression::passthrough(text);
         }
     };
-    let Ok(s) = String::from_utf8(bytes) else { return text.to_string(); };
-    let s = s.trim_end().to_string();
-    // rtk 输出为空或没省任何东西 → 保留原文（压缩必须严格变短才有意义）
-    if s.is_empty() || s.len() >= text.len() {
-        text.to_string()
-    } else {
-        s
-    }
+    TextCompression::completed(text, bytes)
 }
 
 /// 压缩请求的 messages（就地替换满足条件的 tool 文本块）。
@@ -260,7 +282,8 @@ pub async fn compress_request(
     (request, replaced, before, after)
 }
 
-/// Includes actual attempts, including unsuccessful or ineffective compression.
+/// Includes selected tool observations, including unsuccessful or ineffective
+/// compression and request-local confirmed-no-benefit duplicate skips.
 pub async fn compress_request_with_stats(
     cfg_command: &str,
     min_tokens: u32,
@@ -287,8 +310,12 @@ pub async fn compress_request_with_cache(
     let mut before_total = 0usize;
     let mut after_total = 0usize;
     let request_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
+    // Opt-out path only: borrow at most eight exact original inputs within
+    // this request. Never share text, cache positive output, or suppress a
+    // failed child. This is a best-effort passthrough optimization only.
+    let mut verified_unchanged: Vec<&str> = Vec::new();
 
-    for msg in msgs.iter_mut() {
+    for (msg, original) in msgs.iter_mut().zip(&request.messages) {
         if attempted >= MAX_COMPRESS_PER_REQUEST || tokio::time::Instant::now() >= request_deadline {
             break;
         }
@@ -296,7 +323,7 @@ pub async fn compress_request_with_cache(
             continue;
         }
         // 只处理纯文本 content（string 形态）；数组/多模态 content 不碰
-        let Some(text) = msg.content.as_str() else { continue };
+        let Some(text) = original.content.as_str() else { continue };
         if text.len() > CACHE_ITEM_BYTES { OVERSIZE_SKIPS.fetch_add(1,Ordering::Relaxed); continue; }
         if est_tokens(text) < min_tokens || is_anchor_like(text) || classify(text) == ContentKind::Json {
             continue;
@@ -304,18 +331,28 @@ pub async fn compress_request_with_cache(
         let before = text.chars().count();
         attempted += 1;
         ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        // Still consume the original selection slot. Never inspect/transform
+        // extra blocks just because a duplicate avoided launching a child.
+        if !cache_enabled && verified_unchanged.contains(&text) {
+            VERIFIED_NO_BENEFIT_DUPLICATE_SKIPS.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         let started = std::time::Instant::now();
         let cached = if cache_enabled { cache_get(cfg_command, text) } else { None };
         let compressed = if let Some(hit) = cached {
             CACHE_HITS.fetch_add(1, Ordering::Relaxed);
             hit
         } else {
-            let result = match tokio::time::timeout_at(request_deadline, compress_text(cfg_command, text, timeout_secs)).await {
+            let result = match tokio::time::timeout_at(request_deadline, compress_text_observed(cfg_command, text, timeout_secs)).await {
                 Ok(result) => result,
-                Err(_) => { TIMEOUTS.fetch_add(1,Ordering::Relaxed); text.to_owned() }
+                Err(_) => { TIMEOUTS.fetch_add(1,Ordering::Relaxed); TextCompression::passthrough(text) }
             };
-            if cache_enabled { cache_put(cfg_command, text, &result); }
-            result
+            if cache_enabled {
+                cache_put(cfg_command, text, &result.output);
+            } else if result.verified_unchanged {
+                verified_unchanged.push(text);
+            }
+            result.output
         };
         TOTAL_MS.fetch_add(started.elapsed().as_millis().min(u64::MAX as u128) as u64, Ordering::Relaxed);
         let after = compressed.chars().count();
@@ -372,6 +409,31 @@ mod tests {
     }
 
     #[test]
+    fn successful_exact_no_benefit_is_not_failure_or_positive_reuse() {
+        let text = "sample diagnostic";
+        let equal = TextCompression::completed(text, text.as_bytes().to_vec());
+        assert_eq!(equal.output, text);
+        assert!(equal.verified_unchanged);
+
+        for output in [Vec::new(), vec![0xff], b"other diagnostic!".to_vec()] {
+            let observed = TextCompression::completed(text, output);
+            assert_eq!(observed.output, text);
+            assert!(!observed.verified_unchanged);
+        }
+        let positive = TextCompression::completed(text, b"sample".to_vec());
+        assert_eq!(positive.output, "sample");
+        assert!(!positive.verified_unchanged);
+        // Preserve the existing trimming/compression behavior for trailing LF.
+        let positive = TextCompression::completed("sample\n", b"sample\n".to_vec());
+        assert_eq!(positive.output, "sample");
+        assert!(!positive.verified_unchanged);
+
+        let failure = TextCompression::passthrough(text);
+        assert_eq!(failure.output, text);
+        assert!(!failure.verified_unchanged);
+    }
+
+    #[test]
     fn est_tokens_sanity() {
         assert_eq!(est_tokens(""), 0);
         assert_eq!(est_tokens("abcdefgh"), 2); // 8 chars / 4
@@ -397,6 +459,29 @@ mod tests {
     async fn empty_text_noop() {
         let out = compress_text("rtk", "", 2).await;
         assert_eq!(out, "");
+    }
+
+    #[tokio::test]
+    async fn no_benefit_path_still_skips_protected_content() {
+        let diagnostic = "repeat diagnostic\n".repeat(50);
+        let json_text = serde_json::json!({"file": diagnostic.clone(), "number": 1}).to_string();
+        let messages = serde_json::json!([
+            {"role": "system", "content": diagnostic.clone()},
+            {"role": "user", "content": diagnostic.clone()},
+            {"role": "assistant", "content": diagnostic.clone()},
+            {"role": "tool", "content": json_text},
+            {"role": "tool", "content": [{"type":"text","text":diagnostic.clone()}]},
+            {"role": "tool", "content": format!("<!-- no-compress -->{}", diagnostic)},
+            {"role": "tool", "content": "fn main() {\n let a = 1;\n}\n".repeat(50)},
+            {"role": "tool", "content": "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n".repeat(50)}
+        ]);
+        let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model":"m", "messages": messages
+        })).unwrap();
+        let (out, attempted, replaced, before, after) =
+            compress_request_with_cache("G:/definitely/not/exist/rtk_missing.exe", 1, 2, false, &req).await;
+        assert_eq!((attempted, replaced, before, after), (0, 0, 0, 0));
+        assert_eq!(serde_json::to_value(&out.messages).unwrap(), serde_json::to_value(&req.messages).unwrap());
     }
 
     /// 请求级：非 tool 消息不动、小文本不动
