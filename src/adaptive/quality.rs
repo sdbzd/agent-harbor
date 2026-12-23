@@ -114,7 +114,10 @@ pub fn detect_response_quality(body: &Value, config: &QualityGuardConfig) -> Opt
     // 「异常」，用户误以为 key 坏了。
     //
     // 判定顺序：先看 `tool_calls`，非空就放行，不再走空正文/重复检测。
-    if choice.get("message").map(has_tool_calls).unwrap_or(false) {
+    if choice.get("message").map(has_tool_calls).unwrap_or(false)
+        || (body.get("error").is_none_or(Value::is_null)
+            && crate::router::core::valid_legacy_function_choice(choice))
+    {
         return None;
     }
 
@@ -282,6 +285,88 @@ fn low_unique_ratio(window: &str) -> Option<String> {
 ///
 /// 注意：`reasoning_content` 单独累积，不混进正文——思考内容不是正文，
 /// 但「正文为空、只有思考」本身是失败信号。
+// Stream frames are normalized before this guard. Assemble only legacy call
+// fragments; never accept a placeholder, ambiguous type or incomplete JSON.
+#[derive(Default)]
+struct LegacyFunctionEvidence {
+    name: String,
+    arguments: String,
+    invalid: bool,
+    finished: bool,
+}
+impl LegacyFunctionEvidence {
+    fn observe_frame(&mut self, value: &Value) {
+        if self.invalid { return; }
+        if value.get("error").is_some_and(|v| !v.is_null()) {
+            self.invalid = true;
+            return;
+        }
+        // The quality guard currently observes the first choice only. Do not
+        // broaden that behavior: newly recognized legacy calls require one
+        // explicit, stable canonical choice index 0 throughout. Usage-only
+        // frames have no choice and do not affect this evidence.
+        let Some(choices) = value.get("choices") else { return; };
+        let Some(choices) = choices.as_array() else { self.invalid = true; return; };
+        if choices.is_empty() { return; }
+        if choices.len() != 1 || choices[0].get("index").and_then(Value::as_u64) != Some(0) {
+            self.invalid = true;
+            return;
+        }
+        let choice = &choices[0];
+        if crate::router::core::has_meaningful_choice_error(choice) {
+            self.invalid = true;
+            return;
+        }
+        let terminal = choice.get("finish_reason").filter(|v| !v.is_null());
+        if terminal.is_some_and(|v| v.as_str() == Some("error")) {
+            self.invalid = true;
+            return;
+        }
+        if self.finished {
+            // Match SSE completion-evidence has_output: nonempty non-role
+            // output after a terminal invalidates the previous terminal.
+            let later_output = choice.get("delta").and_then(Value::as_object)
+                .is_some_and(|delta| delta.iter().any(|(key, value)| {
+                    key != "role" && match value {
+                        Value::Null => false,
+                        Value::String(s) => !s.is_empty(),
+                        Value::Array(a) => !a.is_empty(),
+                        Value::Object(o) => !o.is_empty(),
+                        _ => true,
+                    }
+                }));
+            if later_output || terminal.is_some_and(|v| v.as_str() != Some("function_call")) {
+                self.invalid = true;
+            }
+            // No accumulation after the terminal, including harmless empty
+            // and role-only frames; usage-only frames already returned above.
+            return;
+        }
+        let call = choice.pointer("/delta/function_call").filter(|v| !v.is_null());
+        if let Some(call) = call {
+            if !call.is_object() { self.invalid = true; return; }
+            for (field, target, cap) in [
+                ("name", &mut self.name, 256usize),
+                ("arguments", &mut self.arguments, 4 * 1024 * 1024usize),
+            ] {
+                match call.get(field) {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(fragment)) if target.len().saturating_add(fragment.len()) <= cap => target.push_str(fragment),
+                    _ => { self.invalid = true; return; }
+                }
+            }
+        }
+        if let Some(reason) = terminal {
+            self.finished = reason.as_str() == Some("function_call");
+            if !self.finished { self.invalid = true; }
+        }
+    }
+    fn valid(&self) -> bool {
+        !self.invalid && self.finished
+            && crate::router::core::valid_legacy_function_parts(&self.name, &self.arguments)
+    }
+}
+
 pub struct StreamQualityGuard {
     config: QualityGuardConfig,
     text: String,
@@ -293,6 +378,7 @@ pub struct StreamQualityGuard {
     /// ⚠️ 没有这个字段，模型直接给 `tool_calls`（`content` 为 `null`）的
     /// 流式响应会被 `finish()` 判成空正文。见 `finish()` 的注释。
     has_tool_calls: bool,
+    legacy_function: LegacyFunctionEvidence,
 }
 
 impl StreamQualityGuard {
@@ -304,6 +390,7 @@ impl StreamQualityGuard {
             pending: String::new(),
             decided: false,
             has_tool_calls: false,
+            legacy_function: LegacyFunctionEvidence::default(),
         }
     }
 
@@ -324,7 +411,7 @@ impl StreamQualityGuard {
                 break; // 不完整行，留到下一批
             }
             consumed += line.len();
-            let (delta, reasoning_delta, tool_calls) = line_deltas(line);
+            let (delta, reasoning_delta, tool_calls) = line_deltas(line, &mut self.legacy_function);
             content.push_str(&delta);
             reasoning.push_str(&reasoning_delta);
             saw_tool_calls |= tool_calls;
@@ -379,7 +466,7 @@ impl StreamQualityGuard {
             // 被判 `empty_content`，成功率被拉低，控制台把它们显示成
             // 「异常」——而网关自己的 `/admin/models/available` 说它们
             // 全是 `available`。工具调用不是失败，是正常响应。
-            if self.has_tool_calls {
+            if self.has_tool_calls || self.legacy_function.valid() {
                 return None;
             }
             if !self.reasoning.trim().is_empty() {
@@ -401,7 +488,7 @@ impl StreamQualityGuard {
 /// 第三个返回值是 `tool_calls` 非空，不是 `content` 非空。模型直接给工具
 /// 调用时 `content` 是 `null`、`tool_calls` 才有值 —— 忽略它会把合法响应
 /// 判成空正文（见 `finish()` 的注释）。
-fn line_deltas(line: &str) -> (String, String, bool) {
+fn line_deltas(line: &str, legacy: &mut LegacyFunctionEvidence) -> (String, String, bool) {
     let line = line.trim();
     let Some(payload) = line.strip_prefix("data:") else {
         return (String::new(), String::new(), false);
@@ -413,9 +500,8 @@ fn line_deltas(line: &str) -> (String, String, bool) {
     let Ok(value) = serde_json::from_str::<Value>(payload) else {
         return (String::new(), String::new(), false);
     };
-    let delta = value
-        .get("choices")
-        .and_then(|choices| choices.get(0))
+    legacy.observe_frame(&value);
+    let delta = value.get("choices").and_then(|choices| choices.get(0))
         .and_then(|choice| choice.get("delta"));
     let Some(delta) = delta else {
         return (String::new(), String::new(), false);
@@ -662,5 +748,127 @@ mod tests {
         let tool = b"data: {\"choices\":[{\"delta\":{\"content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]}}]}\n\n";
         assert!(guard.push(tool).is_none());
         assert_eq!(guard.finish(), None);
+    }
+}
+
+#[cfg(test)]
+mod legacy_function_quality_tests {
+    use super::*;
+    fn feed_frame(guard: &mut StreamQualityGuard, frame: Value) {
+        let frame = format!("data: {}\n\n", frame);
+        assert!(guard.push(frame.as_bytes()).is_none());
+    }
+    fn feed(guard: &mut StreamQualityGuard, mut choice: Value) {
+        choice["index"] = serde_json::json!(0);
+        feed_frame(guard, serde_json::json!({"choices":[choice]}));
+    }
+    #[test]
+    fn legacy_nonstream_quality_requires_complete_named_object() {
+        let cfg = QualityGuardConfig { enabled: true, min_chars: 500, repeat_threshold: 3, window_chars: 2000, max_wait_ms: 800 };
+        for (call, finish, accepted) in [
+            (serde_json::json!({"name":"lookup","arguments":"{}"}), "function_call", true),
+            (serde_json::json!({"name":"","arguments":""}), "function_call", false),
+            (serde_json::json!({"name":"lookup","arguments":"{"}), "function_call", false),
+            (serde_json::json!({"name":"lookup","arguments":"[]"}), "function_call", false),
+            (serde_json::Value::Null, "function_call", false),
+            (serde_json::json!({"name":"lookup","arguments":"{}"}), "error", false),
+        ] {
+            let body = serde_json::json!({"choices":[{"message":{"content":null,"function_call":call},"finish_reason":finish}]});
+            assert_eq!(detect_response_quality(&body, &cfg).is_none(), accepted, "{body}");
+        }
+    }
+
+    #[test]
+    fn legacy_nonstream_does_not_promote_error_payloads() {
+        let cfg = QualityGuardConfig { enabled: true, min_chars: 500, repeat_threshold: 3, window_chars: 2000, max_wait_ms: 800 };
+        let mut body = serde_json::json!({"choices":[{"message":{"content":null,"function_call":{"name":"lookup","arguments":"{}"}},"finish_reason":"function_call"}]});
+        assert!(detect_response_quality(&body, &cfg).is_none());
+        body["choices"][0]["error"] = serde_json::json!({"message":"upstream error"});
+        assert!(detect_response_quality(&body, &cfg).is_some());
+        body["choices"][0]["error"] = serde_json::Value::Null;
+        body["error"] = serde_json::json!({"message":"upstream error"});
+        assert!(detect_response_quality(&body, &cfg).is_some());
+    }
+
+    #[test]
+    fn legacy_fragment_assembly_requires_terminal_named_object() {
+        for (name, a, b, terminal, accepted) in [
+            ("lookup", "{\"city\":", "\"Tokyo\"}", "function_call", true),
+            ("lookup", "{", "}", "function_call", true),
+            ("", "", "", "function_call", false),
+            ("lookup", "{", "", "function_call", false),
+            ("lookup", "[", "]", "function_call", false),
+            ("lookup", "{", "}", "error", false),
+            ("lookup", "{", "}", "stop", false),
+        ] {
+            let mut guard = StreamQualityGuard::new(QualityGuardConfig { enabled: true, min_chars: 500, repeat_threshold: 3, window_chars: 2000, max_wait_ms: 800 });
+            feed(&mut guard, serde_json::json!({"delta":{"content":null,"function_call":{"name":name,"arguments":a}}}));
+            feed(&mut guard, serde_json::json!({"delta":{"function_call":{"arguments":b}}}));
+            feed(&mut guard, serde_json::json!({"delta":{},"finish_reason":terminal}));
+            assert_eq!(guard.finish().is_none(), accepted, "{name} {a} {b} {terminal}");
+        }
+    }
+
+    #[test]
+    fn legacy_stream_rejects_ambiguous_choice_and_stale_terminal() {
+        let cfg = || QualityGuardConfig { enabled: true, min_chars: 500, repeat_threshold: 3, window_chars: 2000, max_wait_ms: 800 };
+        let name = serde_json::json!({"index":0,"delta":{"function_call":{"name":"lookup"}}});
+        let args = serde_json::json!({"index":0,"delta":{"function_call":{"arguments":"{}"}}});
+        let terminal = serde_json::json!({"index":0,"delta":{},"finish_reason":"function_call"});
+        let mut other = args.clone(); other["index"] = serde_json::json!(1);
+        let mut missing = args.clone(); missing.as_object_mut().unwrap().remove("index");
+        let mut nested = terminal.clone(); nested["error"] = serde_json::json!({"message":"upstream error"});
+        let cases = [
+            vec![serde_json::json!({"choices":[name.clone()]}), serde_json::json!({"choices":[other.clone()]}), serde_json::json!({"choices":[terminal.clone()]})],
+            vec![serde_json::json!({"choices":[name.clone(),other.clone()]}), serde_json::json!({"choices":[other.clone(),args.clone()]}), serde_json::json!({"choices":[terminal.clone()]})],
+            vec![serde_json::json!({"choices":[name.clone()]}), serde_json::json!({"choices":[missing]}), serde_json::json!({"choices":[terminal.clone()]})],
+            vec![serde_json::json!({"choices":[name.clone()]}), serde_json::json!({"choices":[terminal.clone()]}), serde_json::json!({"choices":[args.clone()]})],
+            vec![serde_json::json!({"choices":[name.clone()]}), serde_json::json!({"choices":[args.clone()]}), serde_json::json!({"choices":[nested]})],
+            vec![serde_json::json!({"choices":[name.clone()]}), serde_json::json!({"choices":[args.clone()]}), serde_json::json!({"choices":[terminal.clone()],"error":{"message":"upstream error"}})],
+            vec![serde_json::json!({"choices":[name.clone()]}), serde_json::json!({"choices":[args.clone()]})],
+        ];
+        for frames in cases {
+            let mut guard = StreamQualityGuard::new(cfg());
+            for frame in frames { feed_frame(&mut guard, frame); }
+            assert!(guard.push(b"data: [DONE]\n\n").is_none());
+            assert!(guard.finish().is_some());
+        }
+        let mut guard = StreamQualityGuard::new(cfg());
+        feed(&mut guard, serde_json::json!({"delta":{"function_call":{"name":"look","arguments":"{"}}}));
+        feed(&mut guard, serde_json::json!({"delta":{"function_call":{"name":"up","arguments":"}"}}}));
+        feed_frame(&mut guard, serde_json::json!({"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}));
+        feed_frame(&mut guard, serde_json::json!({"choices":[terminal.clone()]}));
+        assert!(guard.finish().is_none());
+
+        let mut guard = StreamQualityGuard::new(cfg());
+        feed(&mut guard, serde_json::json!({"delta":{"function_call":{"name":"x".repeat(257),"arguments":"{}"}}}));
+        feed_frame(&mut guard, serde_json::json!({"choices":[terminal.clone()]}));
+        assert!(guard.finish().is_some());
+        // Exercise argument cap directly without allocating an additional huge SSE frame.
+        let mut evidence = LegacyFunctionEvidence::default();
+        evidence.arguments = " ".repeat(4 * 1024 * 1024);
+        evidence.observe_frame(&serde_json::json!({"choices":[{"index":0,"delta":{"function_call":{"name":"lookup","arguments":"{}"}}}]}));
+        assert!(evidence.invalid && !evidence.valid());
+    }
+
+    #[test]
+    fn legacy_terminal_rejects_later_nonrole_output_but_allows_metadata() {
+        let cfg = || QualityGuardConfig { enabled: true, min_chars: 500, repeat_threshold: 3, window_chars: 2000, max_wait_ms: 800 };
+        for (delta, accepted) in [
+            (serde_json::json!({"reasoning_content":"late thinking"}), false),
+            (serde_json::json!({"vendor_extension":{"value":1}}), false),
+            (serde_json::json!({"vendor_extension":false}), false),
+            (serde_json::json!({"role":"assistant"}), true),
+            (serde_json::json!({}), true),
+            (serde_json::json!({"content":null,"reasoning_content":"","vendor_extension":[],"other":{}}), true),
+        ] {
+            let mut guard = StreamQualityGuard::new(cfg());
+            feed(&mut guard, serde_json::json!({"delta":{"function_call":{"name":"lookup","arguments":"{}"}}}));
+            feed(&mut guard, serde_json::json!({"delta":{},"finish_reason":"function_call"}));
+            feed(&mut guard, serde_json::json!({"delta":delta}));
+            feed_frame(&mut guard, serde_json::json!({"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}));
+            assert!(guard.push(b"data: [DONE]\n\n").is_none());
+            assert_eq!(guard.finish().is_none(), accepted, "late output must not inherit stale terminal");
+        }
     }
 }
