@@ -1428,8 +1428,13 @@ impl crate::Router {
         &self,
         request: &ChatCompletionRequest,
     ) -> ChatCompletionRequest {
+        let before_shape = crate::models::context_shape_diagnostics_enabled()
+            .then(|| crate::models::context_shape(request));
         let cfg = &self.config.load().context_compression;
         if !cfg.enabled {
+            if let Some(shape) = &before_shape {
+                crate::models::log_context_shape(shape, shape, false);
+            }
             return request.clone();
         }
         let started = std::time::Instant::now();
@@ -1464,6 +1469,10 @@ impl crate::Router {
                 saved_pct = (100.0 * (before - after) as f64 / before.max(1) as f64) as u32,
                 "context compression applied (rtk)"
             );
+        }
+        if let Some(before_shape) = before_shape.filter(|shape| shape.should_log()) {
+            let after_shape = crate::models::context_shape(&compressed);
+            crate::models::log_context_shape(&before_shape, &after_shape, true);
         }
         compressed
     }

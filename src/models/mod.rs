@@ -100,6 +100,110 @@ pub fn request_has_vision(messages: &[ChatMessage]) -> bool {
     messages.iter().any(message_has_vision)
 }
 
+/// Bounded, content-free context diagnostic. Byte counts describe only plain
+/// UTF-8 message strings; arrays, objects, tools and metadata are not tokenized.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct ContextShape {
+    pub message_count: usize,
+    pub plain_utf8_bytes: usize,
+    pub system_developer_bytes: usize,
+    pub user_bytes: usize,
+    pub assistant_bytes: usize,
+    pub tool_bytes: usize,
+    pub other_role_bytes: usize,
+    pub non_string_content: usize,
+    pub tool_call_messages: usize,
+    pub declared_tools: Option<usize>,
+}
+
+pub(crate) fn context_shape(request: &ChatCompletionRequest) -> ContextShape {
+    let mut shape = ContextShape {
+        message_count: request.messages.len(),
+        declared_tools: request.extra.get("tools").and_then(serde_json::Value::as_array).map(Vec::len),
+        ..Default::default()
+    };
+    for message in &request.messages {
+        if message.tool_calls.is_some() {
+            shape.tool_call_messages += 1;
+        }
+        let Some(text) = message.content.as_str() else {
+            shape.non_string_content += 1;
+            continue;
+        };
+        let bytes = text.len();
+        shape.plain_utf8_bytes = shape.plain_utf8_bytes.saturating_add(bytes);
+        let bucket = match message.role.as_str() {
+            "system" | "developer" => &mut shape.system_developer_bytes,
+            "user" => &mut shape.user_bytes,
+            "assistant" => &mut shape.assistant_bytes,
+            "tool" => &mut shape.tool_bytes,
+            _ => &mut shape.other_role_bytes,
+        };
+        *bucket = (*bucket).saturating_add(bytes);
+    }
+    shape
+}
+
+impl ContextShape {
+    pub(crate) fn should_log(&self) -> bool {
+        self.plain_utf8_bytes >= 64 * 1024 || self.message_count >= 128
+    }
+}
+
+pub(crate) fn context_shape_diagnostics_enabled() -> bool {
+    tracing::enabled!(target: "harbor.context_shape", tracing::Level::INFO)
+}
+
+pub(crate) fn log_context_shape(before: &ContextShape, after: &ContextShape, rtk_enabled: bool) {
+    // Keep routine small requests out of the diagnostic feed.
+    if !before.should_log() {
+        return;
+    }
+    tracing::info!(target: "harbor.context_shape",
+        observation_id = ?crate::live_flow::observation_id(),
+        stage = "request_context_shape",
+        shape_scope = "normalized_chat_request_before_after_rtk",
+        rtk_enabled,
+        before = %serde_json::json!(before),
+        after = %serde_json::json!(after),
+        "Plain UTF-8 message shape, excludes structured content and tool schemas"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn context_shape_counts_utf8_without_touching_content_or_structured_fields() {
+    let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model":"fixture","tools":[{"type":"function"}],
+        "messages":[
+            {"role":"system","content":"s"},
+            {"role":"developer","content":"d"},
+            {"role":"user","content":"汉字"},
+            {"role":"assistant","content":null,"tool_calls":[{"id":"call_test"}]},
+            {"role":"tool","content":"abc"},
+            {"role":"assistant","content":"ok"},
+            {"role":"other","content":[{"type":"text","text":"not counted"}]}
+        ]
+    })).unwrap();
+    let unchanged = serde_json::to_value(&request).unwrap();
+    let shape = context_shape(&request);
+    assert_eq!(shape.message_count, 7);
+    assert_eq!(shape.plain_utf8_bytes, 13);
+    assert_eq!(shape.system_developer_bytes, 2);
+    assert_eq!(shape.user_bytes, 6);
+    assert_eq!(shape.assistant_bytes, 2);
+    assert_eq!(shape.tool_bytes, 3);
+    assert_eq!(shape.other_role_bytes, 0);
+    assert_eq!(shape.non_string_content, 2);
+    assert_eq!(shape.tool_call_messages, 1);
+    assert_eq!(shape.declared_tools, Some(1));
+    assert!(!shape.should_log());
+    assert!(ContextShape { plain_utf8_bytes: 64 * 1024, ..Default::default() }.should_log());
+    assert!(ContextShape { message_count: 128, ..Default::default() }.should_log());
+    assert!(!ContextShape { plain_utf8_bytes: 64 * 1024 - 1, message_count: 127, ..Default::default() }.should_log());
+    assert_eq!(serde_json::to_value(&request).unwrap(), unchanged);
+}
+
 /// Extract total token counts from a chat completion response body.
 pub fn extract_usage(body: &serde_json::Value) -> (Option<u32>, Option<u32>) {
     let usage = body.get("usage");
