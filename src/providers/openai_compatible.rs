@@ -52,6 +52,42 @@ fn inject_stream_usage(request: &mut ChatCompletionRequest, enabled: bool, provi
     );
 }
 
+/// A deployed platform was observed rejecting omitted function.parameters.
+/// Match the actual TLS endpoint, never the operator's arbitrary channel name.
+fn requires_explicit_tool_parameters(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).ok().is_some_and(|url| {
+        url.scheme() == "https" && url.host_str() == Some("apihub.agnes-ai.com")
+            && url.port_or_known_default() == Some(443)
+            && url.username().is_empty() && url.password().is_none()
+    })
+}
+
+/// The Chat API permits omission for a function with no parameters. Materialize
+/// only this equivalent declaration when the upstream requires it; do not
+/// "repair" explicit null, existing schemas, malformed tools or arguments.
+fn materialize_missing_tool_parameters(request: &mut ChatCompletionRequest) {
+    let Some(tools) = request.extra.get_mut("tools").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for tool in tools {
+        if tool.get("type").and_then(Value::as_str) != Some("function") {
+            continue;
+        }
+        let Some(function) = tool.get_mut("function").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if function.get("name").and_then(Value::as_str)
+            .is_some_and(|name| !name.is_empty() && name.len() <= 64
+                && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')))
+            && !function.contains_key("parameters")
+        {
+            function.insert("parameters".into(), json!({
+                "type": "object", "properties": {}, "additionalProperties": false
+            }));
+        }
+    }
+}
+
 fn clamp_request_limits(provider: &str, request: &mut ChatCompletionRequest) {
     if let Some(max_tokens) = request.max_tokens
         && max_tokens > MAX_SAFE_COMPLETION_TOKENS
@@ -137,6 +173,7 @@ pub struct OpenAiCompatibleProvider {
     auth_header: Option<String>,
     /// 是否在发往上游前剥离消息里的 reasoning 字段（见 ProviderConfig 同名项）
     strip_reasoning_content: bool,
+    requires_explicit_tool_parameters: bool,
     /// 流式请求是否注入 `stream_options.include_usage`（A1；见 ProviderConfig 同名项）
     request_stream_usage: bool,
 }
@@ -184,8 +221,22 @@ impl OpenAiCompatibleProvider {
             timeout_seconds: config.timeout_seconds,
             priority: config.priority,
             strip_reasoning_content: config.strip_reasoning_content,
+            requires_explicit_tool_parameters: requires_explicit_tool_parameters(&config.base_url),
             // 缺省 None = 注入开启（A1：上游实测全绿；个别渠道可显式关）
             request_stream_usage: config.request_stream_usage.unwrap_or(true),
+        }
+    }
+
+    // Only the in-process test fixture may opt a loopback mock into the
+    // observed capability. Production activation is the actual endpoint above.
+    #[cfg(test)]
+    pub(crate) fn require_tool_parameters_for_fixture(&mut self) {
+        self.requires_explicit_tool_parameters = true;
+    }
+
+    fn apply_tool_parameters_compatibility(&self, request: &mut ChatCompletionRequest) {
+        if self.requires_explicit_tool_parameters {
+            materialize_missing_tool_parameters(request);
         }
     }
 
@@ -284,6 +335,7 @@ impl Provider for OpenAiCompatibleProvider {
     fn base_url(&self) -> &str {
         &self.base_url
     }
+    fn nonstream_chat_usage_is_raw(&self) -> bool { true }
     fn health_check_model(&self) -> &str {
         &self.health_check_model
     }
@@ -374,6 +426,7 @@ impl Provider for OpenAiCompatibleProvider {
     ) -> GatewayResult<ChatResponse> {
         self.protect_chat_request(&mut request)?;
         strip_unsupported_extra_fields(&mut request, self.strip_reasoning_content);
+        self.apply_tool_parameters_compatibility(&mut request);
         clamp_request_limits(&self.name, &mut request);
         let url = endpoint_url(&self.base_url, "chat/completions");
         let client = http_client(self.timeout_seconds, self.proxy_url.as_deref())?;
@@ -391,6 +444,7 @@ impl Provider for OpenAiCompatibleProvider {
         let (status, is_success, retry_after_seconds, body) =
             parse_json_body(resp, &self.name, "chat/completions").await?;
         if !is_success {
+            crate::live_flow::received_http_error(status);
             return Err(json_http_error(status, &body, retry_after_seconds));
         }
 
@@ -404,6 +458,7 @@ impl Provider for OpenAiCompatibleProvider {
     ) -> GatewayResult<StreamResponse> {
         self.protect_chat_request(&mut request)?;
         strip_unsupported_extra_fields(&mut request, self.strip_reasoning_content);
+        self.apply_tool_parameters_compatibility(&mut request);
         clamp_request_limits(&self.name, &mut request);
         let mut stream_request = request.clone();
         stream_request.stream = Some(true);
@@ -427,6 +482,7 @@ impl Provider for OpenAiCompatibleProvider {
             let status = resp.status().as_u16();
             let retry_after_seconds = retry_after_seconds(resp.headers());
             let body = resp.text().await.unwrap_or_default();
+            crate::live_flow::received_http_error(status);
             return Err(GatewayError::http_error(status, body, retry_after_seconds));
         }
 
@@ -618,6 +674,62 @@ fn cloudflare_requires_paid_plan(model: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omitted_tool_parameters_compatibility_is_endpoint_scoped_and_lossless() {
+        assert!(requires_explicit_tool_parameters("https://apihub.agnes-ai.com/v1"));
+        assert!(requires_explicit_tool_parameters("https://APIHUB.AGNES-AI.COM/v1"));
+        assert!(requires_explicit_tool_parameters("https://apihub.agnes-ai.com:443/v1"));
+        for other in [
+            "http://apihub.agnes-ai.com/v1",
+            "https://apihub.agnes-ai.com:8443/v1",
+            "https://user@apihub.agnes-ai.com/v1",
+            "https://apihub.agnes-ai.com.example.invalid/v1",
+            "https://other.example.invalid/apihub.agnes-ai.com",
+            "https://apihub.agnes-ai.com@other.example.invalid/v1",
+            "http://127.0.0.1:12345/v1",
+        ] {
+            assert!(!requires_explicit_tool_parameters(other));
+        }
+        let cfg: ProviderConfig = serde_yaml::from_str(
+            "type: openai_compatible\nbase_url: http://127.0.0.1:12345/v1\n"
+        ).unwrap();
+        assert!(!OpenAiCompatibleProvider::new("agnes_ai", &cfg).requires_explicit_tool_parameters);
+        let input = json!({
+            "model": "fixture", "messages": [{"role":"user","content":"probe"}],
+            "tools":[
+                {"type":"function","function":{"name":"zero","description":"empty","strict":true}},
+                {"type":"function","function":{"name":"null_schema","parameters":null}},
+                {"type":"function","function":{"name":"bad_schema","parameters":42}},
+                {"type":"function","function":{"name":"existing","parameters":{}}},
+                {"type":"function","function":{"name":"complex","parameters":{"type":"object","properties":{"n":{"type":"integer","enum":[1,2]}},"required":["n"],"additionalProperties":false}}},
+                {"type":"custom","name":"opaque","format":{"type":"text"}},
+                {"type":"function","function":{"name":" "}},
+                {"type":"function","function":{"name":"vendor@tool"}},
+                {"type":"function","function":{"name":"vendor/tool"}},
+                {"type":"function","function":{"name":"你好"}},
+                {"type":"function","function":{"name":"x".repeat(65)}},
+                {"type":"function","function":null},
+                {"type":"function","function":{"description":"no name"}}
+            ],
+            "functions":[{"name":"legacy"}],
+            "tool_choice":{"type":"function","function":{"name":"zero"}}
+        });
+        let mut request: ChatCompletionRequest = serde_json::from_value(input.clone()).unwrap();
+        let before = serde_json::to_value(&request).unwrap();
+        let mut expected = before.clone();
+        expected["tools"][0]["function"]["parameters"] =
+            json!({"type":"object","properties":{},"additionalProperties":false});
+        materialize_missing_tool_parameters(&mut request);
+        assert_eq!(serde_json::to_value(&request).unwrap(), expected);
+        materialize_missing_tool_parameters(&mut request);
+        assert_eq!(serde_json::to_value(&request).unwrap(), expected);
+        for v in [json!(null), json!(42), json!({"type":"function"})] {
+            request.extra.insert("tools".into(), v.clone());
+            materialize_missing_tool_parameters(&mut request);
+            assert_eq!(request.extra.get("tools"), Some(&v));
+        }
+    }
 
     #[tokio::test]
     async fn json_chat_and_responses_keep_shared_429_scope_and_retry_after() {

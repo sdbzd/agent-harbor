@@ -337,6 +337,27 @@ pub async fn admin_metadata_request_traces(
     }
 }
 
+pub async fn admin_metadata_observed_request_trace(
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+    use axum::http::StatusCode;
+    if !id.strip_prefix("flow-").is_some_and(|raw| {
+        uuid::Uuid::parse_str(raw).is_ok_and(|parsed| parsed.hyphenated().to_string() == raw)
+    }) {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "Invalid observation ID" })));
+    }
+    let Some(ref meta) = state.model_meta else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "Trace store unavailable" })));
+    };
+    match meta.get_observed_request_trace(&id) {
+        Ok(trace) => (StatusCode::OK, Json(serde_json::json!({
+            "observation_id": id, "found": trace.is_some(), "trace": trace,
+        }))),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "Trace lookup failed" }))),
+    }
+}
+
 pub async fn admin_metadata_attempts_analyze(
     State(state): State<AppState>,
     Query(query): Query<AttemptAnalysisQuery>,

@@ -78,6 +78,13 @@ pub(super) fn select_model_candidates_with_profile(
         let mut known = inventory.iter().filter(|(provider, model)|
             provider_allowed(provider, &constraints) && model == requested).peekable();
         if known.peek().is_none() {
+            // A credential rejected by upstream still has known exact model
+            // inventory. Do not turn temporary unavailability (manual Key
+            // recovery) into model deletion. This is only error classification;
+            // candidate collection and the effective model catalog are unchanged.
+            if has_released_auth_disabled_model(state, requested, &constraints) {
+                return Err(GatewayError::AllProvidersFailed);
+            }
             return Err(GatewayError::ModelNotFound(request.model.clone()));
         }
         let gates = state.provider_gates.read();
@@ -92,6 +99,41 @@ pub(super) fn select_model_candidates_with_profile(
     }
 
     Ok(selections)
+}
+
+/// Diagnose an exact released free model that has only auth-disabled
+/// credential evidence. Do not reveal policy-excluded or unconfirmed models.
+fn has_released_auth_disabled_model(state: &AppState, requested: &str, constraints: &RouteConstraints) -> bool {
+    let providers = state.keyhub.auth_disabled_free_model_providers(requested);
+    if providers.is_empty() { return false; }
+    let config = state.config.load();
+    let gates = state.provider_gates.read().clone();
+    let allowlist = crate::model_allowlist::allowlist();
+    providers.into_iter().any(|provider| {
+        if !provider_allowed(&provider, constraints)
+            || !constraints.group_allows_model(&provider, requested)
+            || crate::provider_blocked_by_disabled_group(state, &provider)
+            || crate::model_blocked_by_disabled_group(state, requested)
+            || !gate_permits(&gates, &provider, requested)
+            || !crate::router::core::model_confirmed_free(&config.routing, &provider, requested)
+            || (allowlist.is_enabled() && !allowlist.permits_on(requested, &provider)) {
+            return false;
+        }
+        let Some(pcfg) = config.providers.get(&provider).filter(|p| p.enabled) else {
+            return false;
+        };
+        if crate::providers::openai_compatible::is_openrouter(&provider, &pcfg.base_url)
+            && !crate::providers::openai_compatible::is_openrouter_free_model(requested) {
+            return false;
+        }
+        // Unlike try_get_model, this bounded pricing reader distinguishes a
+        // missing row from a busy lock or failed query. Never disclose model
+        // knowledge if a present metadata store cannot establish the price.
+        match state.model_meta.as_ref() {
+            Some(store) => matches!(store.model_has_positive_price(&provider, requested), Ok(false)),
+            None => true,
+        }
+    })
 }
 
 /// Log virtual Auto plans, not secrets or request inputs. Counts are
@@ -401,6 +443,11 @@ fn realtime_preview_enabled() -> bool {
     matches!(std::env::var("HARBOR_REALTIME_PREVIEW").as_deref(), Ok("1"))
 }
 
+pub(super) fn realtime_throughput_guard_enabled() -> bool {
+    realtime_preview_enabled()
+        && matches!(std::env::var("HARBOR_REALTIME_THROUGHPUT_GUARD").as_deref(), Ok("1"))
+}
+
 pub(super) fn collect_candidates(
     state: &AppState,
     exact_model: Option<&str>,
@@ -589,15 +636,10 @@ pub(super) fn rank_candidates(
     constraints: &RouteConstraints,
     exact_model: Option<&str>,
 ) -> Vec<scoring::ScoredCandidate> {
-    let mut ranked = if realtime_preview_enabled() {
-        let mut leases = std::collections::HashMap::new();
-        scoring::realtime_candidates(profile, candidates, constraints, |candidate| {
-            let key = candidate.api_key.as_deref()?;
-            leases.entry(candidate.provider.clone()).or_insert_with(||
-                state.keyhub.dispatch_load_by_provider(&candidate.provider))
-                .get(&key_fingerprint(key)).copied()
-        })
-    } else {
+    let realtime = realtime_preview_enabled();
+    let guard = realtime && profile.streaming && exact_model.is_none()
+        && realtime_throughput_guard_enabled();
+    if !realtime || guard {
         // One estimate per provider/model per selection pass, not per credential.
         let mut estimates = std::collections::HashMap::new();
         for candidate in &mut candidates {
@@ -605,6 +647,39 @@ pub(super) fn rank_candidates(
                 .or_insert_with(|| state.scoring.adaptive_learning.estimate(
                     &candidate.provider, &candidate.model, profile));
         }
+    }
+    let mut ranked = if realtime {
+        let mut leases = std::collections::HashMap::new();
+        let mut providers = std::collections::HashMap::new();
+        scoring::realtime_candidates(profile, candidates, constraints, guard, |candidate| {
+            use scoring::PreviewCircuit as State;
+            let key_id = key_fingerprint(candidate.api_key.as_deref()?);
+            let (cap, live) = leases.entry(candidate.provider.clone()).or_insert_with(||
+                state.keyhub.dispatch_load_by_provider(&candidate.provider));
+            let count = live.get(&key_id).copied()?;
+            let circuit = if guard {
+                let registry = &state.circuit_breaker_registry;
+                let view = |name: &str| {
+                    match registry.get(name).map(|cb| cb.peek()) {
+                        Some((false, _)) => State::Blocked,
+                        Some((true, crate::circuit_breaker::CircuitState::Open
+                            | crate::circuit_breaker::CircuitState::HalfOpen)) => State::ProbeReady,
+                        _ => State::Closed,
+                    }
+                };
+                let provider_cb = format!("{}::{}", candidate.provider, candidate.model);
+                let provider_state = *providers.entry(provider_cb.clone())
+                    .or_insert_with(|| view(&provider_cb));
+                if provider_state == State::Blocked { State::Blocked } else {
+                    let key_state = view(&format!("{provider_cb}::{key_id}"));
+                    if key_state == State::Closed { provider_state } else { key_state }
+                }
+            } else { State::Closed };
+            // These are read-only hints: only the later actual dispatch may
+            // claim a circuit probe and reserve a Key.
+            Some((count, *cap, circuit))
+        })
+    } else {
         score_candidates(profile, candidates, constraints)
     };
     let Some(requested) = exact_model else { return ranked; };
