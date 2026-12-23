@@ -23,10 +23,16 @@ use tokio::{
 };
 
 const QUEUE_CAPACITY: usize = 1024;
+// These bound captured records and score work, not the caller's prebuilt Vec.
+const MAX_CAPTURE_CANDIDATES: usize = 128;
+const MAX_CAPTURE_ATTEMPTS: usize = 64;
+const MAX_CAPTURE_PROVIDER_BYTES: usize = 128;
+const MAX_CAPTURE_MODEL_BYTES: usize = 512;
 
 pub(crate) struct Shadow {
     state: Mutex<state::State>,
     ids: RandomState,
+    generation: String,
     tx: mpsc::Sender<Message>,
     counters: Arc<Counters>,
 }
@@ -35,6 +41,7 @@ pub(crate) struct Shadow {
 struct Counters {
     log_drops: AtomicU64,
     state_drops: AtomicU64,
+    capture_limit_drops: AtomicU64,
 }
 
 enum Message {
@@ -67,6 +74,7 @@ impl Shadow {
         let shadow = Self {
             state: Mutex::new(state::State::default()),
             ids: RandomState::new(),
+            generation: uuid::Uuid::new_v4().to_string(),
             tx,
             counters: Arc::default(),
         };
@@ -75,7 +83,7 @@ impl Shadow {
 
     fn start(file: tokio::fs::File) -> Arc<Self> {
         let (shadow, rx) = Self::channel(QUEUE_CAPACITY);
-        tokio::spawn(write_log(file, rx, shadow.counters.clone()));
+        tokio::spawn(write_log(file, rx, shadow.counters.clone(), shadow.generation.clone()));
         shadow
     }
 
@@ -119,12 +127,13 @@ async fn write_log(
     mut file: tokio::fs::File,
     mut rx: mpsc::Receiver<Message>,
     counters: Arc<Counters>,
+    generation: String,
 ) {
     let mut report = tokio::time::interval(Duration::from_secs(30));
     let mut tick = tokio::time::interval(BATCH_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tick.tick().await;
-    let mut reported = (0, 0);
+    let mut reported = (0, 0, 0);
     let mut done = Vec::new();
     let mut batch = Vec::with_capacity(BATCH_BYTES);
     let mut pending = 0u64;
@@ -155,7 +164,7 @@ async fn write_log(
                 None => { flush = true; finished = true; }
             },
             _ = tick.tick() => { flush = true; },
-            _ = report.tick() => report_drops(&counters, &mut reported),
+            _ = report.tick() => report_drops(&counters, &generation, &mut reported),
         }
         if flush && pending != 0 {
             let result = async {
@@ -183,31 +192,40 @@ async fn write_log(
             }
         }
     }
-    report_drops(&counters, &mut reported);
+    report_drops(&counters, &generation, &mut reported);
     for sender in done { let _ = sender.send(()); }
 }
 
-fn report_drops(counters: &Counters, reported: &mut (u64, u64)) {
+fn report_drops(counters: &Counters, generation: &str, reported: &mut (u64, u64, u64)) {
     let current = (
         counters.log_drops.load(Ordering::Relaxed),
         counters.state_drops.load(Ordering::Relaxed),
+        counters.capture_limit_drops.load(Ordering::Relaxed),
     );
     if current != *reported {
         tracing::warn!(
             log_drops = current.0,
             state_drops = current.1,
-            "TinyBrain shadow drops (process totals)"
+            capture_limit_drops = current.2,
+            generation,
+            "TinyBrain shadow drops (generation totals)"
         );
         *reported = current;
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Route {
     provider: String,
     model: String,
     #[serde(serialize_with = "serialize_id")]
     key_id: u64,
+}
+
+impl Route {
+    fn within_capture_limits(&self) -> bool {
+        self.provider.len() <= MAX_CAPTURE_PROVIDER_BYTES && self.model.len() <= MAX_CAPTURE_MODEL_BYTES
+    }
 }
 
 fn serialize_id<S: Serializer>(id: &u64, serializer: S) -> Result<S::Ok, S::Error> {
@@ -226,14 +244,21 @@ struct Scored {
 #[derive(Serialize)]
 struct Outcome {
     attempt_index: i64,
+    dispatch_id: i64,
     #[serde(flatten)]
     route: Route,
     success: Option<bool>,
     headers_ms: Option<f64>,
+    attempt_elapsed_ms: f64,
 }
 
 #[derive(Serialize)]
 struct Record {
+    schema_version: u8,
+    generation: String,
+    decision_id: String,
+    // Wall time of capture within dispatch, not request overhead or caller Vec preparation.
+    score_capture_us: u64,
     request_id: String,
     ts: DateTime<Utc>,
     candidate_scope: &'static str,
@@ -243,6 +268,8 @@ struct Record {
     model_pick_index: usize,
     #[serde(serialize_with = "serialize_id")]
     actual_pick: u64,
+    actual_route: Route,
+    actual_candidate_index: Option<usize>,
     attempts: Vec<Outcome>,
 }
 
@@ -272,64 +299,85 @@ impl Request {
         candidates: impl FnOnce() -> Vec<Route>,
     ) -> Attempt {
         if index == 1 {
+            let capture_started = Instant::now();
             let candidates = candidates();
-            let features = self.0.shadow.state.try_lock().map(|state| {
-                let now = Instant::now();
-                let ts = Utc::now();
-                let features = candidates
-                    .iter()
-                    .map(|route| state.features(route, now, ts.hour()))
-                    .collect::<Vec<_>>();
-                (ts, features)
-            });
-            if let Some((ts, features)) = features {
-                let scored: Vec<_> = candidates
-                    .into_iter()
-                    .zip(features)
-                    .map(|(route, features)| {
-                        let (mlp_score, blend_score) = model::score(features);
-                        Scored {
-                            route,
-                            mlp_score,
-                            blend_score,
-                            cold_start: features[9] == 0.0,
-                        }
-                    })
-                    .collect();
-                // Reverse iteration with max_by preserves the first candidate on ties.
-                if let Some((pick, best)) = scored
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .max_by(|(_, a), (_, b)| a.blend_score.total_cmp(&b.blend_score))
-                {
-                    *self.0.record.lock() = Some(Record {
-                        request_id: self.0.observation_id.clone()
-                            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                        ts,
-                        candidate_scope: self.0.scope,
-                        model_pick: best.route.key_id,
-                        model_pick_index: pick,
-                        actual_pick: route.key_id,
-                        candidates: scored,
-                        attempts: Vec::new(),
-                    });
-                }
+            if candidates.len() > MAX_CAPTURE_CANDIDATES || !route.within_capture_limits()
+                || candidates.iter().any(|candidate| !candidate.within_capture_limits()) {
+                self.0.shadow.counters.capture_limit_drops.fetch_add(1, Ordering::Relaxed);
             } else {
-                self.0
-                    .shadow
-                    .counters
-                    .state_drops
-                    .fetch_add(1, Ordering::Relaxed);
+                let features = self.0.shadow.state.try_lock().map(|state| {
+                    let now = Instant::now();
+                    let ts = Utc::now();
+                    let features = candidates
+                        .iter()
+                        .map(|route| state.features(route, now, ts.hour()))
+                        .collect::<Vec<_>>();
+                    (ts, features)
+                });
+                if let Some((ts, features)) = features {
+                    let scored: Vec<_> = candidates
+                        .into_iter()
+                        .zip(features)
+                        .map(|(route, features)| {
+                            let (mlp_score, blend_score) = model::score(features);
+                            Scored {
+                                route,
+                                mlp_score,
+                                blend_score,
+                                cold_start: features[9] == 0.0,
+                            }
+                        })
+                        .collect();
+                    // Reverse iteration with max_by preserves the first candidate on ties.
+                    if let Some((pick, best)) = scored
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .max_by(|(_, a), (_, b)| a.blend_score.total_cmp(&b.blend_score))
+                    {
+                        let mut matches = scored.iter().enumerate().filter(|(_, candidate)| candidate.route == route);
+                        let first_match = matches.next().map(|(index, _)| index);
+                        let actual_candidate_index = first_match.filter(|_| matches.next().is_none());
+                        drop(matches);
+                        let mut record = Record {
+                            schema_version: 2,
+                            generation: self.0.shadow.generation.clone(),
+                            decision_id: uuid::Uuid::new_v4().to_string(),
+                            score_capture_us: 0,
+                            request_id: self.0.observation_id.clone()
+                                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                            ts,
+                            candidate_scope: self.0.scope,
+                            model_pick: best.route.key_id,
+                            model_pick_index: pick,
+                            actual_pick: route.key_id,
+                            actual_route: route.clone(),
+                            actual_candidate_index,
+                            candidates: scored,
+                            attempts: Vec::new(),
+                        };
+                        // Include candidate closure, feature capture, score and record construction.
+                        record.score_capture_us = capture_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                        *self.0.record.lock() = Some(record);
+                    }
+                } else {
+                    self.0
+                        .shadow
+                        .counters
+                        .state_drops
+                        .fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         Attempt {
             request: self.0.clone(),
             outcome: Some(Outcome {
                 attempt_index: index - 1,
+                dispatch_id: index,
                 route,
                 success: None,
                 headers_ms: None,
+                attempt_elapsed_ms: 0.0,
             }),
             dispatched: Instant::now(),
         }
@@ -360,6 +408,7 @@ impl Attempt {
     pub(crate) fn finish(&mut self, success: Option<bool>) {
         if let Some(mut outcome) = self.outcome.take() {
             outcome.success = success;
+            outcome.attempt_elapsed_ms = self.dispatched.elapsed().as_secs_f64() * 1000.0;
             if let Some(success) = success {
                 if let Some(mut state) = self.request.shadow.state.try_lock() {
                     state.observe(&outcome.route, self.dispatched, success, outcome.headers_ms);
@@ -371,8 +420,15 @@ impl Attempt {
                         .fetch_add(1, Ordering::Relaxed);
                 }
             }
-            if let Some(record) = self.request.record.lock().as_mut() {
-                record.attempts.push(outcome);
+            let mut capture = self.request.record.lock();
+            if let Some(record) = capture.as_mut() {
+                if record.attempts.len() >= MAX_CAPTURE_ATTEMPTS || !outcome.route.within_capture_limits() {
+                    // An incomplete record is not evidence: discard the entire capture.
+                    *capture = None;
+                    self.request.shadow.counters.capture_limit_drops.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    record.attempts.push(outcome);
+                }
             }
         }
     }
@@ -536,6 +592,105 @@ mod tests {
         shadow.shutdown().await;
     }
 
+
+    fn captured_json(
+        shadow: &Arc<Shadow>, rx: &mut mpsc::Receiver<Message>,
+        make_routes: impl FnOnce(&Request) -> (Route, Vec<Route>),
+    ) -> serde_json::Value {
+        let request = shadow.request("test");
+        let (actual, candidates) = make_routes(&request);
+        request.dispatch(1, actual, || candidates).finish(Some(true));
+        drop(request);
+        let Message::Record(record) = rx.try_recv().unwrap() else { panic!("expected record") };
+        serde_json::to_value(record).unwrap()
+    }
+
+    #[test]
+    fn phase1_generation_decision_and_exact_tuple_matching() {
+        let (shadow, mut rx) = Shadow::channel(4);
+        let (other_shadow, mut other_rx) = Shadow::channel(4);
+        let known = captured_json(&shadow, &mut rx, |request| {
+            let actual = request.route("actual-provider", "actual-model", "same-fixture-key");
+            let same_key_other_provider = request.route("different-provider", "actual-model", "same-fixture-key");
+            let same_key_other_model = request.route("actual-provider", "different-model", "same-fixture-key");
+            (actual.clone(), vec![same_key_other_provider, same_key_other_model, actual])
+        });
+        assert_eq!(known["actual_candidate_index"], 2);
+        let duplicate = captured_json(&shadow, &mut rx, |request| {
+            let actual = request.route("actual-provider", "actual-model", "same-fixture-key");
+            (actual.clone(), vec![actual.clone(), actual])
+        });
+        assert!(duplicate["actual_candidate_index"].is_null());
+        let absent = captured_json(&shadow, &mut rx, |request| {
+            let actual = request.route("actual-provider", "published-alias", "same-fixture-key");
+            let different = request.route("actual-provider", "configured-alias", "same-fixture-key");
+            (actual, vec![different])
+        });
+        assert!(absent["actual_candidate_index"].is_null());
+        assert_eq!(absent["actual_route"]["model"], "published-alias");
+        assert_eq!(known["generation"], duplicate["generation"]);
+        assert_eq!(known["generation"], absent["generation"]);
+        assert_ne!(known["decision_id"], duplicate["decision_id"]);
+        assert_ne!(known["decision_id"], absent["decision_id"]);
+        assert_ne!(duplicate["decision_id"], absent["decision_id"]);
+        let other = captured_json(&other_shadow, &mut other_rx, |request| {
+            let actual = request.route("actual-provider", "actual-model", "same-fixture-key");
+            (actual.clone(), vec![actual])
+        });
+        assert_ne!(known["generation"], other["generation"]);
+        assert_eq!(other["actual_candidate_index"], 0);
+        for record in [known, duplicate, absent, other] {
+            assert_eq!(record["schema_version"], 2);
+            assert!(uuid::Uuid::parse_str(record["generation"].as_str().unwrap()).is_ok());
+            assert!(uuid::Uuid::parse_str(record["decision_id"].as_str().unwrap()).is_ok());
+            assert!(record["score_capture_us"].is_u64());
+            assert!(record["attempts"][0].get("reported_input_tokens").is_none());
+            assert!(!record.to_string().contains("same-fixture-key"));
+        }
+    }
+
+    #[test]
+    fn capture_limits_drop_whole_record_but_not_observed_actual_outcomes() {
+        let (shadow, mut rx) = Shadow::channel(4);
+        let (request, first, _) = fixture(&shadow);
+        request.dispatch(1, first.clone(), || vec![first.clone(); MAX_CAPTURE_CANDIDATES + 1])
+            .finish(Some(true));
+        drop(request);
+        assert_eq!(shadow.counters.capture_limit_drops.load(Ordering::Relaxed), 1);
+        assert!(rx.try_recv().is_err());
+
+        let (request, first, _) = fixture(&shadow);
+        request.dispatch(1, first.clone(), || vec![first.clone()]).finish(Some(true));
+        for id in 2..=(MAX_CAPTURE_ATTEMPTS as i64 + 1) {
+            request.dispatch(id, first.clone(), || panic!("retry must not recapture"))
+                .finish(Some(true));
+        }
+        drop(request);
+        assert_eq!(shadow.counters.capture_limit_drops.load(Ordering::Relaxed), 2);
+        assert!(rx.try_recv().is_err());
+        let (_, first, _) = fixture(&shadow);
+        assert_eq!(
+            shadow.state.lock().features(&first, Instant::now(), 0)[9],
+            (MAX_CAPTURE_ATTEMPTS + 2) as f64
+        );
+
+        let (request, first, _) = fixture(&shadow);
+        let oversized = request.route("demo-east", &"x".repeat(MAX_CAPTURE_MODEL_BYTES + 1), "fixture-key-b");
+        request.dispatch(1, first.clone(), || vec![first.clone(), oversized]).finish(Some(true));
+        drop(request);
+        assert_eq!(shadow.counters.capture_limit_drops.load(Ordering::Relaxed), 3);
+        assert!(rx.try_recv().is_err());
+
+        let (request, first, _) = fixture(&shadow);
+        let oversized = request.route(&"x".repeat(MAX_CAPTURE_PROVIDER_BYTES + 1), "demo-small", "fixture-key-b");
+        request.dispatch(1, first.clone(), || vec![first.clone()]).finish(Some(true));
+        request.dispatch(2, oversized, || panic!("retry must not recapture")).finish(Some(true));
+        drop(request);
+        assert_eq!(shadow.counters.capture_limit_drops.load(Ordering::Relaxed), 4);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(shadow.counters.log_drops.load(Ordering::Relaxed), 0);
+    }
+
     #[tokio::test]
     async fn worker_writes_masked_complete_record_with_fallback_and_cancellation() {
         let directory = tempfile::tempdir().unwrap();
@@ -555,13 +710,23 @@ mod tests {
         assert_eq!(line.lines().count(), 1);
         assert!(!line.contains("fixture-key"));
         let log: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(log["schema_version"], 2);
+        assert!(uuid::Uuid::parse_str(log["generation"].as_str().unwrap()).is_ok());
+        assert!(uuid::Uuid::parse_str(log["decision_id"].as_str().unwrap()).is_ok());
+        assert!(log["score_capture_us"].is_u64());
+        assert_eq!(log["actual_route"], serde_json::json!({"provider":"demo-west", "model":"demo-small", "key_id":log["actual_pick"]}));
+        assert_eq!(log["actual_candidate_index"], 1);
         assert_eq!(log["model_pick_index"], 0);
         assert_eq!(log["model_pick"], log["candidates"][0]["key_id"]);
         assert_eq!(log["actual_pick"], log["candidates"][1]["key_id"]);
         assert_eq!(log["attempts"][0]["attempt_index"], 0);
+        assert_eq!(log["attempts"][0]["dispatch_id"], 1);
+        assert!(log["attempts"][0]["attempt_elapsed_ms"].as_f64().unwrap() >= 0.0);
         assert_eq!(log["attempts"][0]["headers_ms"], 12.0);
         assert_eq!(log["attempts"][0]["success"], false);
         assert_eq!(log["attempts"][1]["attempt_index"], 1);
+        assert_eq!(log["attempts"][1]["dispatch_id"], 2);
+        assert!(log["attempts"][1]["attempt_elapsed_ms"].as_f64().unwrap() >= 0.0);
         assert!(log["attempts"][1]["success"].is_null());
         assert_eq!(
             shadow.state.lock().features(&first, Instant::now(), 0)[9],

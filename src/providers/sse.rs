@@ -248,9 +248,116 @@ pub(crate) fn normalize_with_policy(
     normalize_observed(input, policy, expected_choices, None)
 }
 
+/// Observe only checked same-frame fields from the existing normalized JSON.
+/// Adapters may synthesize prompt fields (e.g. Anthropic input_tokens), so no
+/// provider-inclusive, uncached or billable usage is inferred here.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PromptCacheUsage {
+    prompt: Option<u32>,
+    cached: Option<u32>,
+    source: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptCacheTerminal {
+    ExplicitDone,
+    ValidatedCleanEof,
+    UnverifiedTextEof,
+}
+
+impl PromptCacheTerminal {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ExplicitDone => "explicit_done",
+            Self::ValidatedCleanEof => "validated_clean_eof",
+            Self::UnverifiedTextEof => "unverified_text_eof",
+        }
+    }
+}
+
+impl PromptCacheUsage {
+    fn observe(&mut self, frame: &Value) {
+        let Some(usage) = frame.get("usage").and_then(Value::as_object) else { return; };
+        // Ignore completion-only cumulative updates, not an explicit invalid prompt.
+        let Some(prompt) = usage.get("prompt_tokens") else { return; };
+        self.prompt = prompt.as_u64().and_then(|v| u32::try_from(v).ok());
+        let details = usage.get("prompt_tokens_details");
+        let detail = details.and_then(Value::as_object)
+            .and_then(|fields| fields.get("cached_tokens"));
+        self.cached = detail.and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok())
+            .filter(|cached| self.prompt.is_some_and(|total| *cached <= total));
+        self.source = match (self.prompt, self.cached, detail) {
+            (Some(_), Some(_), _) => "normalized_same_frame",
+            (None, _, _) => "invalid_prompt",
+            (Some(_), None, Some(v)) if !v.is_null() => "invalid_cached",
+            (Some(_), None, _) if details.is_some_and(|v| !v.is_null() && !v.is_object()) => "invalid_cache_details",
+            _ => "cache_unknown",
+        };
+    }
+
+    /// A lone normalized prompt count is deliberately not emitted as a cache
+    /// split. It may be synthesized by an adapter or use a different basis.
+    /// Text-only EOF is not an independently verified completion boundary.
+    fn terminal_pair(&self, terminal: PromptCacheTerminal) -> Option<(u32, u32)> {
+        if terminal == PromptCacheTerminal::UnverifiedTextEof {
+            return None;
+        }
+        self.prompt.zip(self.cached)
+    }
+
+    fn terminal_source(&self, terminal: PromptCacheTerminal) -> &'static str {
+        if terminal == PromptCacheTerminal::UnverifiedTextEof {
+            return "unverified_terminal";
+        }
+        if self.source.is_empty() { "missing_prompt" } else { self.source }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn prompt_cache_usage_is_normalized_pair_only_never_inferred_noncached() {
+    let mut sample = PromptCacheUsage::default();
+    let terminal = PromptCacheTerminal::ExplicitDone;
+    assert_eq!(sample.terminal_pair(terminal), None);
+    assert_eq!(sample.terminal_source(terminal), "missing_prompt");
+    sample.observe(&serde_json::json!({"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":80}}}));
+    assert_eq!(sample.terminal_pair(terminal), Some((100, 80)));
+    assert_eq!(sample.terminal_source(terminal), "normalized_same_frame");
+    assert_eq!(sample.terminal_pair(PromptCacheTerminal::ValidatedCleanEof), Some((100, 80)));
+    assert_eq!(sample.terminal_pair(PromptCacheTerminal::UnverifiedTextEof), None);
+    assert_eq!(sample.terminal_source(PromptCacheTerminal::UnverifiedTextEof), "unverified_terminal");
+    sample.observe(&serde_json::json!({"usage":{"completion_tokens":9}}));
+    assert_eq!(sample.terminal_pair(terminal), Some((100, 80)));
+    sample.observe(&serde_json::json!({"usage":{"prompt_tokens_details":{"cached_tokens":0}}}));
+    assert_eq!(sample.terminal_pair(terminal), Some((100, 80)));
+    sample.observe(&serde_json::json!({"usage":{"prompt_tokens":120}}));
+    assert_eq!(sample.terminal_pair(terminal), None);
+    assert_eq!(sample.terminal_source(terminal), "cache_unknown");
+    sample.observe(&serde_json::json!({"usage":{"prompt_tokens":0,"prompt_tokens_details":{"cached_tokens":0}}}));
+    assert_eq!(sample.terminal_pair(terminal), Some((0, 0)));
+    for invalid in [serde_json::json!(101), serde_json::json!(-1), serde_json::json!(null), serde_json::json!("0"), serde_json::json!(4294967296u64)] {
+        sample.observe(&serde_json::json!({"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":invalid}}}));
+        assert_eq!(sample.terminal_pair(terminal), None);
+    }
+    sample.observe(&serde_json::json!({"usage":{"prompt_tokens":100,"prompt_tokens_details":"invalid"}}));
+    assert_eq!(sample.terminal_pair(terminal), None);
+    assert_eq!(sample.terminal_source(terminal), "invalid_cache_details");
+    sample.observe(&serde_json::json!({"usage":{"prompt_tokens":4294967296u64,"prompt_tokens_details":{"cached_tokens":0}}}));
+    assert_eq!(sample.terminal_pair(terminal), None);
+    sample.observe(&serde_json::json!({"usage":{"prompt_tokens":null,"prompt_tokens_details":{"cached_tokens":0}}}));
+    assert_eq!(sample.terminal_pair(terminal), None);
+    assert_eq!(sample.terminal_source(terminal), "invalid_prompt");
+}
+
+fn context_usage_diagnostics_enabled() -> bool {
+    crate::models::context_diagnostics_opt_in()
+        && tracing::enabled!(target: "harbor.context_usage", tracing::Level::INFO)
+}
+
 /// Timing is captured before preamble buffering, never from a transport chunk.
 pub(crate) struct StreamTrace {
     request_id: String,
+    observation_id: Option<String>,
     attempt_index: i64,
     provider: String,
     model: String,
@@ -265,12 +372,32 @@ impl StreamTrace {
     pub(crate) fn new(request_id: &str, attempt_index: i64, provider: &str, model: &str,
         key: &str, route: &'static str, started: std::time::Instant,
         headers_elapsed: std::time::Duration) -> Self {
-        Self { request_id: request_id.into(), attempt_index, provider: provider.into(),
+        Self { request_id: request_id.into(), observation_id: context_usage_diagnostics_enabled().then(crate::live_flow::observation_id).flatten(), attempt_index, provider: provider.into(),
             model: model.into(), key_id: crate::keyhub::key_fingerprint(key), route, started, headers_elapsed, first_answer: None }
     }
     pub(crate) fn with_first_answer(mut self, sample: std::sync::Arc<std::sync::OnceLock<std::time::Duration>>) -> Self {
         self.first_answer = Some(sample);
         self
+    }
+    fn prompt_cache(&self, usage: &PromptCacheUsage, terminal: PromptCacheTerminal) {
+        let pair = usage.terminal_pair(terminal);
+        let normalized_prompt = pair.map(|(prompt, _)| prompt);
+        let normalized_cached = pair.map(|(_, cached)| cached);
+        // Only fixed-size canonical IDs and bounded route metadata are added.
+        // Never duplicate a caller-controlled request ID or a key fingerprint
+        // into this diagnostic. Missing observation IDs cannot be joined.
+        let provider = (self.provider.len() <= 256).then_some(self.provider.as_str());
+        let model = (self.model.len() <= 256).then_some(self.model.as_str());
+        tracing::info!(target: "harbor.context_usage",
+            observation_id = ?self.observation_id, attempt_index = self.attempt_index,
+            provider = ?provider, model = ?model, route = self.route,
+            stage = "stream_prompt_cache_observation",
+            normalized_prompt_tokens = ?normalized_prompt,
+            normalized_cached_prompt_tokens = ?normalized_cached,
+            pair_provenance = "normalized_frame_adapter_contract_unverified",
+            cache_source = usage.terminal_source(terminal),
+            terminal = terminal.label(), terminal_scope = "upstream_sse_normalizer",
+            "Normalized same-frame cache observation, not downstream completion or billing");
     }
     fn event(&self, stage: &'static str, kind: &'static str) {
         let elapsed = self.started.elapsed();
@@ -323,6 +450,8 @@ pub(crate) fn normalize_observed(
         let mut first_event_seen = false;
         let mut first_output_seen = false;
         let mut first_answer_seen = false;
+        let mut prompt_cache = PromptCacheUsage::default();
+        let cache_diagnostic = trace.is_some() && context_usage_diagnostics_enabled();
         if let Some(trace) = &trace { trace.event("stream_headers", "accepted"); }
         let mut decoder = Decoder::default();
         let mut preamble = Vec::<Bytes>::new();
@@ -369,6 +498,9 @@ pub(crate) fn normalize_observed(
                         yield Err(protocol_error("incomplete tool call arguments"));
                         return;
                     }
+                    if cache_diagnostic && let Some(trace) = &trace {
+                        trace.prompt_cache(&prompt_cache, PromptCacheTerminal::ExplicitDone);
+                    }
                     yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
                     return;
                 }
@@ -386,6 +518,7 @@ pub(crate) fn normalize_observed(
                 }
                 if let Err(error) = evidence.observe(&value) { yield Err(error); return; }
                 if let Some(trace) = &trace {
+                    if cache_diagnostic { prompt_cache.observe(&value); }
                     if !first_event_seen {
                         first_event_seen = true;
                         trace.event("stream_first_event", output_kind(&value).unwrap_or("metadata"));
@@ -424,9 +557,15 @@ pub(crate) fn normalize_observed(
         let clean_boundary = committed && decoder.line.is_empty() && !decoder.has_data && decoder.event.is_empty();
         if clean_boundary && policy != StreamEndPolicy::StrictDone && evidence.valid_clean_eof(expected_choices) {
             tracing::debug!("Upstream omitted [DONE]; normalized clean EOF after finish_reason");
+            if cache_diagnostic && let Some(trace) = &trace {
+                trace.prompt_cache(&prompt_cache, PromptCacheTerminal::ValidatedCleanEof);
+            }
             yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
         } else if clean_boundary && !had_unterminated_event && policy == StreamEndPolicy::CleanEofText && expected_choices == 1 && evidence.valid_text_only_eof() {
             tracing::warn!("Accepted EOF-only text completion under explicit provider policy; completeness is not independently verified");
+            if cache_diagnostic && let Some(trace) = &trace {
+                trace.prompt_cache(&prompt_cache, PromptCacheTerminal::UnverifiedTextEof);
+            }
             yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
         } else {
             yield Err(protocol_error("EOF without completion evidence"));
