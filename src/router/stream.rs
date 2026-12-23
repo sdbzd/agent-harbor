@@ -69,6 +69,7 @@ pub(super) async fn open_failover_stream(
     _allow_rate_limited_keys: bool,
     stream_end_policies: &std::collections::HashMap<String, crate::config::StreamEndPolicy>,
     budget: &mut crate::router::core::AttemptBudget,
+    estimate: u64,
 ) -> OpenedStream {
     let mut last_error: Option<GatewayError> = None;
 
@@ -116,7 +117,6 @@ pub(super) async fn open_failover_stream(
             last_error=Some(GatewayError::CircuitOpen{circuit:candidate.key_cb_key.clone(),retry_after_seconds:recovery()});continue;
         };
 
-        let estimate = crate::models::estimate_chat_reservation(request);
         let reservation = if let Some(raw) = candidate.normalized_raw.as_deref() {
             super::reserve_normalized_key(provider_gates, keyhub, &candidate.provider_name,
                 raw, &candidate.model, &candidate.api_key, estimate)
@@ -153,8 +153,8 @@ pub(super) async fn open_failover_stream(
             stage = "attempt_start", route = "standard", stream = true, "Dispatch upstream stream");
         crate::live_flow::attempt(&candidate.provider_name, &candidate.model, candidate.attempt_index, "waiting");
         in_flight_guard.mark_dispatched();
-        let result = match tokio::time::timeout_at(candidate_deadline,
-            provider.chat_stream(&candidate.api_key, attempt_request)).await {
+        let (result, observed_http_status) = match tokio::time::timeout_at(candidate_deadline,
+            crate::live_flow::observe_http_error(provider.chat_stream(&candidate.api_key, attempt_request))).await {
             Ok(result) => result,
             Err(_) if tokio::time::Instant::now() >= budget.deadline() => {
                 crate::tinybrain::finish(&mut shadow_attempt, false);
@@ -167,7 +167,7 @@ pub(super) async fn open_failover_stream(
                 record_attempt_failure(model_meta, request_id, candidate, &error);
                 return OpenedStream::Failed(error);
             }
-            Err(_) => Err(GatewayError::Timeout("upstream stream open timed out".into())),
+            Err(_) => (Err(GatewayError::Timeout("upstream stream open timed out".into())), None),
         };
 
         let headers_elapsed = attempt_started.elapsed();
@@ -193,9 +193,11 @@ pub(super) async fn open_failover_stream(
                 // 连接失败这类错误在 UI 的请求轨迹里完全不可见（用户只看到
                 // 成功请求，误以为「失败没发生」）。流中途失败走
                 // record_stream_failure，这里补首块前失败，二者不重复。
-                crate::live_flow::attempt(&candidate.provider_name, &candidate.model, candidate.attempt_index, error.category());
-                record_attempt_failure(model_meta, request_id, candidate, &error);
+                crate::live_flow::attempt_with_http_error(&candidate.provider_name, &candidate.model, candidate.attempt_index, error.category(), observed_http_status);
                 // Connection attempt failed.
+                {
+                let auth = crate::router::core::begin_deployment_attempt(model_meta, &candidate.provider_name, &candidate.api_key, &error, false);
+                record_attempt_failure_with_auth(model_meta, request_id, candidate, &error, auth.as_ref());
                 let error_kind = classify_error(
                     error.http_status(),
                     &reqwest::header::HeaderMap::new(),
@@ -205,7 +207,7 @@ pub(super) async fn open_failover_stream(
                     provider_cb.record_failure_with_retry_after(error_kind, error.retry_after_seconds());
                 }
                 if error_kind.penalizes_key() {
-                    key_cb.record_failure(error_kind);
+                    key_cb.record_key_failure(error_kind, &error, true, &candidate.provider_name, &candidate.api_key);
                 }
 
                 if error_kind.penalizes_key() {
@@ -228,6 +230,7 @@ pub(super) async fn open_failover_stream(
                         );
                     }
                 }
+                }
 
                 if blocks_sibling_candidates_for_request(&candidate.provider_name, &error) {
                     failed_deployments.insert(candidate.provider_cb_key.clone());
@@ -239,9 +242,7 @@ pub(super) async fn open_failover_stream(
                 }
 
                 let kind = classify_error(error.http_status(), &reqwest::header::HeaderMap::new(), &error.to_string());
-                let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::Timeout
-                    | crate::error_classifier::ErrorKind::ConnectionError
-                    | crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
+                let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
                     | crate::error_classifier::ErrorKind::ServerError);
                 if stop_siblings { failed_deployments.insert(candidate.provider_cb_key.clone()); }
                 tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
@@ -286,12 +287,15 @@ pub(super) async fn open_failover_stream(
                 crate::tinybrain::finish(&mut shadow_attempt, false);
                 // First chunk failed; nothing emitted yet, so failover is safe.
                 crate::live_flow::attempt(&candidate.provider_name, &candidate.model, candidate.attempt_index, error.category());
-                record_attempt_failure(model_meta, request_id, candidate, &error);
+                {
+                let auth = crate::router::core::begin_deployment_attempt(model_meta, &candidate.provider_name, &candidate.api_key, &error, false);
+                record_attempt_failure_with_auth(model_meta, request_id, candidate, &error, auth.as_ref());
                 record_stream_failure(
                     cb_registry, keyhub, model_meta, route_learning, disabled_models,
                     &candidate.provider_cb_key, &candidate.key_cb_key,
-                    &candidate.provider_name, &candidate.api_key, &candidate.model, request_id, &error,
+                    &candidate.provider_name, &candidate.api_key, &candidate.model, request_id, &error, true, (None, None),
                 );
+                }
                 if blocks_sibling_candidates_for_request(&candidate.provider_name, &error) {
                     failed_deployments.insert(candidate.provider_cb_key.clone());
                     last_error = Some(error);
@@ -301,9 +305,7 @@ pub(super) async fn open_failover_stream(
                     return OpenedStream::Failed(error);
                 }
                 let kind = classify_error(error.http_status(), &reqwest::header::HeaderMap::new(), &error.to_string());
-                let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::Timeout
-                    | crate::error_classifier::ErrorKind::ConnectionError
-                    | crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
+                let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
                     | crate::error_classifier::ErrorKind::ServerError);
                 if stop_siblings { failed_deployments.insert(candidate.provider_cb_key.clone()); }
                 tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
@@ -324,12 +326,10 @@ pub(super) async fn open_failover_stream(
                 record_stream_failure(
                     cb_registry, keyhub, model_meta, route_learning, disabled_models,
                     &candidate.provider_cb_key, &candidate.key_cb_key,
-                    &candidate.provider_name, &candidate.api_key, &candidate.model, request_id, &error,
+                    &candidate.provider_name, &candidate.api_key, &candidate.model, request_id, &error, true, (None, None),
                 );
                 let kind = classify_error(error.http_status(), &reqwest::header::HeaderMap::new(), &error.to_string());
-                let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::Timeout
-                    | crate::error_classifier::ErrorKind::ConnectionError
-                    | crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
+                let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
                     | crate::error_classifier::ErrorKind::ServerError);
                 if stop_siblings { failed_deployments.insert(candidate.provider_cb_key.clone()); }
                 tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
@@ -364,14 +364,12 @@ pub(super) async fn open_failover_stream(
                 record_stream_failure(
                     cb_registry, keyhub, model_meta, route_learning, disabled_models,
                     &candidate.provider_cb_key, &candidate.key_cb_key,
-                    &candidate.provider_name, &candidate.api_key, &candidate.model, request_id, &error,
+                    &candidate.provider_name, &candidate.api_key, &candidate.model, request_id, &error, true, (None, None),
                 );
                 // A timeout does not indicate the request itself is oversized;
                 // keep trying the remaining candidates.
                 let kind = classify_error(error.http_status(), &reqwest::header::HeaderMap::new(), &error.to_string());
-                let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::Timeout
-                    | crate::error_classifier::ErrorKind::ConnectionError
-                    | crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
+                let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
                     | crate::error_classifier::ErrorKind::ServerError);
                 if stop_siblings { failed_deployments.insert(candidate.provider_cb_key.clone()); }
                 tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,

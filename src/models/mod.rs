@@ -100,6 +100,135 @@ pub fn request_has_vision(messages: &[ChatMessage]) -> bool {
     messages.iter().any(message_has_vision)
 }
 
+/// Bounded, content-free context diagnostic. Byte counts describe only plain
+/// UTF-8 message strings; arrays, objects, tools and metadata are not tokenized.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct ContextShape {
+    pub message_count: usize,
+    pub plain_utf8_bytes: usize,
+    pub system_developer_bytes: usize,
+    pub user_bytes: usize,
+    pub assistant_bytes: usize,
+    pub tool_bytes: usize,
+    pub other_role_bytes: usize,
+    pub non_string_content: usize,
+    pub tool_call_messages: usize,
+    pub declared_tools: Option<usize>,
+}
+
+pub(crate) fn context_shape(request: &ChatCompletionRequest) -> ContextShape {
+    let mut shape = ContextShape {
+        message_count: request.messages.len(),
+        declared_tools: request.extra.get("tools").and_then(serde_json::Value::as_array).map(Vec::len),
+        ..Default::default()
+    };
+    for message in &request.messages {
+        if message.tool_calls.is_some() {
+            shape.tool_call_messages += 1;
+        }
+        let Some(text) = message.content.as_str() else {
+            shape.non_string_content += 1;
+            continue;
+        };
+        let bytes = text.len();
+        shape.plain_utf8_bytes = shape.plain_utf8_bytes.saturating_add(bytes);
+        let bucket = match message.role.as_str() {
+            "system" | "developer" => &mut shape.system_developer_bytes,
+            "user" => &mut shape.user_bytes,
+            "assistant" => &mut shape.assistant_bytes,
+            "tool" => &mut shape.tool_bytes,
+            _ => &mut shape.other_role_bytes,
+        };
+        *bucket = (*bucket).saturating_add(bytes);
+    }
+    shape
+}
+
+impl ContextShape {
+    pub(crate) fn should_log(&self) -> bool {
+        self.plain_utf8_bytes >= 64 * 1024 || self.message_count >= 128
+    }
+}
+
+fn context_diagnostics_enabled_value(value: Option<&str>) -> bool {
+    value.is_some_and(|value| ["1", "true", "on", "yes"].iter()
+        .any(|enabled| value.trim().eq_ignore_ascii_case(enabled)))
+}
+
+/// Explicit process-start opt-in; default off to protect the request hot path.
+/// Independently honor the tracing target filter after the opt-in.
+pub(crate) fn context_diagnostics_opt_in() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| context_diagnostics_enabled_value(
+        std::env::var("HARBOR_CONTEXT_DIAGNOSTICS").ok().as_deref()))
+}
+
+pub(crate) fn context_shape_diagnostics_enabled() -> bool {
+    context_diagnostics_opt_in() && tracing::enabled!(target: "harbor.context_shape", tracing::Level::INFO)
+}
+
+#[cfg(test)]
+#[test]
+fn context_diagnostics_require_explicit_opt_in() {
+    assert!(!context_diagnostics_enabled_value(None));
+    for value in ["", "0", "false", "off", "no", "maybe"] {
+        assert!(!context_diagnostics_enabled_value(Some(value)));
+    }
+    for value in ["1", " true ", "ON", "Yes"] {
+        assert!(context_diagnostics_enabled_value(Some(value)));
+    }
+}
+
+pub(crate) fn log_context_shape(before: &ContextShape, after: &ContextShape, rtk_enabled: bool) {
+    // Keep routine small requests out of the diagnostic feed.
+    if !before.should_log() {
+        return;
+    }
+    tracing::info!(target: "harbor.context_shape",
+        observation_id = ?crate::live_flow::observation_id(),
+        stage = "request_context_shape",
+        shape_scope = "normalized_chat_request_before_after_rtk",
+        rtk_enabled,
+        before = %serde_json::json!(before),
+        after = %serde_json::json!(after),
+        "Plain UTF-8 message shape, excludes structured content and tool schemas"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn context_shape_counts_utf8_without_touching_content_or_structured_fields() {
+    let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model":"fixture","tools":[{"type":"function"}],
+        "messages":[
+            {"role":"system","content":"s"},
+            {"role":"developer","content":"d"},
+            {"role":"user","content":"汉字"},
+            {"role":"assistant","content":null,"tool_calls":[{"id":"call_test"}]},
+            {"role":"tool","content":"abc"},
+            {"role":"assistant","content":"ok"},
+            {"role":"other","content":[{"type":"text","text":"not counted"}]}
+        ]
+    })).unwrap();
+    let unchanged = serde_json::to_value(&request).unwrap();
+    let shape = context_shape(&request);
+    assert_eq!(shape.message_count, 7);
+    assert_eq!(shape.plain_utf8_bytes, 13);
+    assert_eq!(shape.system_developer_bytes, 2);
+    assert_eq!(shape.user_bytes, 6);
+    assert_eq!(shape.assistant_bytes, 2);
+    assert_eq!(shape.tool_bytes, 3);
+    assert_eq!(shape.other_role_bytes, 0);
+    assert_eq!(shape.non_string_content, 2);
+    assert_eq!(shape.tool_call_messages, 1);
+    assert_eq!(shape.declared_tools, Some(1));
+    assert!(!shape.should_log());
+    assert!(ContextShape { plain_utf8_bytes: 64 * 1024, ..Default::default() }.should_log());
+    assert!(ContextShape { message_count: 128, ..Default::default() }.should_log());
+    assert!(!ContextShape { plain_utf8_bytes: 64 * 1024 - 1, message_count: 127, ..Default::default() }.should_log());
+    assert_eq!(serde_json::to_value(&request).unwrap(), unchanged);
+}
+
 /// Extract total token counts from a chat completion response body.
 pub fn extract_usage(body: &serde_json::Value) -> (Option<u32>, Option<u32>) {
     let usage = body.get("usage");
@@ -146,11 +275,78 @@ pub fn content_to_text(content: &serde_json::Value) -> String {
 /// Reserve an explicit output ceiling when provided; unknown output is not
 /// assigned a fictitious limit. Include serialized tool/schema definitions.
 pub fn estimate_chat_reservation(request: &ChatCompletionRequest) -> u64 {
-    let input = u64::from(estimate_message_tokens(&request.messages))
+    estimate_chat_reservation_parts(request).1
+}
+
+/// Separate the existing raw message estimate from the reservation estimate.
+/// Auto usage fallback has always used only the former, not the CJK-weighted
+/// routing estimate or the tool/output-inclusive reservation.
+pub(crate) fn estimate_chat_reservation_parts(request: &ChatCompletionRequest) -> (u32, u64) {
+    estimate_chat_reservation_parts_with(request, estimate_message_tokens)
+}
+
+fn estimate_chat_reservation_parts_with(
+    request: &ChatCompletionRequest,
+    estimate_messages: impl FnOnce(&[ChatMessage]) -> u32,
+) -> (u32, u64) {
+    let message_tokens = estimate_messages(&request.messages);
+    let input = u64::from(message_tokens)
         .saturating_add(u64::from(estimate_text_tokens(&serde_json::Value::Object(request.extra.clone()).to_string())));
     let output = request.extra.get("max_completion_tokens").and_then(serde_json::Value::as_u64)
         .or_else(|| request.max_tokens.map(u64::from)).unwrap_or(0);
-    input.saturating_add(output.saturating_mul(u64::from(request.n.unwrap_or(1).max(1))))
+    (message_tokens, input.saturating_add(output.saturating_mul(u64::from(request.n.unwrap_or(1).max(1)))))
+}
+
+#[cfg(test)]
+#[test]
+fn reservation_parts_preserve_raw_prompt_and_all_output_ceiling_rules() {
+    use std::cell::Cell;
+    use serde_json::json;
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model":"auto", "n":3, "max_tokens":17, "max_completion_tokens":23,
+        "messages":[{"role":"user","content":[{"type":"text","text":"中文 English"},
+             {"type":"input_text","input_text":"tail"}]},
+             {"role":"assistant","content":null,"tool_calls":[{"id":"call_x","type":"function",
+             "function":{"name":"fixture","arguments":"{}"}}]},
+             {"role":"tool","tool_call_id":"call_x","content":"post RTK output"}],
+        "tools":[{"type":"function","function":{"name":"fixture",
+            "parameters":{"type":"object","properties":{}}}}],
+        "response_format":{"type":"json_object"}
+    })).unwrap();
+    for (n, limit, completion) in [
+        (Some(3), Some(17), Some(json!(23))),
+        (Some(0), Some(0), Some(json!(0))),
+        (None, Some(17), Some(json!("invalid"))),
+        (Some(2), Some(17), None),
+        (None, None, None),
+        (Some(u32::MAX), None, Some(json!(u64::MAX))),
+    ] {
+        let mut req = request.clone();
+        req.n = n;
+        req.max_tokens = limit;
+        if let Some(completion) = completion {
+            req.extra.insert("max_completion_tokens".into(), completion);
+        } else {
+            req.extra.remove("max_completion_tokens");
+        }
+        // Exact old formulas (including the full extra object's JSON and
+        // saturating arithmetic) form the independent reference.
+        let raw = estimate_message_tokens(&req.messages);
+        let extra = u64::from(estimate_text_tokens(&serde_json::Value::Object(req.extra.clone()).to_string()));
+        let output = req.extra.get("max_completion_tokens").and_then(serde_json::Value::as_u64)
+            .or_else(|| req.max_tokens.map(u64::from)).unwrap_or(0);
+        let expected = u64::from(raw).saturating_add(extra)
+            .saturating_add(output.saturating_mul(u64::from(req.n.unwrap_or(1).max(1))));
+        let calls = Cell::new(0);
+        let parts = estimate_chat_reservation_parts_with(&req, |messages| {
+            calls.set(calls.get() + 1);
+            estimate_message_tokens(messages)
+        });
+        assert_eq!(calls.get(), 1);
+        assert_eq!(parts, (raw, expected));
+        assert_eq!(estimate_chat_reservation(&req), expected);
+        assert_eq!(estimate_chat_reservation_parts(&req), (raw, expected));
+    }
 }
 
 /// Estimate embedding input for the supported string and token-ID shapes.

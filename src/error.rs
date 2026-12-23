@@ -145,6 +145,10 @@ impl From<rusqlite::Error> for GatewayError {
 
 impl IntoResponse for GatewayError {
     fn into_response(self) -> Response {
+        // A full half-open probe window has no known recovery timestamp.
+        // The deadline may also have elapsed between refusal and inspection.
+        // Neither is an instruction for the client to retry immediately.
+        let recovery_pending = matches!(&self, Self::CircuitOpen { retry_after_seconds: 0, .. });
         let (status, error_type, message) = match &self {
             Self::Config(msg) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -174,7 +178,11 @@ impl IntoResponse for GatewayError {
             } => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "circuit_open",
-                format!("Circuit open for {circuit}; retry in {retry_after_seconds}s"),
+                if recovery_pending {
+                    format!("Circuit recovery pending for {circuit}; retry with backoff")
+                } else {
+                    format!("Circuit open for {circuit}; retry in {retry_after_seconds}s")
+                },
             ),
             Self::CatalogNotReady {
                 retry_after_seconds,
@@ -240,6 +248,7 @@ impl IntoResponse for GatewayError {
         };
 
         let retry_after = match &self {
+            Self::CircuitOpen { .. } if recovery_pending => None,
             // G1：全池冷却终局——有确切恢复时刻才发头（如实反映，不预判）。
             Self::NoAvailableKeys {
                 retry_after_seconds,
@@ -274,6 +283,9 @@ impl IntoResponse for GatewayError {
                 "code": error_type,
             }
         });
+        if recovery_pending {
+            body["error"]["reason"] = serde_json::json!("recovery_pending");
+        }
         if let Some(seconds) = retry_after {
             body["error"]["retry_after"] = serde_json::json!(seconds);
         }
@@ -364,7 +376,11 @@ impl GatewayError {
     pub fn is_auth_failure(&self) -> bool {
         match self {
             Self::AuthFailed => true,
-            Self::HttpError { status: 401, .. } => true,
+            // A provider may explicitly deny a model with HTTP 401 while
+            // accepting the credential on other models. Use the same typed
+            // entitlement evidence as the router; a bare 401 still means auth.
+            Self::HttpError { status: 401, message, .. } =>
+                is_401_credential_failure(message),
             Self::HttpError { status: 403, message, .. } => {
                 classify_forbidden(message) == ForbiddenKind::Credential
             }
@@ -400,7 +416,7 @@ impl GatewayError {
     pub fn is_key_attributable_failure(&self) -> bool {
         match self {
             Self::AuthFailed => true,
-            Self::HttpError { status: 401, .. } => true,
+            Self::HttpError { status: 401, .. } => self.is_auth_failure(),
             Self::HttpError { status: 403, message, .. } => matches!(
                 classify_forbidden(message),
                 ForbiddenKind::Credential | ForbiddenKind::Quota
@@ -447,6 +463,7 @@ impl GatewayError {
                 ..
             } if is_quota_exhausted(message) => "quota_exhausted",
             Self::HttpError { status: 429, .. } => "rate_limited",
+            Self::HttpError { status: 401, .. } if !self.is_auth_failure() => "model_forbidden",
             Self::HttpError { status: 401, .. } => "auth_failed",
             Self::HttpError { status: 403, message, .. } => match classify_forbidden(message) {
                 ForbiddenKind::Credential => "auth_failed",
@@ -592,7 +609,28 @@ pub(crate) fn classify_forbidden(body: &str) -> ForbiddenKind {
         ForbiddenKind::Waf
     } else if is_quota_exhausted(&lower) {
         ForbiddenKind::Quota
-    } else if lower.contains("invalid api key")
+    } else if explicit_credential_evidence_403(body, &lower) {
+        ForbiddenKind::Credential
+    } else {
+        ForbiddenKind::Unattributed
+    }
+}
+
+/// HTTP 401 defaults to credential failure. Only affirmative model entitlement
+/// evidence without affirmative credential evidence exempts the key. The raw
+/// streaming body and the router's Display form use the same typed decision.
+pub(crate) fn is_401_credential_failure(body: &str) -> bool {
+    let body = body.strip_prefix("HTTP error 401: ").unwrap_or(body);
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(value) => has_explicit_401_credential_evidence(&value)
+            || !has_401_entitlement_evidence(&value),
+        Err(_) => credential_phrase(&body.to_ascii_lowercase())
+            || !crate::error_classifier::is_model_entitlement_denied(&body.to_lowercase()),
+    }
+}
+
+fn credential_phrase(lower: &str) -> bool {
+    lower.contains("invalid api key")
         || lower.starts_with("invalid upstream credential: ")
         || lower.contains("incorrect api key")
         || lower.contains("invalid bearer token")
@@ -602,7 +640,12 @@ pub(crate) fn classify_forbidden(body: &str) -> ForbiddenKind {
         || lower.contains("api key is invalid")
         || lower.contains("api key is expired")
         || lower.contains("api key is revoked")
-        || is_standalone_invalid_token(&lower)
+        || is_standalone_invalid_token(lower)
+}
+
+// Preserve the existing 403 evidence and precedence exactly.
+fn explicit_credential_evidence_403(body: &str, lower: &str) -> bool {
+    credential_phrase(lower)
         || (lower.trim_start().starts_with('{')
             && serde_json::from_str::<serde_json::Value>(body).is_ok_and(|value| {
                 has_explicit_credential_code(&value)
@@ -610,11 +653,6 @@ pub(crate) fn classify_forbidden(body: &str) -> ForbiddenKind {
                         is_standalone_invalid_token(&message.to_ascii_lowercase())
                     })
             }))
-    {
-        ForbiddenKind::Credential
-    } else {
-        ForbiddenKind::Unattributed
-    }
 }
 
 fn is_standalone_invalid_token(message_lower: &str) -> bool {
@@ -632,6 +670,50 @@ pub(crate) fn has_explicit_credential_code(body: &serde_json::Value) -> bool {
     }
     matches_code(&body["error"]["code"]) || matches_code(&body["error"]["type"])
         || matches_code(&body["code"]) || matches_code(&body["type"])
+}
+
+// Limit positive 401 evidence to recognized codes and known credential
+// phrases in actual error messages, including the single raw provider
+// error object already used by the OpenAI-compatible JSON adapter.
+// Arbitrary metadata is not credential evidence.
+pub(crate) fn has_explicit_401_credential_evidence(body: &serde_json::Value) -> bool {
+    fn direct(value: &serde_json::Value) -> bool {
+        has_explicit_credential_code(value)
+            || [value["error"]["message"].as_str(), value["message"].as_str(),
+                value["error"].as_str(), value.as_str()]
+                .into_iter().flatten()
+                .any(|message| credential_phrase(&message.to_ascii_lowercase()))
+    }
+    direct(body)
+        || selected_401_raw_error(body).is_some_and(|raw| direct(&raw))
+}
+
+fn selected_401_raw_error(body: &serde_json::Value) -> Option<serde_json::Value> {
+    body["error"]["metadata"]["raw"].as_str()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .filter(|raw| raw["error"]["message"].is_string())
+}
+
+// For entitlement evidence, respect the JSON adapter's selected provider
+// message before outer message. Permit only exact known error codes/types
+// (not substrings of arbitrary JSON metadata). Credential evidence still
+// wins, even when present in the other recognized error object.
+pub(crate) fn has_401_entitlement_evidence(body: &serde_json::Value) -> bool {
+    fn known_code(value: &serde_json::Value) -> bool {
+        [&value["error"]["code"], &value["error"]["type"], &value["code"], &value["type"]]
+            .into_iter().any(|code| code.as_str().is_some_and(|code| matches!(
+                code.to_ascii_lowercase().as_str(),
+                "freetiererror" | "regionerror" | "model_access_disabled" | "require_workers_paid"
+            )))
+    }
+    let raw = selected_401_raw_error(body);
+    known_code(body) || raw.as_ref().is_some_and(known_code)
+        || raw.as_ref().and_then(|raw| raw["error"]["message"].as_str())
+            .or_else(|| body["error"]["message"].as_str())
+            .or_else(|| body["message"].as_str())
+            .or_else(|| body["error"].as_str())
+            .or_else(|| body.as_str())
+            .is_some_and(|message| crate::error_classifier::is_model_entitlement_denied(&message.to_lowercase()))
 }
 
 /// Convenient Result alias.
@@ -816,6 +898,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn circuit_response_distinguishes_open_from_saturated_probes() {
+        use crate::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState};
+        use std::sync::Arc;
+
+        // A genuine cooldown is still communicated identically to clients.
+        let cooling = Arc::new(CircuitBreaker::new("mock::m", CircuitBreakerConfig {
+            timeout_seconds: 60, ..Default::default()
+        }));
+        cooling.force_open();
+        assert!(cooling.acquire().is_none());
+        let seconds = cooling.cooldown_remaining_secs();
+        assert!(seconds > 0);
+        let response = GatewayError::CircuitOpen {
+            circuit: "mock::m".into(), retry_after_seconds: seconds,
+        }.into_response();
+        assert_eq!(response.status(), 503);
+        assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], seconds.to_string());
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"]["code"], "circuit_open");
+        assert_eq!(json["error"]["retry_after"], seconds);
+        assert!(json["error"].get("reason").is_none());
+
+        // Expiry alone allows the first three probes. Only the fourth sees
+        // backpressure. Probe completion has no reliable wall-clock ETA.
+        let cb = Arc::new(CircuitBreaker::new("mock::m", CircuitBreakerConfig {
+            timeout_seconds: 0, half_open_max_requests: 3, ..Default::default()
+        }));
+        cb.force_open();
+        assert_eq!(cb.peek(), (true, CircuitState::Open));
+        let mut permits: Vec<_> = (0..3).map(|_| cb.acquire().unwrap()).collect();
+        assert_eq!(cb.peek(), (false, CircuitState::HalfOpen));
+        assert!(cb.acquire().is_none());
+        assert_eq!(cb.cooldown_remaining_secs(), 0);
+        let response = GatewayError::CircuitOpen {
+            circuit: "mock::m".into(), retry_after_seconds: cb.cooldown_remaining_secs(),
+        }.into_response();
+        assert_eq!(response.status(), 503);
+        assert!(!response.headers().contains_key(axum::http::header::RETRY_AFTER));
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"]["type"], "circuit_open");
+        assert_eq!(json["error"]["code"], "circuit_open");
+        assert_eq!(json["error"]["reason"], "recovery_pending");
+        assert!(json["error"].get("retry_after").is_none());
+        assert!(!json["error"]["message"].as_str().unwrap().contains("retry in 0s"));
+        assert!(cb.acquire().is_none());
+        drop(permits.pop());
+        assert!(cb.acquire().is_some());
+    }
+
+    #[tokio::test]
     async fn catalog_not_ready_is_retryable_503_with_retry_after_header() {
         let response = GatewayError::CatalogNotReady {
             retry_after_seconds: 5,
@@ -942,6 +1076,61 @@ mod tests {
         assert!(!error.is_auth_failure());
         assert!(!error.is_key_attributable_failure());
     }
+    #[test]
+    fn typed_401_entitlement_keeps_key_available_without_weakening_auth_or_quota() {
+        use crate::error_classifier::{ErrorKind, classify_error};
+        use crate::{config::RoutingConfig, keyhub::KeyHub, models::KeyStatus};
+        use ErrorKind::*;
+        use KeyStatus::{Available, Disabled, RateLimited};
+
+        // The generic OpenAI route directly calls report_gateway_error, unlike
+        // chat's typed prefilter. The shared error/key-state contract must agree.
+        for (status, body, kind, category, key_status) in [
+            (401, "You do not have access to this model", ModelNotEntitled, "model_forbidden", Available),
+            (401, r#"{"error":{"message":"Model access is disabled"}}"#, ModelNotEntitled, "model_forbidden", Available),
+            (401, "Invalid API key", AuthenticationFailed, "auth_failed", Disabled),
+            (401, "Invalid API key; model access is disabled", AuthenticationFailed, "auth_failed", Disabled),
+            (401, r#"{"error":{"code":"invalid_api_key","message":"You do not have access to this model"}}"#, AuthenticationFailed, "auth_failed", Disabled),
+            (401, r#"{"error":{"message":"Model access is disabled","metadata":{"raw":"{\"error\":{\"type\":\"invalid_token\",\"message\":\"Model access is disabled\"}}"}}}"#, AuthenticationFailed, "auth_failed", Disabled),
+            (401, r#"{"error":{"message":"Model access is disabled","metadata":{"code":"invalid_api_key"}}}"#, ModelNotEntitled, "model_forbidden", Available),
+            (401, r#"{"error":{"message":"Model access is disabled","metadata":{"debug":"Invalid API key"}}}"#, ModelNotEntitled, "model_forbidden", Available),
+            (401, r#"{"error":{"message":"Invalid API key","metadata":{"raw":"{\"error\":{\"message\":\"Model access is disabled\"}}"}}}"#, AuthenticationFailed, "auth_failed", Disabled),
+            (401, "Unauthorized", AuthenticationFailed, "auth_failed", Disabled),
+            (401, r#"{"error":{"message":"Unauthorized","metadata":{"debug":"Model access is disabled"}}}"#, AuthenticationFailed, "auth_failed", Disabled),
+            (401, r#"{"error":{"message":"Model access is disabled","metadata":{"raw":"{\"error\":{\"message\":\"Unauthorized\"}}"}}}"#, AuthenticationFailed, "auth_failed", Disabled),
+            (401, r#"{"error":{"code":"model_access_disabled","message":"Unauthorized"}}"#, ModelNotEntitled, "model_forbidden", Available),
+            (401, r#"{"error":{"message":"Unauthorized","metadata":{"raw":"{\"error\":{\"type\":\"FreeTierError\",\"message\":\"Unauthorized\"}}"}}}"#, ModelNotEntitled, "model_forbidden", Available),
+            (401, r#"{"error":{"code":"model_access_disabled","message":"Invalid API key"}}"#, AuthenticationFailed, "auth_failed", Disabled),
+            (403, "You do not have access to this model", ModelNotEntitled, "model_forbidden", Available),
+            (403, r#"{"error":{"code":"invalid_api_key","message":"You do not have access to this model"}}"#, ModelNotEntitled, "model_forbidden", Available),
+            (403, "Invalid API key", AuthenticationFailed, "auth_failed", Disabled),
+            (403, "Your account balance is insufficient", QuotaExhausted, "quota_exhausted", RateLimited),
+            (429, "insufficient balance", QuotaExhausted, "quota_exhausted", RateLimited),
+            (429, "Rate limit exceeded", RateLimitTransient, "rate_limited", RateLimited),
+            (429, r#"{"error":{"message":"shared pool","metadata":{"limit_source":"upstream_provider_shared_pool"}}}"#, UpstreamSharedRateLimit, "rate_limited", Available),
+        ] {
+            let error = GatewayError::http_error(status, body, Some(90));
+            let headers = reqwest::header::HeaderMap::new();
+            assert_eq!(classify_error(status, &headers, body), kind, "{body}");
+            assert_eq!(classify_error(status, &headers, &error.to_string()), kind, "{body}");
+            assert_eq!(error.category(), category, "{body}");
+            assert_eq!(error.is_auth_failure(), kind == AuthenticationFailed, "{body}");
+            assert_eq!(error.is_key_attributable_failure(), key_status != Available, "{body}");
+            assert_eq!(error.http_status(), status, "{body}");
+            assert_eq!(error.retry_after_seconds(), Some(90), "{body}");
+
+            let hub = KeyHub::new(RoutingConfig::default());
+            hub.register_provider("fixture", vec![
+                serde_yaml::from_str("value: fake-for-fixture\ntier: free\n").unwrap(),
+            ]);
+            assert_eq!(hub.key_status("fixture", "fake-for-fixture"), Some(Available), "{body}");
+            hub.report_gateway_error("fixture", "fake-for-fixture", &error);
+            assert_eq!(hub.key_status("fixture", "fake-for-fixture"), Some(key_status), "{body}");
+        }
+        let error = GatewayError::AuthFailed;
+        assert!(error.is_auth_failure() && error.is_key_attributable_failure());
+    }
+
     #[test]
     fn forbidden_scope_matches_raw_and_router_error_paths() {
         use crate::error_classifier::{ErrorKind, FailureScope, classify_error};

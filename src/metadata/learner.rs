@@ -253,6 +253,19 @@ impl ModelMetaStore {
         error_msg: &str,
         http_status: u16,
     ) {
+        self.learn_from_failure_with_reported_usage(provider, model_id, error_msg, http_status, (None, None));
+    }
+
+    /// Preserve the observed upstream usage on this same failure row. Unknown
+    /// axes stay unknown; do not estimate consumption here or add another attempt.
+    pub(crate) fn learn_from_failure_with_reported_usage(
+        &self,
+        provider: &str,
+        model_id: &str,
+        error_msg: &str,
+        http_status: u16,
+        reported_usage: (Option<u32>, Option<u32>),
+    ) {
         let category = Self::classify_error(error_msg, http_status);
         if let Err(e) = self.record_model_error(provider, model_id, category) {
             tracing::warn!("Failed to record error category for {provider}/{model_id}: {e}");
@@ -260,8 +273,20 @@ impl ModelMetaStore {
         if http_status == 429 {
             self.learn_from_rate_limit(provider, model_id, error_msg);
         }
-        // Also record the usage failure
-        self.learn_from_request(provider, model_id, false, None, None);
+        // Record the failure and its actual usage in one existing ledger
+        // write, using the same source semantics as the success path.
+        if let Err(e) = self.record_usage_with_speed_exclusion(
+            provider, model_id, false,
+            reported_usage.0.map(i64::from), reported_usage.1.map(i64::from),
+            super::usage::TokenSources {
+                prompt_reported: reported_usage.0.is_some(),
+                completion_reported: reported_usage.1.is_some(),
+            },
+            0,
+            true,
+        ) {
+            tracing::warn!("Failed to record usage for {provider}/{model_id}: {e}");
+        }
     }
 
     fn record_learned_limit(&self, provider: &str, model_id: &str, limit_type: &str, limit: i64) {
@@ -302,4 +327,130 @@ fn parse_retry_after_seconds(text: &str) -> Option<i64> {
         _ => return None,
     };
     Some(value.saturating_mul(multiplier))
+}
+
+#[cfg(test)]
+mod failure_usage_tests {
+    use super::*;
+
+    #[test]
+    fn reported_tokens_on_failures_keep_one_attempt_and_unknown_axes() {
+        let store = ModelMetaStore::open(":memory:").unwrap();
+        store.learn_from_failure_with_reported_usage("primary", "model", "upstream failed", 502,
+            (Some(37), Some(11)));
+        store.learn_from_failure_with_reported_usage("partial", "model", "upstream failed", 502,
+            (None, Some(4)));
+        // An explicit zero on both axes is still fully reported.
+        store.learn_from_failure_with_reported_usage("zero", "model", "upstream failed", 502,
+            (Some(0), Some(0)));
+        // Existing unobserved pre-dispatch failure semantics are unchanged.
+        store.learn_from_failure("unobserved", "model", "upstream failed", 502);
+        store.learn_from_request_with_token_source("backup", "model", true,
+            Some(8), Some(3), true, 1);
+
+        let (days, rows) = store.get_usage_daily_with_models(2).unwrap();
+        let get = |provider: &str| &rows.iter().find(|row| row.provider == provider).unwrap().usage;
+        let primary = get("primary");
+        assert_eq!((primary.total_requests, primary.total_success, primary.total_errors), (1, 0, 1));
+        assert_eq!((primary.reported_prompt_tokens, primary.reported_completion_tokens,
+            primary.token_reported_requests), (37, 11, 1));
+        let partial = get("partial");
+        assert_eq!((partial.total_requests, partial.total_errors), (1, 1));
+        assert_eq!((partial.reported_prompt_tokens, partial.reported_completion_tokens,
+            partial.estimated_prompt_tokens, partial.estimated_completion_tokens,
+            partial.token_reported_requests), (0, 4, 0, 0, 0));
+        assert_eq!(get("zero").token_reported_requests, 1);
+        assert_eq!(get("unobserved").token_reported_requests, 0);
+        assert_eq!((get("unobserved").total_prompt_tokens, get("unobserved").total_completion_tokens), (0, 0));
+        assert_eq!((get("backup").total_success, get("backup").reported_completion_tokens), (1, 3));
+        let lifetime = store.get_usage_lifetime().unwrap();
+        assert_eq!((lifetime.total_requests, lifetime.total_success, lifetime.total_errors), (5, 1, 4));
+        assert_eq!((lifetime.reported_prompt_tokens, lifetime.reported_completion_tokens,
+            lifetime.estimated_prompt_tokens, lifetime.estimated_completion_tokens,
+            lifetime.token_reported_requests), (45, 18, 0, 0, 3));
+        assert_eq!(days.iter().map(|d| d.reported_prompt_tokens).sum::<i64>(), 45);
+        assert_eq!(days.iter().map(|d| d.reported_completion_tokens).sum::<i64>(), 18);
+        let hourly = store.get_usage_hourly_summary(2).unwrap();
+        assert_eq!(hourly.iter().map(|d| d.reported_prompt_tokens).sum::<i64>(), 45);
+        assert_eq!(hourly.iter().map(|d| d.reported_completion_tokens).sum::<i64>(), 18);
+    }
+
+    #[test]
+    fn migrated_speed_exclusion_and_axis_provenance_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.db");
+        {
+            let store = ModelMetaStore::open(&path).unwrap();
+            store.record_usage("test", "model", true, Some(8), Some(3), true, 30).unwrap();
+        }
+        // Simulate the previous schema on an isolated DB containing a real
+        // legacy usage row, without editing any production/template database.
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute("ALTER TABLE model_usage DROP COLUMN unmeasured_failure_completion_tokens", []).unwrap();
+        }
+        let check = |store: &ModelMetaStore| {
+            let perf = store.get_model_performance_summary(2).unwrap();
+            let mixed = perf.iter().find(|row| row.provider == "test").unwrap();
+            assert_eq!((mixed.request_count, mixed.success_count,
+                mixed.completion_tokens, mixed.total_latency_ms), (2, 1, 3, 30));
+            let (days, rows) = store.get_usage_daily_with_models(2).unwrap();
+            let get = |provider: &str| &rows.iter().find(|row| row.provider == provider).unwrap().usage;
+            assert_eq!((get("test").reported_prompt_tokens, get("test").reported_completion_tokens,
+                get("test").token_reported_requests), (45, 14, 2));
+            assert_eq!((get("partial").reported_prompt_tokens, get("partial").reported_completion_tokens,
+                get("partial").estimated_prompt_tokens, get("partial").estimated_completion_tokens,
+                get("partial").token_reported_requests), (0, 4, 0, 0, 0));
+            assert_eq!((get("estimated").reported_prompt_tokens, get("estimated").reported_completion_tokens,
+                get("estimated").estimated_prompt_tokens, get("estimated").estimated_completion_tokens,
+                get("estimated").token_reported_requests), (0, 0, 5, 2, 0));
+            assert_eq!(get("zero").token_reported_requests, 1);
+            assert_eq!(get("unobserved").token_reported_requests, 0);
+            assert_eq!((get("unobserved").total_prompt_tokens, get("unobserved").total_completion_tokens), (0, 0));
+            let life = store.get_usage_lifetime().unwrap();
+            let expected = [6, 2, 4, 50, 20, 45, 18, 5, 2, 3];
+            let totals = |d: &super::super::UsageDailyRow| [d.total_requests, d.total_success,
+                d.total_errors, d.total_prompt_tokens, d.total_completion_tokens,
+                d.reported_prompt_tokens, d.reported_completion_tokens,
+                d.estimated_prompt_tokens, d.estimated_completion_tokens, d.token_reported_requests];
+            let daily = days.iter().map(totals).fold([0i64; 10], |mut a, v| {
+                for (x, y) in a.iter_mut().zip(v) { *x += y; } a
+            });
+            let hourly = store.get_usage_hourly_summary(2).unwrap().iter()
+                .map(|d| [d.total_requests, d.total_success, d.total_errors,
+                    d.total_prompt_tokens, d.total_completion_tokens, d.reported_prompt_tokens,
+                    d.reported_completion_tokens, d.estimated_prompt_tokens,
+                    d.estimated_completion_tokens, d.token_reported_requests])
+                .fold([0i64; 10], |mut a, v| {
+                    for (x, y) in a.iter_mut().zip(v) { *x += y; } a
+                });
+            assert_eq!(daily, expected);
+            assert_eq!(hourly, expected);
+            assert_eq!([life.total_requests, life.total_success, life.total_errors,
+                life.total_prompt_tokens, life.total_completion_tokens,
+                life.reported_prompt_tokens, life.reported_completion_tokens,
+                life.estimated_prompt_tokens, life.estimated_completion_tokens,
+                life.token_reported_requests], expected);
+        };
+        {
+            let store = ModelMetaStore::open(&path).unwrap();
+            let before = store.get_model_performance_summary(2).unwrap();
+            assert_eq!(before.len(), 1);
+            assert_eq!((before[0].request_count, before[0].success_count,
+                before[0].completion_tokens, before[0].total_latency_ms), (1, 1, 3, 30));
+            store.learn_from_failure_with_reported_usage("test", "model", "upstream failed", 502,
+                (Some(37), Some(11)));
+            store.learn_from_failure_with_reported_usage("partial", "model", "upstream failed", 502,
+                (None, Some(4)));
+            store.learn_from_failure_with_reported_usage("zero", "model", "upstream failed", 502,
+                (Some(0), Some(0)));
+            store.learn_from_failure("unobserved", "model", "upstream failed", 502);
+            store.record_usage("estimated", "model", true, Some(5), Some(2), false, 30).unwrap();
+            check(&store);
+        }
+        // The extra column/legacy guards are idempotent, without changing
+        // actual usage, unknown axes or legacy score after another restart.
+        let store = ModelMetaStore::open(&path).unwrap();
+        check(&store);
+    }
 }

@@ -45,6 +45,16 @@ pub fn build_task_profile(
     request: &ChatCompletionRequest,
     route_task: Option<&str>,
 ) -> TaskProfile {
+    build_task_profile_with_raw_prompt(agent, request, route_task).0
+}
+
+/// Preserve the independent raw message estimate already computed by the
+/// reservation formula. Do not conflate it with the CJK-aware routing profile.
+pub(super) fn build_task_profile_with_raw_prompt(
+    agent: Option<&str>,
+    request: &ChatCompletionRequest,
+    route_task: Option<&str>,
+) -> (TaskProfile, u32) {
     let text = request_text(request);
     // Prefer the latest user intent for soft task hints; old assistant/tool
     // output and system boilerplate are not the current task.
@@ -111,7 +121,8 @@ pub fn build_task_profile(
         push_task(&mut task_kinds, TaskKind::Document);
     }
 
-    TaskProfile {
+    let (raw_prompt_tokens, reservation_tokens) = crate::models::estimate_chat_reservation_parts(request);
+    (TaskProfile {
         agent: agent_name,
         task_kinds,
         needs_vision,
@@ -120,11 +131,11 @@ pub fn build_task_profile(
         needs_coding: coding_signal || matches!(route_task, Some("coding")),
         needs_long_context,
         estimated_prompt_tokens,
-        reservation_tokens: crate::models::estimate_chat_reservation(request),
+        reservation_tokens,
         streaming: request.stream.unwrap_or(false),
         latency_preference: LatencyPreference::Interactive,
         cost_preference: CostPreference::Balanced,
-    }
+    }, raw_prompt_tokens)
 }
 
 fn push_task(task_kinds: &mut Vec<TaskKind>, task: TaskKind) {
@@ -200,6 +211,40 @@ fn estimate_prompt_tokens(text: &str) -> u32 {
 #[cfg(test)]
 mod kernel_profile_tests {
     use super::*;
+    #[test]
+    fn accounting_raw_prompt_is_not_weighted_routing_estimate() {
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model":"auto",
+            "messages":[{"role":"user","content":"中".repeat(100)},
+                {"role":"assistant","content":null,"tool_calls":[{"id":"call_x","type":"function",
+                    "function":{"name":"fixture","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"call_x","content":"post RTK"}],
+            "tools":[{"type":"function","function":{"name":"fixture","parameters":{"type":"object"}}}],
+            "max_completion_tokens":123,"n":2
+        })).unwrap();
+        let (profile, raw) = build_task_profile_with_raw_prompt(None, &request, None);
+        assert_eq!(raw, crate::models::estimate_message_tokens(&request.messages));
+        assert_eq!(profile.reservation_tokens, crate::models::estimate_chat_reservation(&request));
+        assert_ne!(raw, profile.estimated_prompt_tokens);
+        let ordinary = build_task_profile(None, &request, None);
+        assert_eq!(ordinary.estimated_prompt_tokens, profile.estimated_prompt_tokens);
+        assert_eq!(ordinary.reservation_tokens, profile.reservation_tokens);
+        assert_eq!(ordinary.task_kinds, profile.task_kinds);
+
+        // The exact same pre-provider prompt estimate is used for usage
+        // fallback regardless of route alias or stream flag.
+        let mut dispatched = request.clone();
+        dispatched.model = "provider/actual-model".into();
+        dispatched.stream = Some(true);
+        dispatched.agent_name = Some("fixture-agent".into());
+        assert_eq!(raw, crate::models::estimate_message_tokens(&dispatched.messages));
+        let body = serde_json::json!({"choices":[{"message":{"content":"ok"}}]});
+        assert_eq!(crate::models::extract_usage_or_estimate(&body, raw),
+            crate::models::extract_usage_or_estimate(&body, crate::models::estimate_message_tokens(&request.messages)));
+        let reported = serde_json::json!({"usage":{"prompt_tokens":19,"completion_tokens":2,"total_tokens":21}});
+        assert_eq!(crate::models::extract_usage_or_estimate(&reported, raw),
+            crate::models::extract_usage_or_estimate(&reported, u32::MAX));
+    }
     #[test]
     fn mentioning_tool_calls_does_not_require_tools() {
         let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({

@@ -287,6 +287,18 @@ pub fn record_usage_failure(
     }
 }
 
+/// Serialize actual failures that may create a positive deployment cooldown
+/// with explicit restore before either live authority mutation or ledger write.
+pub(crate) fn begin_deployment_attempt<'a>(
+    model_meta: &'a Option<ModelMetaStore>, provider: &str, api_key: &str, error: &GatewayError,
+    force_order: bool,
+) -> Option<crate::metadata::store::AuthAttemptGuard<'a>> {
+    let meta = model_meta.as_ref()?;
+    let positive = force_order
+        || attempt_ledger_cooldown_seconds(error).is_some_and(|seconds| seconds>0);
+    meta.begin_deployment_attempt(provider, api_key, error, positive)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_request_attempt(
     model_meta: &Option<ModelMetaStore>,
@@ -302,6 +314,26 @@ pub(crate) fn record_request_attempt(
     cooldown_seconds: Option<i64>,
     fallback: bool,
 ) {
+    record_request_attempt_with_auth(model_meta, request_id, attempt_index, provider, model, api_key,
+        success, error_category, http_status, error_message, cooldown_seconds, fallback, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_request_attempt_with_auth(
+    model_meta: &Option<ModelMetaStore>,
+    request_id: &str,
+    attempt_index: i64,
+    provider: &str,
+    model: &str,
+    api_key: &str,
+    success: bool,
+    error_category: &str,
+    http_status: Option<u16>,
+    error_message: Option<&str>,
+    cooldown_seconds: Option<i64>,
+    fallback: bool,
+    auth: Option<&crate::metadata::store::AuthAttemptGuard<'_>>,
+) {
     // Keep the diagnostic event even when the optional SQLite store is down.
     tracing::info!(
         request_id, attempt_index, provider, model,
@@ -313,7 +345,7 @@ pub(crate) fn record_request_attempt(
     let Some(meta) = model_meta else {
         return;
     };
-    if let Err(error) = meta.record_request_attempt(
+    if let Err(error) = meta.record_request_attempt_owned(
         request_id,
         attempt_index,
         provider,
@@ -325,6 +357,7 @@ pub(crate) fn record_request_attempt(
         error_message,
         cooldown_seconds,
         fallback,
+        auth,
     ) {
         tracing::warn!(
             request_id,
@@ -367,12 +400,33 @@ pub fn real_model_key_cooldown_reason(error: &GatewayError) -> Option<&'static s
     }
 }
 
+/// Legacy Chat Completions function calls carry JSON-object arguments rather
+/// than visible text. Keep this stricter than merely observing a field.
+pub(crate) fn valid_legacy_function_parts(name: &str, arguments: &str) -> bool {
+    !name.trim().is_empty()
+        && serde_json::from_str::<serde_json::Value>(arguments)
+            .is_ok_and(|value| value.is_object())
+}
+
+pub(crate) fn has_meaningful_choice_error(choice: &serde_json::Value) -> bool {
+    choice.get("error").is_some_and(|error| match error {
+        serde_json::Value::Object(fields) => !fields.is_empty(),
+        serde_json::Value::String(message) => !message.trim().is_empty(),
+        _ => !error.is_null(),
+    })
+}
+
+pub(crate) fn valid_legacy_function_choice(choice: &serde_json::Value) -> bool {
+    !has_meaningful_choice_error(choice)
+        && choice.get("finish_reason").and_then(serde_json::Value::as_str) == Some("function_call")
+        && choice.pointer("/message/function_call").is_some_and(|call| {
+            let name = call.get("name").and_then(serde_json::Value::as_str);
+            let arguments = call.get("arguments").and_then(serde_json::Value::as_str);
+            name.zip(arguments).is_some_and(|(name, arguments)| valid_legacy_function_parts(name, arguments))
+        })
+}
+
 /// Whether a completion response carries no usable output.
-///
-/// A `200` whose message has neither text nor tool calls is not a result the caller
-/// can act on. Providers do return one when they drop a response mid-flight, and
-/// passing it on looks exactly like success — so the router treats it as an upstream
-/// failure and fails over to the next candidate instead.
 pub fn is_empty_completion(body: &serde_json::Value) -> bool {
     let choices = match body.get("choices").and_then(|choices| choices.as_array()) {
         Some(choices) if !choices.is_empty() => choices,
@@ -405,7 +459,9 @@ pub fn is_empty_completion(body: &serde_json::Value) -> bool {
                 .and_then(|value| value.as_str())
                 .is_some_and(|text| !text.trim().is_empty())
         });
-        !has_content && !has_tool_calls && !has_reasoning
+        let has_legacy_function_call = body.get("error").is_none_or(serde_json::Value::is_null)
+            && valid_legacy_function_choice(choice);
+        !has_content && !has_tool_calls && !has_reasoning && !has_legacy_function_call
     })
 }
 
@@ -827,18 +883,23 @@ pub fn model_deployment_cooldown_seconds_from_state(state: Option<&DeploymentSta
 /// 判定只拦「必然 0 token」的死请求，任何识别不了的形态一律放行（宁漏不误杀）：
 /// - messages 为空；
 /// - sanitize 之后所有消息都没有有效内容（无文本、无 tool_calls、无其他模态），
-///   且请求没带非空 tools 定义。
+///   且请求没带工具定义（包含旧版 functions）。已知的 assistant 扩展载荷也不能误判为死请求。
 pub(crate) fn validate_chat_request_shape(
     request: &crate::models::ChatCompletionRequest,
 ) -> Option<String> {
     if request.messages.is_empty() {
         return Some("messages must not be empty".to_string());
     }
+    let nonempty_text = |value: Option<&serde_json::Value>| {
+        value.and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty())
+    };
     let has_tools = request
         .extra
         .get("tools")
         .and_then(|v| v.as_array())
-        .map_or(false, |a| !a.is_empty());
+        .map_or(false, |a| !a.is_empty())
+        || request.extra.get("functions").and_then(|v| v.as_array())
+            .is_some_and(|functions| functions.iter().any(|f| nonempty_text(f.get("name"))));
     if has_tools {
         return None;
     }
@@ -848,6 +909,16 @@ pub(crate) fn validate_chat_request_shape(
                 .as_ref()
                 .and_then(|v| v.as_array())
                 .map_or(false, |a| !a.is_empty())
+            // These are documented assistant payloads forwarded by ChatMessage.extra.
+            // Do not let unrelated flattened metadata bypass C5.
+            || (m.role == "assistant" && (
+                m.extra.get("function_call").is_some_and(|call| {
+                    nonempty_text(call.get("name"))
+                        && call.get("arguments").and_then(|v| v.as_str()).is_some()
+                })
+                || nonempty_text(m.extra.get("refusal"))
+                || m.extra.get("audio").is_some_and(|audio| nonempty_text(audio.get("id")))
+            ))
     });
     if has_payload {
         None
@@ -1171,5 +1242,36 @@ mod tests {
             None,
         );
         assert_eq!(attempt_ledger_cooldown_seconds(&waf), None);
+    }
+}
+
+#[cfg(test)]
+mod legacy_function_response_tests {
+    use super::*;
+    #[test]
+    fn legacy_function_requires_complete_named_json_object() {
+        for (call, finish, empty) in [
+            (serde_json::json!({"name":"lookup","arguments":"{}"}), "function_call", false),
+            (serde_json::json!({"name":"lookup","arguments":"{\"city\":\"Tokyo\"}"}), "function_call", false),
+            (serde_json::json!({"name":"","arguments":""}), "function_call", true),
+            (serde_json::json!({"name":"lookup","arguments":"{"}), "function_call", true),
+            (serde_json::json!({"name":"lookup","arguments":"[]"}), "function_call", true),
+            (serde_json::json!({"name":"lookup","arguments":{}}), "function_call", true),
+            (serde_json::Value::Null, "function_call", true),
+            (serde_json::json!({"name":"lookup","arguments":"{}"}), "error", true),
+        ] {
+            let body = serde_json::json!({"choices":[{"message":{"content":null,"function_call":call},"finish_reason":finish}]});
+            assert_eq!(is_empty_completion(&body), empty, "{body}");
+        }
+    }
+    #[test]
+    fn legacy_function_does_not_promote_error_payloads() {
+        let mut body = serde_json::json!({"choices":[{"message":{"content":null,"function_call":{"name":"lookup","arguments":"{}"}},"finish_reason":"function_call"}]});
+        assert!(!is_empty_completion(&body));
+        body["choices"][0]["error"] = serde_json::json!({"message":"upstream error"});
+        assert!(is_empty_completion(&body));
+        body["choices"][0]["error"] = serde_json::Value::Null;
+        body["error"] = serde_json::json!({"message":"upstream error"});
+        assert!(is_empty_completion(&body));
     }
 }

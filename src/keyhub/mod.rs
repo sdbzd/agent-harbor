@@ -23,6 +23,7 @@ pub(crate) use journal::QUOTA_SCHEMA;
 
 pub use hub::KeyHub;
 pub use pool::KeyPool;
+pub(crate) use pool::AggregateRecoveryProbe;
 pub use types::{FreeKeyCandidate, InFlightGuard, QUOTA_EXHAUSTED_COOLDOWN_S,
     REAL_MODEL_RECOVERY_COOLDOWN_S, RouteKeyCandidate, QuotaSnapshot, key_fingerprint, mask_key};
 

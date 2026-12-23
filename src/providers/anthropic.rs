@@ -938,6 +938,19 @@ mod tests {
     }
 
     #[test]
+    fn synthesized_nonstream_zero_usage_is_not_raw_quota_evidence() {
+        // Both upstream token axes are absent; conversion currently uses
+        // placeholder zeroes for compatibility. The Standard empty-response
+        // path must not use those placeholders to release a quota reservation.
+        let normalized = convert_response(&serde_json::json!({
+            "content": [], "usage": {}
+        }), "claude-sonnet-4-5");
+        assert_eq!(normalized["usage"]["prompt_tokens"], 0);
+        assert_eq!(normalized["usage"]["completion_tokens"], 0);
+        assert!(!provider().nonstream_chat_usage_is_raw());
+    }
+
+    #[test]
     fn chunk_frame_marks_tool_delta() {
         let frame = chunk_frame(
             "chatcmpl-x",
