@@ -101,7 +101,18 @@ jobs:
           require(len(uploads) == 1 and uploads[0]["number"] == 23, "Unexpected successful artifact upload")
           # GitHub immutable artifact digest binds the exact bytes. Confirm logged
           # synthetic build identity and all 3 new regression names before repackaging.
-          logs = gh("api", f"repos/{REPO}/actions/jobs/{JOB}/logs")
+          # Raw Actions logs contain ordinary ANSI SGR color formatting. Request
+          # verbatim bytes only into private pipes, never a terminal or shell.
+          # Do not let a debug logger/frame leak untrusted raw response bytes.
+          log_env = {k:v for k,v in os.environ.items() if k.upper() not in {"GH_DEBUG","DEBUG","GH_PAGER","PAGER"}}
+          log_result = sp.run(["gh","api","--allow-escape-sequences",f"repos/{REPO}/actions/jobs/{JOB}/logs"],
+                              stdout=sp.PIPE, stderr=sp.PIPE, env=log_env, timeout=150)
+          require(log_result.returncode == 0 and 0 < len(log_result.stdout) <= 4 * 1024 * 1024,
+                  "Could not read bounded exact CI log")
+          logs = re.sub(r"\x1b\[[0-9;]*m", "", log_result.stdout.decode("utf-8", errors="strict"))
+          require(re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", logs) is None,
+                  "Unexpected control character in CI log")
+          del log_result
           for marker in (f"HEAD is now at {BUILT[:7]} Merge {SOURCE} into {PR_BASE}",
                          f"Agent Harbor {VERSION} ({BUILT})",
                          f"Version matches Cargo.toml, Cargo.lock, CLI, /health, /status and /admin/status: {VERSION}",
@@ -113,7 +124,7 @@ jobs:
                          "test context_compression::tests::successful_exact_no_benefit_is_not_failure_or_positive_reuse ... ok",
                          "With the provided path, there will be 4 files uploaded",
                          f"SHA256 digest of uploaded artifact zip is {OUTER_SHA}"):
-              require(marker.encode() in logs, f"CI receipt marker missing: {marker}")
+              require(marker in logs, f"CI receipt marker missing: {marker}")
           del logs
           arts = api(f"actions/runs/{RUN}/artifacts?per_page=100")
           require(arts["total_count"] == 1 and len(arts["artifacts"]) == 1, "Unexpected artifact set")
