@@ -29,11 +29,20 @@ pub async fn anthropic_messages(
     // Check if streaming is requested
     let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
 
-    if is_stream {
-        anthropic_messages_stream_inner(state, scope, headers, body, request_id).await
-    } else {
-        anthropic_messages_non_stream_inner(state, scope, headers, body, request_id).await
-    }
+    crate::live_flow::with_request(async move {
+        let response = if is_stream {
+            anthropic_messages_stream_inner(state, scope, headers, body, request_id).await
+        } else {
+            anthropic_messages_non_stream_inner(state, scope, headers, body, request_id).await
+        };
+        // Successful SSE is finalized by the body, including on client drop.
+        if !response.status().is_success() {
+            crate::live_flow::finish("failed");
+        } else if !is_stream {
+            crate::live_flow::finish("finished");
+        }
+        response
+    }).await
 }
 
 /// Internal: non-streaming Anthropic Messages API
@@ -45,25 +54,9 @@ async fn anthropic_messages_non_stream_inner(
     request_id: String,
 ) -> Response {
 
-    // Transform Anthropic -> OpenAI
-    let mut req_headers = HashMap::new();
-    req_headers.insert("content-type".to_string(), "application/json".to_string());
-    let transform_req = TransformRequest {
-        headers: req_headers,
-        path: "/v1/messages".to_string(),
-        body: Bytes::from(serde_json::to_vec(&body).unwrap()),
-    };
-
-    let mut oai_req = match llm_transform::anthropic_to_openai(&transform_req) {
-        Ok(r) => match serde_json::from_slice::<ChatCompletionRequest>(&r.body) {
-            Ok(req) => req,
-            Err(e) => {
-                return native_error(GatewayError::InvalidRequest("Invalid Anthropic request".into()))
-            }
-        },
-        Err(e) => {
-            return native_error(GatewayError::InvalidRequest("Invalid Anthropic request".into()))
-        }
+    let mut oai_req = match translate_messages(body) {
+        Ok(request) => request,
+        Err(stage) => return messages_decode_error(stage, &request_id),
     };
 
     oai_req.request_id = Some(request_id.clone());
@@ -105,25 +98,9 @@ async fn anthropic_messages_stream_inner(
     body: Value,
     request_id: String,
 ) -> Response {
-    // Transform Anthropic -> OpenAI
-    let mut req_headers = HashMap::new();
-    req_headers.insert("content-type".to_string(), "application/json".to_string());
-    let transform_req = TransformRequest {
-        headers: req_headers,
-        path: "/v1/messages".to_string(),
-        body: Bytes::from(serde_json::to_vec(&body).unwrap()),
-    };
-
-    let mut oai_req = match llm_transform::anthropic_to_openai(&transform_req) {
-        Ok(r) => match serde_json::from_slice::<ChatCompletionRequest>(&r.body) {
-            Ok(req) => req,
-            Err(e) => {
-                return native_error(GatewayError::InvalidRequest("Invalid Anthropic request".into()))
-            }
-        },
-        Err(e) => {
-            return native_error(GatewayError::InvalidRequest("Invalid Anthropic request".into()))
-        }
+    let mut oai_req = match translate_messages(body) {
+        Ok(request) => request,
+        Err(stage) => return messages_decode_error(stage, &request_id),
     };
 
     oai_req.request_id = Some(request_id.clone());
@@ -139,6 +116,113 @@ async fn anthropic_messages_stream_inner(
 }
 
 
+/// Decode before routing. Never include request data or parser error strings in diagnostics.
+fn translate_messages(mut body: Value) -> Result<ChatCompletionRequest, &'static str> {
+    // Harbor advertises provider/model, model:free and auto:name IDs. The bridge's
+    // Anthropic decoder only accepts [A-Za-z0-9._-]. Preserve its length and JSON
+    // bounds while keeping Harbor's exact model out of that narrower validation.
+    let original_model = match body.get_mut("model") {
+        Some(Value::String(model)) if is_harbor_qualified_model(model) => {
+            let placeholder = "x".repeat(model.len());
+            Some(std::mem::replace(model, placeholder))
+        }
+        _ => None,
+    };
+    let transform_req = TransformRequest {
+        headers: HashMap::from([("content-type".to_string(), "application/json".to_string())]),
+        path: "/v1/messages".to_string(),
+        body: Bytes::from(body.to_string()),
+    };
+    let translated = llm_transform::anthropic_to_openai(&transform_req)
+        .map_err(|_| "anthropic_request_conversion")?;
+    let mut request: ChatCompletionRequest = serde_json::from_slice(&translated.body)
+        .map_err(|_| "anthropic_translated_schema")?;
+    if let Some(model) = original_model {
+        request.model = model;
+    }
+    Ok(request)
+}
+
+fn is_harbor_qualified_model(model: &str) -> bool {
+    model.len() <= 128
+        && (model.contains('/') || model.contains(':'))
+        && model.split(['/', ':']).all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        })
+}
+
+fn messages_decode_error(stage: &'static str, request_id: &str) -> Response {
+    // Only accept a UUID as a correlation ID; arbitrary client headers must not enter logs.
+    let id = request_id.strip_prefix("req-").unwrap_or(request_id);
+    let id = uuid::Uuid::parse_str(id).unwrap_or_else(|_| uuid::Uuid::new_v4());
+    let id = format!("req-{id}");
+    tracing::warn!(request_id = %id, stage, "Anthropic Messages request rejected before dispatch");
+    let mut response = native_error(GatewayError::InvalidRequest(format!(
+        "Invalid Anthropic request ({stage}; {id})"
+    )));
+    if let Ok(header) = axum::http::HeaderValue::from_str(&id) {
+        response.headers_mut().insert("x-request-id", header);
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_conversion_diagnostic_is_stage_only() {
+        let request = serde_json::json!({
+            "model": "mock-model", "max_tokens": 32,
+            "messages": [{"role": "user", "content": [{"text": "not for logs"}]}]
+        });
+        assert_eq!(translate_messages(request).unwrap_err(), "anthropic_request_conversion");
+        let response = messages_decode_error("anthropic_request_conversion", "untrusted-header");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let id = response.headers()["x-request-id"].to_str().unwrap();
+        assert!(uuid::Uuid::parse_str(id.strip_prefix("req-").unwrap()).is_ok());
+    }
+
+    #[test]
+    fn messages_conversion_round_trips_harbor_model_ids() {
+        for model in ["provider/model", "model:free", "provider/model:free", "auto:nvidia", "provider/nested/model"] {
+            let request = serde_json::json!({
+                "model": model, "max_tokens": 32, "stream": true,
+                "messages": [{"role": "user", "content": "ping"}]
+            });
+            let translated = translate_messages(request).unwrap();
+            assert_eq!(translated.model, model);
+            assert_eq!(translated.stream, Some(true));
+        }
+    }
+
+    #[test]
+    fn messages_conversion_does_not_expand_invalid_model_syntax() {
+        let too_long = format!("provider/{}", "x".repeat(120));
+        for model in ["provider//model", "provider/../model", "/model", "model:", "model::free",
+                      "provider/model?query", "provider/model#fragment", "provider/model w", "provider\\model:free",
+                      "provider/model\n", too_long.as_str()] {
+            let request = serde_json::json!({
+                "model": model, "max_tokens": 32,
+                "messages": [{"role": "user", "content": "ping"}]
+            });
+            assert_eq!(translate_messages(request).unwrap_err(), "anthropic_request_conversion", "{model:?}");
+        }
+    }
+
+    #[test]
+    fn messages_conversion_preserves_valid_request() {
+        let request = serde_json::json!({
+            "model": "mock-model", "max_tokens": 32, "stream": true,
+            "messages": [{"role": "user", "content": "ping"}]
+        });
+        let translated = translate_messages(request).unwrap();
+        assert_eq!(translated.model, "mock-model");
+        assert_eq!(translated.stream, Some(true));
+    }
+}
+
 fn native_error(e:GatewayError)->Response{
     let (status,retry,message)=super::protocol_route::public_error(e);
     let kind=match status.as_u16(){400=>"invalid_request_error",401=>"authentication_error",403=>"permission_error",404=>"not_found_error",429=>"rate_limit_error",503=>"overloaded_error",_=>"api_error"};
@@ -150,9 +234,10 @@ pub async fn count_tokens(State(state):State<AppState>,OriginalUri(uri):Original
     if let Err(e)=super::protocol_route::scope(&state,uri.path()){return native_error(e);}
     if !body.is_object() || !body.get("model").is_some_and(Value::is_string){return native_error(GatewayError::InvalidRequest("model is required".into()));}
     body["max_tokens"]=serde_json::json!(1);
-    let req=TransformRequest{headers:HashMap::new(),path:"/v1/messages".into(),body:Bytes::from(body.to_string())};
-    let translated=match llm_transform::anthropic_to_openai(&req){Ok(v)=>v,Err(_)=>return native_error(GatewayError::InvalidRequest("Invalid token count input".into()))};
-    let req:ChatCompletionRequest=match serde_json::from_slice(&translated.body){Ok(v)=>v,Err(_)=>return native_error(GatewayError::InvalidRequest("Invalid token count input".into()))};
+    let req = match translate_messages(body) {
+        Ok(req) => req,
+        Err(_) => return native_error(GatewayError::InvalidRequest("Invalid token count input".into())),
+    };
     let mut r=json_response(StatusCode::OK,&request_id(&headers),serde_json::json!({"input_tokens":super::protocol_route::estimate_input(&req)}));
     r.headers_mut().insert("x-harbor-token-count",axum::http::HeaderValue::from_static("estimated"));
     r

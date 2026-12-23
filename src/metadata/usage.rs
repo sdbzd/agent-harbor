@@ -16,6 +16,13 @@ impl From<bool> for TokenSources {
     }
 }
 
+// Derive all keys from one instant before enqueuing a telemetry write.
+fn usage_bucket_keys(at: chrono::DateTime<chrono::FixedOffset>) -> (i64, String, String) {
+    let date = at.format("%Y-%m-%d").to_string();
+    let hour = format!("{date} {}", at.format("%H:00:00"));
+    (at.timestamp(), date, hour)
+}
+
 impl ModelMetaStore {
     // ─── Usage tracking ──────────────────────────────────────────────
 
@@ -34,12 +41,26 @@ impl ModelMetaStore {
         token_sources: impl Into<TokenSources>,
         latency_ms: i64,
     ) -> GatewayResult<()> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let hour = chrono::Local::now().format("%Y-%m-%d %H:00:00").to_string();
+        self.record_usage_with_speed_exclusion(provider, model_id, success, prompt_tokens,
+            completion_tokens, token_sources, latency_ms, false)
+    }
+
+    /// Only the newly observed completion usage of an unmeasured failed
+    /// stream is excluded from legacy throughput. Its quota/usage counters
+    /// and failure request count are still recorded normally.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_usage_with_speed_exclusion(
+        &self,
+        provider: &str,
+        model_id: &str,
+        success: bool,
+        prompt_tokens: Option<i64>,
+        completion_tokens: Option<i64>,
+        token_sources: impl Into<TokenSources>,
+        latency_ms: i64,
+        exclude_unmeasured_failure_completion: bool,
+    ) -> GatewayResult<()> {
+        let (now, date, hour) = usage_bucket_keys(chrono::Local::now().fixed_offset());
         let prompt_tokens = prompt_tokens.unwrap_or(0).max(0);
         let completion_tokens = completion_tokens.unwrap_or(0).max(0);
         let TokenSources { prompt_reported, completion_reported } = token_sources.into();
@@ -50,6 +71,10 @@ impl ModelMetaStore {
         let estimated_completion_tokens = if completion_reported { 0 } else { completion_tokens };
         let success_inc = if success { 1 } else { 0 };
         let error_inc = if success { 0 } else { 1 };
+        let unmeasured_failure_completion_tokens =
+            if exclude_unmeasured_failure_completion && !success && latency_ms == 0 && completion_reported {
+                completion_tokens
+            } else { 0 };
 
         let provider = provider.to_owned();
         let model_id = model_id.to_owned();
@@ -60,8 +85,8 @@ impl ModelMetaStore {
                 completion_tokens, reported_prompt_tokens, reported_completion_tokens,
                 estimated_prompt_tokens, estimated_completion_tokens,
                 token_reported_requests, success_count, error_count, last_used_at,
-                total_latency_ms)
-            VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                total_latency_ms, unmeasured_failure_completion_tokens)
+            VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
             ON CONFLICT(provider, model_id, date) DO UPDATE SET
                 request_count     = request_count + 1,
                 prompt_tokens     = prompt_tokens + COALESCE(?4, 0),
@@ -74,7 +99,8 @@ impl ModelMetaStore {
                 success_count     = success_count + ?11,
                 error_count       = error_count + ?12,
                 last_used_at      = ?13,
-                total_latency_ms  = total_latency_ms + ?14",
+                total_latency_ms  = total_latency_ms + ?14,
+                unmeasured_failure_completion_tokens = unmeasured_failure_completion_tokens + ?15",
         )?;
 
         stmt.execute(params![
@@ -92,6 +118,7 @@ impl ModelMetaStore {
             error_inc,
             now,
             latency_ms,
+            unmeasured_failure_completion_tokens,
         ])?;
 
         let mut stmt = db.prepare_cached(
@@ -184,8 +211,7 @@ impl ModelMetaStore {
         completion_tokens: Option<i64>,
         tokens_reported: bool,
     ) {
-        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let hour = chrono::Local::now().format("%Y-%m-%d %H:00:00").to_string();
+        let (_, date, hour) = usage_bucket_keys(chrono::Local::now().fixed_offset());
         let prompt = prompt_tokens.unwrap_or(0).max(0);
         let completion = completion_tokens.unwrap_or(0).max(0);
         if prompt == 0 && completion == 0 {
@@ -532,12 +558,24 @@ impl ModelMetaStore {
 
     /// Get dense hourly usage buckets for short-window trend displays.
     pub fn get_usage_hourly_summary(&self, hours: i64) -> GatewayResult<Vec<UsageHourlyRow>> {
+        self.get_usage_hourly_summary_at(hours, chrono::Local::now())
+    }
+
+    fn get_usage_hourly_summary_at<Tz>(
+        &self, hours: i64, as_of: chrono::DateTime<Tz>,
+    ) -> GatewayResult<Vec<UsageHourlyRow>>
+    where
+        Tz: chrono::TimeZone,
+        Tz::Offset: std::fmt::Display,
+    {
         let hours = hours.clamp(1, 24 * 366);
-        let start_hour = chrono::Local::now()
+        // The query and dense buckets must agree even if the DB read crosses an hour.
+        let end_hour = as_of.format("%Y-%m-%d %H:00:00").to_string();
+        let first = as_of
+            .clone()
             .checked_sub_signed(chrono::Duration::hours(hours - 1))
-            .unwrap_or_default()
-            .format("%Y-%m-%d %H:00:00")
-            .to_string();
+            .unwrap_or(as_of);
+        let start_hour = first.format("%Y-%m-%d %H:00:00").to_string();
 
         let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
@@ -553,11 +591,11 @@ impl ModelMetaStore {
                     SUM(estimated_prompt_tokens) as estimated_prompt,
                     SUM(estimated_completion_tokens) as estimated_completion
              FROM model_usage_hourly
-             WHERE hour >= ?1
+             WHERE hour >= ?1 AND hour <= ?2
              GROUP BY hour",
         )?;
 
-        let rows = stmt.query_map(params![start_hour], |row| {
+        let rows = stmt.query_map(params![start_hour, end_hour], |row| {
             let total_requests = row.get::<_, i64>(1)?;
             let token_reported_requests = row.get::<_, i64>(6)?;
             Ok(UsageHourlyRow {
@@ -582,14 +620,12 @@ impl ModelMetaStore {
             by_hour.insert(row.hour.clone(), row);
         }
 
-        let first = chrono::Local::now()
-            .checked_sub_signed(chrono::Duration::hours(hours - 1))
-            .unwrap_or_default();
         let mut result = Vec::new();
         for offset in 0..hours {
             let hour = first
+                .clone()
                 .checked_add_signed(chrono::Duration::hours(offset))
-                .unwrap_or(first)
+                .unwrap_or_else(|| first.clone())
                 .format("%Y-%m-%d %H:00:00")
                 .to_string();
             result.push(by_hour.remove(&hour).unwrap_or(UsageHourlyRow {
@@ -829,6 +865,9 @@ impl ModelMetaStore {
     /// `model_usage` 是请求级：`/v1` 走 `record_model_usage`（成功）+
     /// `learn_from_failure`（失败），`/auto` 走 `record_model_usage`（成功）+
     /// `record_usage_failure`（失败，含质量闸门拒稿）。
+    /// Keep legacy speed semantics: newly recorded failed-stream reported
+    /// completion tokens have no measured latency in this ledger and must
+    /// not improve its throughput score. Usage reports retain the full total.
     pub fn get_model_performance_summary(
         &self,
         days: i64,
@@ -843,7 +882,8 @@ impl ModelMetaStore {
         let mut stmt = db.prepare_cached(
             "SELECT provider, model_id,
                     SUM(request_count), SUM(success_count),
-                    SUM(total_latency_ms), SUM(completion_tokens)
+                    SUM(total_latency_ms),
+                    SUM(completion_tokens - unmeasured_failure_completion_tokens)
              FROM model_usage
              WHERE date >= ?1
              GROUP BY provider, model_id
@@ -1027,6 +1067,40 @@ mod tests {
 #[cfg(test)]
 mod atomic_usage_regression {
     use super::*;
+    #[test]
+    fn hourly_summary_honors_one_snapshot_across_midnight() {
+        let store = ModelMetaStore::open(":memory:").unwrap();
+        store.db.lock().execute_batch(
+            "INSERT INTO model_usage_hourly (provider, model_id, hour, prompt_tokens)
+             VALUES ('p', 'm', '2026-12-19 23:00:00', 7),
+                    ('p', 'm', '2026-12-20 00:00:00', 11),
+                    ('p', 'm', '2026-12-20 01:00:00', 29);"
+        ).unwrap();
+        let before = chrono::DateTime::parse_from_rfc3339("2026-12-19T23:59:59+09:00").unwrap();
+        let after = chrono::DateTime::parse_from_rfc3339("2026-12-20T00:00:00+09:00").unwrap();
+        let read = |at| {
+            store.get_usage_hourly_summary_at(2, at).unwrap().into_iter()
+                .map(|row| (row.hour, row.total_prompt_tokens)).collect::<Vec<_>>()
+        };
+        assert_eq!(read(before), vec![("2026-12-19 22:00:00".to_owned(), 0), ("2026-12-19 23:00:00".to_owned(), 7)]);
+        assert_eq!(read(after), vec![("2026-12-19 23:00:00".to_owned(), 7), ("2026-12-20 00:00:00".to_owned(), 11)]);
+    }
+
+    #[test]
+    fn usage_bucket_keys_agree_at_local_midnight() {
+        for (iso, date, hour) in [
+            ("2026-12-19T23:59:59+09:00", "2026-12-19", "2026-12-19 23:00:00"),
+            ("2026-12-20T00:00:00+09:00", "2026-12-20", "2026-12-20 00:00:00"),
+        ] {
+            let at = chrono::DateTime::parse_from_rfc3339(iso).unwrap();
+            let timestamp = at.timestamp();
+            assert_eq!(
+                usage_bucket_keys(at),
+                (timestamp, date.to_owned(), hour.to_owned())
+            );
+        }
+    }
+
     #[test]
     fn failed_hourly_write_rolls_back_daily_and_lifetime() {
         let store = ModelMetaStore::open(":memory:").unwrap();

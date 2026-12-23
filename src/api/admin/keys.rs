@@ -10,8 +10,49 @@ pub async fn admin_provider_key_restore(
     State(state): State<AppState>,
     Path((provider_name, key_id)): Path<(String, String)>,
 ) -> Json<serde_json::Value> {
-    match state.keyhub.restore_key(&provider_name, &key_id) {
-        Ok(key) => {
+    // Serialize only credential-auth observations with explicit restore. Each
+    // prior observation has finished its authority update and FIFO enqueue;
+    // each later observation is outside this restore generation.
+    let restored = {
+        let auth_transition = state.model_meta.as_ref().map(|meta| meta.lock_auth_restore());
+        let auth_restore = state.circuit_breaker_registry.begin_key_auth_restore(&provider_name, &key_id);
+        state.keyhub.restore_key(&provider_name, &key_id).map(|key| {
+            let available = key.status == crate::models::KeyStatus::Available;
+            let auth_circuit_resets = if available { auth_restore.complete() } else { 0 };
+            let history_restore = if available {
+                auth_transition.as_ref().map(|guard| guard.queue(&provider_name, &key_id))
+            } else { None };
+            (key, auth_circuit_resets, history_restore)
+        })
+    };
+    match restored {
+        Ok((key, auth_circuit_resets, history_restore)) => {
+            // No async/network/SQLite wait while holding the auth transition,
+            // KeyHub or breaker locks. A timed-out FIFO restore remains explicitly
+            // pending; it cannot erase a newer auth event queued behind it.
+            let mut auth_deployment_resets = None;
+            let auth_deployment_recovery = match history_restore {
+                Some(Ok(receipt)) => match tokio::time::timeout(std::time::Duration::from_secs(3), receipt).await {
+                    Ok(Ok(Ok(count))) => {
+                        auth_deployment_resets = Some(count);
+                        let days = state.config.load().adaptive_routing.learning_window_days;
+                        let meta = state.model_meta.as_ref().expect("history receipt has store").clone();
+                        match tokio::time::timeout(std::time::Duration::from_secs(3),
+                            tokio::task::spawn_blocking(move || meta.refresh_routing_history(days))).await {
+                            Ok(Ok(Ok(()))) => "committed",
+                            _ => "committed_snapshot_pending",
+                        }
+                    }
+                    Err(_) => "queued",
+                    _ => "failed",
+                },
+                Some(Err(error)) => {
+                    tracing::warn!(%error, provider=%provider_name, key_id=%key_id,
+                        "Auth deployment history restore was not queued");
+                    "not_queued"
+                }
+                None => "not_applicable",
+            };
             let _ = state.sse_tx.send(
                 json!({
                     "type": "key_restore",
@@ -29,6 +70,9 @@ pub async fn admin_provider_key_restore(
                 "success": true,
                 "provider": provider_name,
                 "key_id": key_id,
+                "auth_circuit_resets": auth_circuit_resets,
+                "auth_deployment_resets": auth_deployment_resets,
+                "auth_deployment_recovery": auth_deployment_recovery,
                 "key": {
                     "key_id": key.key_id,
                     "key": key.masked_key(),
@@ -502,6 +546,24 @@ pub async fn admin_provider_key_get(
     Json(json!(map))
 }
 
+/// A successful HTTP status alone can be an empty/malformed provider response.
+/// The recovery probe asks for "OK"; require its exact model and visible reply.
+/// Conservative false negatives here leave the configured aggregate timer intact
+/// without changing the existing validation endpoint's result or accounting.
+fn validates_aggregate_recovery(status: u16, body: &serde_json::Value, model: &str) -> bool {
+    status == 200
+        && body.get("model").and_then(|v| v.as_str()) == Some(model)
+        && body.get("error").is_none()
+        // Some compatible providers report an error inside the first choice
+        // despite HTTP 200. A null/absent optional error is not a failure.
+        && body.pointer("/choices/0/error").is_none_or(serde_json::Value::is_null)
+        && body.pointer("/choices/0/finish_reason").and_then(|v| v.as_str())
+            .is_none_or(|reason| !reason.eq_ignore_ascii_case("error"))
+        && body.pointer("/choices/0/message/role").and_then(|v| v.as_str()) == Some("assistant")
+        && body.pointer("/choices/0/message/content").and_then(|v| v.as_str())
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("OK"))
+}
+
 /// POST /admin/providers/{name}/keys/{key_id}/validate — Validate one key with a real chat request.
 pub async fn admin_provider_key_validate(
     State(state): State<AppState>,
@@ -550,6 +612,9 @@ pub async fn admin_provider_key_validate(
     );
     let mut skipped_models = Vec::new();
     for (attempt_index, test_model) in candidates.iter().enumerate() {
+        // The probe dispatches directly to this provider and Key, not through
+        // normal admission or a cached model-list response.
+        let aggregate_probe = state.keyhub.begin_aggregate_recovery_validation(&provider_name, &api_key);
         match send_admin_probe(&state, &provider_name, provider.as_ref(), &api_key, test_model, timeout_dur).await {
             Ok((response, latency)) => {
                 record_admin_validation_attempt(
@@ -565,6 +630,11 @@ pub async fn admin_provider_key_validate(
                 state
                     .keyhub
                     .report_success(&provider_name, &api_key, None, None);
+                if let Some(probe) = aggregate_probe {
+                    if validates_aggregate_recovery(response.status, &response.body, test_model) {
+                        state.keyhub.finish_aggregate_recovery_validation(&provider_name, &api_key, probe);
+                    }
+                }
 
                 let _ = state.sse_tx.send(
                     json!({
@@ -671,5 +741,43 @@ pub async fn admin_provider_key_validate(
             "error": error.to_string(),
             "http_status": error.http_status(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod aggregate_recovery_validation_tests {
+    use super::*;
+
+    #[test]
+    fn exact_real_visible_probe_reply_is_required_for_early_recovery() {
+        let ok = json!({"model":"eligible","choices":[{"message":{"role":"assistant","content":"OK"}}]});
+        assert!(validates_aggregate_recovery(200, &ok, "eligible"));
+        assert!(!validates_aggregate_recovery(204, &ok, "eligible"));
+        assert!(!validates_aggregate_recovery(200, &ok, "other"));
+        assert!(!validates_aggregate_recovery(200, &json!({"model":"eligible","choices":[]}), "eligible"));
+        let mut invalid = ok.clone();
+        invalid["choices"][0]["message"]["content"] = json!("");
+        assert!(!validates_aggregate_recovery(200, &invalid, "eligible"));
+        let mut contradiction = ok.clone();
+        contradiction["error"] = json!({"message":"failed"});
+        assert!(!validates_aggregate_recovery(200, &contradiction, "eligible"));
+
+        // Neither an explicit first-choice error nor an error finish reason
+        // may be treated as recovery just because visible content says OK.
+        let mut choice_error = ok.clone();
+        choice_error["choices"][0]["error"] = json!({"code":502,"message":"upstream failed"});
+        assert!(!validates_aggregate_recovery(200, &choice_error, "eligible"));
+        let mut finish_error = ok.clone();
+        finish_error["choices"][0]["finish_reason"] = json!("error");
+        assert!(!validates_aggregate_recovery(200, &finish_error, "eligible"));
+
+        // Providers need not emit these optional fields; null is also valid.
+        let mut optional = ok;
+        optional["choices"][0]["error"] = serde_json::Value::Null;
+        assert!(validates_aggregate_recovery(200, &optional, "eligible"));
+        optional["choices"][0]["finish_reason"] = serde_json::Value::Null;
+        assert!(validates_aggregate_recovery(200, &optional, "eligible"));
+        optional["choices"][0]["finish_reason"] = json!("stop");
+        assert!(validates_aggregate_recovery(200, &optional, "eligible"));
     }
 }

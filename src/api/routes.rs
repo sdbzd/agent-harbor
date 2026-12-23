@@ -18,13 +18,21 @@ use tower_http::trace::TraceLayer;
 
 use super::*;
 use crate::AppState;
+
+#[doc(hidden)]
+pub mod owned_drain;
+use std::sync::Arc;
 use crate::config::Config;
 
 /// Take a concurrency slot before running the handler.
 ///
 /// The auth guard runs *before* this, so an unauthenticated caller cannot
 /// occupy a slot.
-async fn concurrency_guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
+async fn concurrency_guard(
+    State((state, gate)): State<(AppState, Option<Arc<owned_drain::Gate>>)>,
+    request: Request,
+    next: Next,
+) -> Response {
     // Keep management available even when long-running inference saturates the pool.
     if !request.uri().path().split('/').any(|segment| matches!(segment, "v1" | "v1beta")) {
         return next.run(request).await;
@@ -34,10 +42,22 @@ async fn concurrency_guard(State(state): State<AppState>, request: Request, next
         Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "Gateway busy").into_response(),
     };
 
+    let lease = match gate {
+        Some(gate) => match gate.enter(std::time::Instant::now()) {
+            Some(lease) => Some(lease),
+            None => return (StatusCode::SERVICE_UNAVAILABLE, "Gateway draining").into_response(),
+        },
+        None => None,
+    };
     use futures::StreamExt;
-    let (parts, body) = next.run(request).await.into_parts();
+    let response = match lease.clone() {
+        Some(active) => DRAIN.scope(active, next.run(request)).await,
+        None => next.run(request).await,
+    };
+    let (parts, body) = response.into_parts();
     let stream = async_stream::stream! {
         let _permit = permit;
+        let _drain = lease;
         let mut body = body.into_data_stream();
         while let Some(chunk) = body.next().await {
             yield chunk;
@@ -50,11 +70,19 @@ type RuntimeRead = std::sync::Arc<tokio::sync::OwnedRwLockReadGuard<()>>;
 
 tokio::task_local! {
     static RUNTIME_READ: RuntimeRead;
+    static DRAIN: Arc<owned_drain::Lease>;
+}
+pub(super) struct RuntimeRelayLease {
+    _runtime: Option<RuntimeRead>,
+    _drain: Option<Arc<owned_drain::Lease>>,
 }
 
 /// Detached inference relays keep the old runtime until they settle or cancel.
-pub(super) fn runtime_relay_lease() -> Option<RuntimeRead> {
-    RUNTIME_READ.try_with(std::sync::Arc::clone).ok()
+pub(super) fn runtime_relay_lease() -> RuntimeRelayLease {
+    RuntimeRelayLease {
+        _runtime: RUNTIME_READ.try_with(Arc::clone).ok(),
+        _drain: DRAIN.try_with(Arc::clone).ok(),
+    }
 }
 
 fn writes_runtime(request: &Request) -> bool {
@@ -103,6 +131,11 @@ async fn runtime_guard(State(state): State<AppState>, request: Request, next: Ne
 /// concurrency permit is taken: an unauthenticated caller cannot occupy a
 /// request slot.
 pub fn build(state: AppState, config: &Config) -> Router {
+    build_with_owned_drain(state, config, None)
+}
+
+#[doc(hidden)]
+pub fn build_with_owned_drain(state: AppState, config: &Config, gate: Option<Arc<owned_drain::Gate>>) -> Router {
     Router::new()
         // ── OpenAI-compatible inference ──────────────────────────────
         .route("/v1/chat/completions", post(chat_completions))
@@ -259,6 +292,10 @@ pub fn build(state: AppState, config: &Config) -> Router {
         // 控制台「请求轨迹」页数据面(㉕)
         .route("/admin/metadata/attempts/recent", get(admin_metadata_request_traces))
         .route(
+            "/admin/metadata/request-traces/by-observation/{id}",
+            get(crate::api::admin::metadata::admin_metadata_observed_request_trace),
+        )
+        .route(
             "/admin/metadata/attempts/analyze",
             get(admin_metadata_attempts_analyze),
         )
@@ -331,7 +368,7 @@ pub fn build(state: AppState, config: &Config) -> Router {
             config.server.max_request_body_bytes,
         ))
         .layer(middleware::from_fn_with_state(
-            state.clone(),
+            (state.clone(), gate),
             concurrency_guard,
         ))
         // Verify authorization again inside the runtime lease if a credential changed

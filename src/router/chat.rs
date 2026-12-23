@@ -23,6 +23,72 @@ use super::bookkeeping::record_candidate_dropped;
 pub(crate) use super::bookkeeping::record_stream_failure;
 use super::stream::{open_failover_stream, OpenedStream, StreamCandidate};
 
+/// Preserve each genuinely reported usage axis. Both axes must be valid and
+/// any supplied total must agree before the quota estimate can be released.
+/// A missing total is acceptable when both component counts are present.
+fn empty_nonstream_usage(body: &serde_json::Value) -> ((Option<u32>, Option<u32>), bool) {
+    let usage = crate::models::extract_usage(body);
+    let supplied_total = body.get("usage").and_then(|value| value.get("total_tokens"));
+    let complete = usage.0.zip(usage.1)
+        .and_then(|(prompt, completion)| u64::from(prompt).checked_add(u64::from(completion)))
+        .is_some_and(|sum| supplied_total.is_none_or(|total| total.as_u64() == Some(sum)));
+    (usage, complete)
+}
+
+fn trusted_empty_nonstream_usage(
+    raw_upstream_usage: bool,
+    response: &ChatResponse,
+) -> Option<((Option<u32>, Option<u32>), bool)> {
+    (raw_upstream_usage && response.status == 200)
+        .then(|| empty_nonstream_usage(&response.body))
+}
+
+#[cfg(test)]
+mod empty_nonstream_usage_tests {
+    use super::{empty_nonstream_usage, trusted_empty_nonstream_usage};
+    use crate::providers::traits::ChatResponse;
+    use serde_json::json;
+
+    #[test]
+    fn complete_zero_and_absent_total_are_authoritative() {
+        assert_eq!(empty_nonstream_usage(&json!({"usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":28}})),
+            ((Some(20), Some(8)), true));
+        assert_eq!(empty_nonstream_usage(&json!({"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}})),
+            ((Some(0), Some(0)), true));
+        assert_eq!(empty_nonstream_usage(&json!({"usage":{"prompt_tokens":20,"completion_tokens":8}})),
+            ((Some(20), Some(8)), true));
+        assert_eq!(empty_nonstream_usage(&json!({"usage":{"prompt_tokens":4294967295u64,"completion_tokens":4294967295u64,"total_tokens":8589934590u64}})),
+            ((Some(u32::MAX), Some(u32::MAX)), true));
+    }
+
+    #[test]
+    fn only_raw_successful_http_usage_can_settle_the_reservation() {
+        let body = json!({"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}});
+        // Normalized Anthropic usage: omitted axes can be synthesized as zero.
+        assert_eq!(trusted_empty_nonstream_usage(false, &ChatResponse::new(body.clone(), 200, None)), None);
+        assert_eq!(trusted_empty_nonstream_usage(true, &ChatResponse::new(body.clone(), 201, None)), None);
+        assert_eq!(trusted_empty_nonstream_usage(true, &ChatResponse::new(body, 200, None)), Some(((Some(0), Some(0)), true)));
+    }
+
+    #[test]
+    fn incomplete_or_inconsistent_usage_does_not_release_hold() {
+        for (body, observed) in [
+            (json!({"usage":{"completion_tokens":4}}), (None, Some(4))),
+            (json!({"usage":{"prompt_tokens":0}}), (Some(0), None)),
+            (json!({"usage":{"prompt_tokens":-1,"completion_tokens":4}}), (None, Some(4))),
+            (json!({"usage":{"prompt_tokens":4294967296u64,"completion_tokens":4}}), (None, Some(4))),
+            (json!({"usage":{"prompt_tokens":"0","completion_tokens":4}}), (None, Some(4))),
+            (json!({"usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":29}}), (Some(20), Some(8))),
+            (json!({"usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":null}}), (Some(20), Some(8))),
+            (json!({"usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":"28"}}), (Some(20), Some(8))),
+            (json!({"usage":{"total_tokens":28}}), (None, None)),
+            (json!({}), (None, None)),
+        ] {
+            assert_eq!(empty_nonstream_usage(&body), (observed, false), "{body}");
+        }
+    }
+}
+
 impl crate::Router {
     /// 请求模型的回退链构建（纯函数，供测试）：主模型在前，按操作者在
     /// `model_fallbacks` 里配置的顺序追加备选——但只收录**当前已放行**的模型。
@@ -91,6 +157,13 @@ impl crate::Router {
         &self,
         request: &ChatCompletionRequest,
     ) -> GatewayResult<ChatResponse> {
+        // The public nonstream endpoint uses this fallback wrapper directly,
+        // so it must apply the same pre-dispatch C5 checks as the other entry points.
+        let mut request = request.clone();
+        crate::router::core::sanitize_null_text_parts(&mut request);
+        if let Some(reason) = crate::router::core::validate_chat_request_shape(&request) {
+            return Err(GatewayError::InvalidRequest(reason));
+        }
         let request_id = request.request_id.clone()
             .unwrap_or_else(|| format!("req-{}", Uuid::new_v4()));
         let mut budget = {
@@ -238,6 +311,7 @@ impl crate::Router {
         let mut last_error = None;
         // Circuits that blocked candidates, with their remaining cooldown.
         let mut blocked_circuits: Vec<(String, u64)> = Vec::new();
+        let mut saw_candidate_before_admission = false;
         for (attempt_index, provider_name) in provider_chain.iter().enumerate() {
             let provider = match self.providers.get(provider_name) {
                 Some(p) => p,
@@ -297,6 +371,7 @@ impl crate::Router {
                     keys.push(key);
                 }
             }
+            saw_candidate_before_admission |= !keys.is_empty();
             self.keyhub.retain_capacity(provider_name, &mut keys, crate::models::estimate_chat_reservation(request));
             // Cooldown is enforced at reservation even for model fallbacks.
             // Do not enqueue candidates already known to be rate limited.
@@ -396,7 +471,9 @@ impl crate::Router {
                 // looks exactly like success — so it is surfaced as an upstream failure and
                 // the request fails over instead.
                 in_flight_guard.mark_dispatched();
-                let response = match tokio::time::timeout_at(budget.deadline(), provider.chat(api_key, request.clone())).await {
+                let (response, observed_http_status) = match tokio::time::timeout_at(
+                    budget.deadline(), crate::live_flow::observe_http_error(provider.chat(api_key, request.clone())),
+                ).await {
                     Ok(result) => result,
                     Err(_) => {
                         crate::tinybrain::finish(&mut shadow_attempt, false);
@@ -405,8 +482,15 @@ impl crate::Router {
                         return Err(budget.error());
                     }
                 };
+                // A rejected empty response may still carry real usage.
+                // Capture it before converting the successful HTTP response to an
+                // upstream error. Only raw JSON adapters can establish provenance.
+                let mut empty_usage = None;
                 let result = response.and_then(|response| {
                         if crate::router::core::is_empty_completion(&response.body) {
+                            empty_usage = trusted_empty_nonstream_usage(
+                                provider.nonstream_chat_usage_is_raw(), &response,
+                            );
                             Err(GatewayError::UpstreamError(
                                 "empty chat completion response".into(),
                             ))
@@ -475,14 +559,52 @@ impl crate::Router {
                     }
                     Err(error) => {
                         in_flight_guard.mark_if_rejected(&error);
-                        crate::live_flow::attempt(provider_name, &route.model, dispatch_id, error.category());
+                        if let Some((usage, complete)) = empty_usage {
+                            // Quota accounting is independent of response quality.
+                            // This API adds tokens only, not a success or a retry;
+                            // publish usage before releasing the reserved hold.
+                            if complete {
+                                self.keyhub.add_stream_token_usage(
+                                    provider_name, api_key, usage.0, usage.1,
+                                );
+                                in_flight_guard.mark_accounted();
+                            }
+                            // Keep the full conservative hold for partial or
+                            // inconsistent reports, but retain the reported axes
+                            // in the one failure usage row. No latency/throughput
+                            // sample is invented, and no scoring or route learning
+                            // algorithm is changed here.
+                            if let Some(meta) = &self.model_meta {
+                                if let Err(err) = meta.record_usage_with_speed_exclusion(
+                                    provider_name, &route.model, false,
+                                    usage.0.map(i64::from), usage.1.map(i64::from),
+                                    crate::metadata::usage::TokenSources {
+                                        prompt_reported: usage.0.is_some(),
+                                        completion_reported: usage.1.is_some(),
+                                    },
+                                    0, true,
+                                ) {
+                                    tracing::warn!(provider = %provider_name, model = %route.model,
+                                        error = %err, "Failed to record rejected nonstream response usage");
+                                }
+                            }
+                        }
+                        crate::live_flow::attempt_with_http_error(provider_name, &route.model, dispatch_id, error.category(), observed_http_status);
                         // 非流式失败也落 attempt 账本：否则 429/404 等
                         // 首轮失败在 UI 的请求轨迹里完全不可见（用户只看到
                         // 成功请求，误以为失败没发生）。流式路径已在
                         // open_failover_stream 补齐，这里补非流式路径。
                         // attempt_index 用 provider 索引 * 100 + key 索引，
                         // 否则同一 provider 的多个 key 会记成同一条。
-                        crate::router::core::record_request_attempt(
+                        // Record the failure on whichever breaker owns it.
+                        let error_kind = classify_error(
+                            error.http_status(),
+                            &reqwest::header::HeaderMap::new(),
+                            &error.to_string(),
+                        );
+                        {
+                        let auth = crate::router::core::begin_deployment_attempt(&self.model_meta, provider_name, api_key, &error, false);
+                        crate::router::core::record_request_attempt_with_auth(
                             &self.model_meta,
                             &request_id,
                             dispatch_id,
@@ -495,12 +617,7 @@ impl crate::Router {
                             Some(&crate::error::sanitize_diagnostic(&error.to_string())),
                             crate::router::core::attempt_ledger_cooldown_seconds(&error),
                             dispatch_id > 1,
-                        );
-                        // Record the failure on whichever breaker owns it.
-                        let error_kind = classify_error(
-                            error.http_status(),
-                            &reqwest::header::HeaderMap::new(),
-                            &error.to_string(),
+                            auth.as_ref(),
                         );
 
                         if error_kind.penalizes_key() {
@@ -525,7 +642,8 @@ impl crate::Router {
                             circuit_breaker.record_failure_with_retry_after(error_kind, error.retry_after_seconds());
                         }
                         if error_kind.penalizes_key() {
-                            key_circuit_breaker.record_failure(error_kind);
+                            key_circuit_breaker.record_key_failure(error_kind, &error, true, provider_name, api_key);
+                        }
                         }
 
                         // A failure the provider owns (5xx, timeout, connection) must not
@@ -606,7 +724,7 @@ impl crate::Router {
                     retry_after_seconds: *remaining,
                 }
             } else {
-                self.diagnose_empty_candidates(&route)
+                self.diagnose_empty_candidates(&route, saw_candidate_before_admission)
             }
         }))
     }
@@ -624,6 +742,7 @@ impl crate::Router {
     fn diagnose_empty_candidates(
         &self,
         route: &crate::router::resolution::ResolvedRoute,
+        saw_candidate_before_admission: bool,
     ) -> GatewayError {
         // Reachability first. If the resolved provider never managed a single model
         // lookup, nothing ever reached the host: the model cannot honestly be called
@@ -709,9 +828,14 @@ impl crate::Router {
         );
         GatewayError::NoAvailableKeys {
             provider: route.provider_name.clone(),
-            retry_after_seconds: self
-                .keyhub
-                .earliest_recovery_secs(&route.provider_name),
+            // A discovered candidate can fail admission for capacity or a
+            // reservation race. Another key's timer is not evidence of when
+            // this request can retry. Keep the existing cooldown-only path.
+            retry_after_seconds: if saw_candidate_before_admission {
+                None
+            } else {
+                self.keyhub.earliest_recovery_secs(&route.provider_name)
+            },
         }
     }
 
@@ -769,6 +893,7 @@ impl crate::Router {
         // Circuits that caused candidates to be skipped, with their remaining
         // cooldown. Used to report the *real* reason when nothing is left.
         let mut blocked_circuits: Vec<(String, u64)> = Vec::new();
+        let mut saw_candidate_before_admission = false;
         for (attempt_index, provider_name) in provider_chain.iter().enumerate() {
             let provider_cb_key = format!("{}::{}", provider_name, route.model);
             let provider_cb = self.circuit_breaker_registry.get_or_create(&provider_cb_key);
@@ -813,6 +938,7 @@ impl crate::Router {
                     keys.push(key);
                 }
             }
+            saw_candidate_before_admission |= !keys.is_empty();
             self.keyhub.retain_capacity(provider_name, &mut keys, crate::models::estimate_chat_reservation(request));
             // Cooldown is enforced at reservation even for model fallbacks.
             // Do not enqueue candidates already known to be rate limited.
@@ -884,7 +1010,7 @@ impl crate::Router {
                     retry_after_seconds: *remaining,
                 });
             }
-            return Err(self.diagnose_empty_candidates(&route));
+            return Err(self.diagnose_empty_candidates(&route, saw_candidate_before_admission));
         }
 
         // Open a stream, transparently failing over between candidates until
@@ -1034,18 +1160,20 @@ impl crate::Router {
                                 }
                                 // Partial content was already delivered: no
                                 // further failover, but record the failure.
+                                {
+                                let auth = crate::router::core::begin_deployment_attempt(&model_meta, &provider_name, &api_key, &error, false);
                                 record_stream_failure(
                                     &cb_registry, &keyhub, &model_meta, &route_learning,
                                     &disabled_models, &provider_cb_key, &key_cb_key,
                                     &provider_name, &api_key, &route_model, &request_id,
-                                    &error,
+                                    &error, true, last_usage,
                                 );
                                 // The stream is already committed; never splice another model into it.
 
                                 // Trace the attempt itself. Success is never booked for a
                                 // body that died, so without this the failure left no record
                                 // in the per-attempt trace at all.
-                                crate::router::core::record_request_attempt(
+                                crate::router::core::record_request_attempt_with_auth(
                                     &model_meta,
                                     &request_id,
                                     attempt_index,
@@ -1058,7 +1186,9 @@ impl crate::Router {
                                     Some(&crate::error::sanitize_diagnostic(&error.to_string())),
                                     crate::router::core::attempt_ledger_cooldown_seconds(&error),
                                     attempt_index > 1,
+                                    auth.as_ref(),
                                 );
+                                }
                                 yield Err(error);
                                 return;
                             }
@@ -1248,12 +1378,14 @@ impl crate::Router {
                     Err(error) => {
                         in_flight_guard.mark_if_rejected(&error);
                         let status_code = error.http_status();
-                        crate::router::core::record_request_attempt(&self.model_meta, &request_id, dispatch_id,
-                            &provider_name, &upstream_model, api_key, false, error.category(),
-                            Some(status_code), Some(&crate::error::sanitize_diagnostic(&error.to_string())),
-                            crate::router::core::attempt_ledger_cooldown_seconds(&error), dispatch_id > 1);
-                        self.keyhub
-                            .report_gateway_error(&provider_name, api_key, &error);
+                        {
+                            let auth = crate::router::core::begin_deployment_attempt(&self.model_meta, &provider_name, api_key, &error, false);
+                            crate::router::core::record_request_attempt_with_auth(&self.model_meta, &request_id, dispatch_id,
+                                &provider_name, &upstream_model, api_key, false, error.category(),
+                                Some(status_code), Some(&crate::error::sanitize_diagnostic(&error.to_string())),
+                                crate::router::core::attempt_ledger_cooldown_seconds(&error), dispatch_id > 1, auth.as_ref());
+                            self.keyhub.report_gateway_error(&provider_name, api_key, &error);
+                        }
                         if let Some(ref meta) = self.model_meta {
                             meta.learn_from_failure(
                                 &provider_name,
