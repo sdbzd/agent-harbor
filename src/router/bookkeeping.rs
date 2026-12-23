@@ -88,7 +88,17 @@ pub(super) fn record_attempt_failure(
     candidate: &StreamCandidate,
     error: &GatewayError,
 ) {
-    crate::router::core::record_request_attempt(
+    record_attempt_failure_with_auth(model_meta, request_id, candidate, error, None)
+}
+
+pub(super) fn record_attempt_failure_with_auth(
+    model_meta: &Option<ModelMetaStore>,
+    request_id: &str,
+    candidate: &StreamCandidate,
+    error: &GatewayError,
+    auth: Option<&crate::metadata::store::AuthAttemptGuard<'_>>,
+) {
+    crate::router::core::record_request_attempt_with_auth(
         model_meta,
         request_id,
         candidate.attempt_index,
@@ -101,6 +111,7 @@ pub(super) fn record_attempt_failure(
         Some(&crate::error::sanitize_diagnostic(&error.to_string())),
         crate::router::core::attempt_ledger_cooldown_seconds(error),
         candidate.attempt_index > 1,
+        auth,
     );
 }
 

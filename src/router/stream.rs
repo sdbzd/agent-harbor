@@ -194,8 +194,10 @@ pub(super) async fn open_failover_stream(
                 // 成功请求，误以为「失败没发生」）。流中途失败走
                 // record_stream_failure，这里补首块前失败，二者不重复。
                 crate::live_flow::attempt_with_http_error(&candidate.provider_name, &candidate.model, candidate.attempt_index, error.category(), observed_http_status);
-                record_attempt_failure(model_meta, request_id, candidate, &error);
                 // Connection attempt failed.
+                {
+                let auth = crate::router::core::begin_deployment_attempt(model_meta, &candidate.provider_name, &candidate.api_key, &error, false);
+                record_attempt_failure_with_auth(model_meta, request_id, candidate, &error, auth.as_ref());
                 let error_kind = classify_error(
                     error.http_status(),
                     &reqwest::header::HeaderMap::new(),
@@ -227,6 +229,7 @@ pub(super) async fn open_failover_stream(
                             &crate::error::sanitize_diagnostic(&error.to_string()),
                         );
                     }
+                }
                 }
 
                 if blocks_sibling_candidates_for_request(&candidate.provider_name, &error) {
@@ -286,12 +289,15 @@ pub(super) async fn open_failover_stream(
                 crate::tinybrain::finish(&mut shadow_attempt, false);
                 // First chunk failed; nothing emitted yet, so failover is safe.
                 crate::live_flow::attempt(&candidate.provider_name, &candidate.model, candidate.attempt_index, error.category());
-                record_attempt_failure(model_meta, request_id, candidate, &error);
+                {
+                let auth = crate::router::core::begin_deployment_attempt(model_meta, &candidate.provider_name, &candidate.api_key, &error, false);
+                record_attempt_failure_with_auth(model_meta, request_id, candidate, &error, auth.as_ref());
                 record_stream_failure(
                     cb_registry, keyhub, model_meta, route_learning, disabled_models,
                     &candidate.provider_cb_key, &candidate.key_cb_key,
                     &candidate.provider_name, &candidate.api_key, &candidate.model, request_id, &error, true, (None, None),
                 );
+                }
                 if blocks_sibling_candidates_for_request(&candidate.provider_name, &error) {
                     failed_deployments.insert(candidate.provider_cb_key.clone());
                     last_error = Some(error);
