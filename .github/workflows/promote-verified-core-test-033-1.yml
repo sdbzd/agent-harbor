@@ -1,0 +1,264 @@
+name: Publish physical-GREEN Core 0.3.3-test.1 from exact existing Windows CI
+on:
+  push:
+    branches: ['release/promote-verified-core-test-032-2']
+    paths: ['.github/workflows/promote-verified-core-test-033-1.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: promote-verified-core033-test1-existing-ci
+  cancel-in-progress: false
+jobs:
+  promote:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '4533c70bb02ac62f208e6ab4b49c5cc37b21c160'
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify exact CI physical PE and promote without rebuilding
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          @'
+          import hashlib, io, json, os, pathlib, re, subprocess as sp, sys, time, zipfile
+          REPO = "sdbzd/agent-harbor"
+          SOURCE = "dce8ee967c33f2be175b49c606444334d6d1f60a"
+          BUILT = "4533c70bb02ac62f208e6ab4b49c5cc37b21c160"
+          BASE = "965f3dd46a76c2a65b0b1522ec6876b532d211b9"
+          PR_BASE = "5ef0482bac1e85ffe28b1e3f4fabbaeeaf7598bd"
+          TREE = "6908cb57353334e0fb9136e1f6ad26f70e788733"
+          BASE_TREE = "8c701a058df5e65f773bfe160fa19ef4a254b9e9"
+          BRANCH = "test/windows-integration-20261218"
+          RUN, JOB, ARTIFACT = 51336962655, 158598209123, 17665407290
+          OUTER_SIZE = 10067913
+          OUTER_SHA = "5160088c9c6e2ef1df48d7a88b73af0f5a8e98016274e3ddbf60771645ff9480"
+          NAME = f"gateway-test-windows-latest-{BUILT}"
+          VERSION = "0.3.3-test.1"
+          TAG = "v" + VERSION
+          MERGE = "bb9fb8ab8d9807934e49b8cbd15d2a35f29ee1a9"
+          ACCEPTED_PE_SHA = "df81dd7cb7ebfbe909b81126c6f23f56d84a4fe7264ea0e05044c9de26ca3b61"
+          ACCEPTED_PE_BYTES = 26751488
+          RTK_RECEIPT_SHA = "0884318415a8bc2f3c3ed562759776140e37a1c645f669f4ab0ce192abc56327"
+          STANDARD_RECEIPT_SHA = "83f69b0616788f292f138ca2f2c3105a45487058171882d060422a5aedc05945"
+          WORKFLOW = ".github/workflows/ci.yml"
+          PACK = "scripts/pack_test_windows.py"
+          ALLOWED = {"target/release/free-agent-gateway.exe", "db/templates/state.db",
+                     "db/templates/provider-rules.db", "db/templates/README.md"}
+          def require(ok, msg):
+              if not ok: raise RuntimeError(msg)
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          def gh(*args): return sp.check_output(["gh", *args], timeout=150)
+          def api(s): return json.loads(gh("api", f"repos/{REPO}/{s}"))
+          def git(*args): return sp.check_output(["git", *args], text=True, timeout=30).strip()
+          def commit(c, tree, parents):
+              j = api(f"git/commits/{c}")
+              require(j["sha"] == c and j["tree"]["sha"] == tree and
+                      [p["sha"] for p in j["parents"]] == parents, f"Commit identity mismatch: {c}")
+          require(os.environ["GITHUB_REPOSITORY"] == REPO and
+                  os.environ["GITHUB_EVENT_NAME"] == "push" and
+                  os.environ["GITHUB_REF"] == "refs/heads/release/promote-verified-core-test-032-2", "Unexpected stage trigger")
+          # Placeholders deliberately fail before any write. Root fills these only
+          # after two independent exact-PE physical GREEN receipts and main merge.
+          require(re.fullmatch(r"[0-9a-f]{40}", MERGE) and ACCEPTED_PE_BYTES > 0 and
+                  all(re.fullmatch(r"[0-9a-f]{64}", x) for x in
+                      (ACCEPTED_PE_SHA, RTK_RECEIPT_SHA, STANDARD_RECEIPT_SHA)) and
+                  RTK_RECEIPT_SHA != STANDARD_RECEIPT_SHA, "Exact physical acceptance and merge receipt absent")
+          commit(SOURCE, TREE, [BASE])
+          commit(MERGE, TREE, [BASE, SOURCE])
+          require(api("git/ref/heads/main")["object"]["sha"] == MERGE, "Main is not exact accepted normal merge")
+          commit(BUILT, TREE, [PR_BASE, SOURCE])
+          require(api(f"git/commits/{BASE}")["tree"]["sha"] == BASE_TREE, "Base tree changed")
+          require(git("rev-parse", "HEAD") == BUILT and git("rev-parse","HEAD^{tree}") == TREE, "Checkout mismatch")
+          require(git("rev-parse", f"{BUILT}:{WORKFLOW}") == "8b173ed82321c88b29cc5061a7a51d4204abca7a", "CI source mismatch")
+          require(git("rev-parse", f"{BUILT}:{PACK}") == "8f05f1fe039157bb288600cefb735a90ff9d4a02", "Packaging source mismatch")
+          require(not git("status","--porcelain=v1","--untracked-files=no"), "Dirty checkout")
+          r = api(f"actions/runs/{RUN}")
+          require(r["head_sha"] == SOURCE and r["head_branch"] == BRANCH and r["event"] == "pull_request" and
+                  r["path"] == WORKFLOW and r["head_repository"]["full_name"] == REPO and
+                  r["status"] == "completed" and r["conclusion"] == "success", "Exact CI not successful")
+          jobs = api(f"actions/runs/{RUN}/jobs?per_page=100")["jobs"]
+          hits = [j for j in jobs if j["id"] == JOB and j["name"] == "test (windows-latest)" and
+                  j["conclusion"] == "success" and j["status"] == "completed"]
+          require(len(hits) == 1 and all(j["id"] == JOB or j["conclusion"] == "skipped" for j in jobs), "Wrong validated jobs")
+          steps = {s["name"]: s["conclusion"] for s in hits[0]["steps"] if not s["name"].startswith("Run actions/upload-artifact@")}
+          for name in ("Run actions/checkout@v4", "Run cargo check --locked --all-targets",
+                       "Run cargo test --locked --all-targets", "Run cargo build --locked --release",
+                       "Verify checked-in database templates against current migrations", "Independent runtime smoke suites",
+                       "Distinguish upstream cooldown from local admission in SSE"):
+              require(steps.get(name) == "success", f"Missing full validation: {name}")
+          require(steps.get("Bind Core 0.3.3-test.1 Windows validation to the exact integration head") == "skipped" and
+                  steps.get("Stage fully validated exact Windows Core 0.3.3-test.1 without publishing") == "skipped",
+                  "Expected generic artifact path not used")
+          uploads = [s for s in hits[0]["steps"] if s["name"] == "Run actions/upload-artifact@v4" and s["conclusion"] == "success"]
+          require(len(uploads) == 1 and uploads[0]["number"] == 23, "Unexpected successful artifact upload")
+          # GitHub immutable artifact digest binds the exact bytes. Confirm logged
+          # synthetic build identity and all 3 new regression names before repackaging.
+          logs = gh("api", f"repos/{REPO}/actions/jobs/{JOB}/logs")
+          for marker in (f"HEAD is now at {BUILT[:7]} Merge {SOURCE} into {PR_BASE}",
+                         f"Agent Harbor {VERSION} ({BUILT})",
+                         f"Version matches Cargo.toml, Cargo.lock, CLI, /health, /status and /admin/status: {VERSION}",
+                         "test result: ok. 428 passed; 0 failed",
+                         "test result: ok. 6 passed; 0 failed",
+                         "test result: ok. 1 passed; 0 failed",
+                         "test api::chat::tests::standard_transport_failure_preserves_only_admitted_healthy_siblings ... ok",
+                         "test context_compression::tests::no_benefit_path_still_skips_protected_content ... ok",
+                         "test context_compression::tests::successful_exact_no_benefit_is_not_failure_or_positive_reuse ... ok",
+                         "With the provided path, there will be 4 files uploaded",
+                         f"SHA256 digest of uploaded artifact zip is {OUTER_SHA}"):
+              require(marker.encode() in logs, f"CI receipt marker missing: {marker}")
+          del logs
+          arts = api(f"actions/runs/{RUN}/artifacts?per_page=100")
+          require(arts["total_count"] == 1 and len(arts["artifacts"]) == 1, "Unexpected artifact set")
+          a = arts["artifacts"][0]
+          require(a["id"] == ARTIFACT and a["name"] == NAME and not a["expired"] and
+                  a["size_in_bytes"] == OUTER_SIZE and a["digest"] == "sha256:" + OUTER_SHA, "Artifact identity mismatch")
+          raw = gh("api", f"repos/{REPO}/actions/artifacts/{ARTIFACT}/zip")
+          require(len(raw) == OUTER_SIZE and sha(raw) == OUTER_SHA, "Original CI archive hash mismatch")
+          temp = pathlib.Path(os.environ["RUNNER_TEMP"]) / "harbor-core033-generic-verified"
+          temp.mkdir(exist_ok=False)
+          exe = temp / "free-agent-gateway.exe"
+          members = {}
+          with zipfile.ZipFile(io.BytesIO(raw)) as z:
+              require(len(z.namelist()) == len(ALLOWED) and set(z.namelist()) == ALLOWED and z.testzip() is None,
+                      "CI archive members/CRC mismatch")
+              for p in sorted(ALLOWED):
+                  b = z.read(p)
+                  require(len(b) > 0, f"Empty archive member: {p}")
+                  members[p] = {"bytes":len(b), "sha256":sha(b)}
+                  if p.endswith(".exe"):
+                      require(len(b) == ACCEPTED_PE_BYTES and sha(b) == ACCEPTED_PE_SHA, "Artifact PE differs from physically accepted PE")
+                      exe.write_bytes(b)
+                  else:
+                      require(pathlib.Path(p).read_bytes() == b, f"Archive DB/template mismatch: {p}")
+          del raw
+          # Pack the original PE, not rebuilt or rewritten. Use the actual synthetic
+          # commit embedded in the validated PE and its identical source tree.
+          safe = {k:v for k,v in os.environ.items() if k.upper() in
+                  {"PATH","SYSTEMROOT","WINDIR","TEMP","TMP","COMSPEC","PATHEXT","USERPROFILE","APPDATA","LOCALAPPDATA",
+                   "PROGRAMFILES","PROGRAMFILES(X86)","PROGRAMDATA","HOMEDRIVE","HOMEPATH","NUMBER_OF_PROCESSORS",
+                   "PROCESSOR_ARCHITECTURE"}}
+          safe.update(HARBOR_CORE_TEST033_SOURCE=BUILT, HARBOR_CORE_TEST033_TREE=TREE,
+                      HARBOR_BUILD_ID=BUILT, HARBOR_OFFLINE_PUBLIC_CATALOG="1",
+                      HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1",
+                      ALL_PROXY="http://127.0.0.1:1", NO_PROXY="127.0.0.1,localhost")
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "harbor-core033-test1-staging"
+          sp.run([sys.executable, PACK, str(exe), str(out)], env=safe, check=True, timeout=120)
+          receipt = json.loads((out/"artifact.json").read_text("utf-8"))
+          require(receipt["version"] == VERSION and receipt["built_commit"] == BUILT and
+                  receipt["built_tree"] == TREE and receipt["binary_version_output"] == f"Agent Harbor {VERSION} ({BUILT})" and
+                  receipt["sha256_by_member"]["free-agent-gateway.exe"] == members["target/release/free-agent-gateway.exe"]["sha256"],
+                  "Packaged PE not exact original")
+          origin = {"version":VERSION,"source_head":SOURCE,"source_tree":TREE,"built_commit":BUILT,"ci_run":RUN,
+                    "ci_job":JOB,"ci_artifact":ARTIFACT,"ci_archive_bytes":OUTER_SIZE,"ci_archive_sha256":OUTER_SHA,
+                    "ci_members":members,"package_receipt":receipt,
+                    "normal_main_merge":MERGE,"physical_pe_sha256":ACCEPTED_PE_SHA,"physical_pe_bytes":ACCEPTED_PE_BYTES,
+                    "rtk_physical_green_receipt_sha256":RTK_RECEIPT_SHA,"standard_physical_green_receipt_sha256":STANDARD_RECEIPT_SHA}
+          (out/"origin.json").write_text(json.dumps(origin, indent=2)+"\n", encoding="utf-8")
+          print(json.dumps(origin,indent=2))
+          # Final read-only package proof before any release write.
+          package = out / receipt["archive"]
+          checksums = out / "SHA256SUMS.txt"
+          archive = package.read_bytes()
+          require(package.name == f"agent-harbor-{TAG}-windows-x64-portable.zip" and
+                  len(archive) == receipt["bytes"] and sha(archive) == receipt["archive_sha256"], "Final package receipt mismatch")
+          require(checksums.read_text("ascii").strip() == f"{sha(archive)}  {package.name}", "Checksum receipt mismatch")
+          with zipfile.ZipFile(io.BytesIO(archive)) as z:
+              require(z.testzip() is None and len(z.namelist()) == len(receipt["sha256_by_member"]) == 10 and
+                      set(z.namelist()) == {f"{package.stem}/{x}" for x in receipt["sha256_by_member"]},
+                      "Final package allowlist or CRC mismatch")
+              for name, digest in receipt["sha256_by_member"].items():
+                  b = z.read(f"{package.stem}/{name}")
+                  require(sha(b) == digest, f"Package member digest mismatch: {name}")
+                  if name == "free-agent-gateway.exe":
+                      require(len(b) == ACCEPTED_PE_BYTES and sha(b) == ACCEPTED_PE_SHA, "Physical PE package mismatch")
+          del archive
+          def optional(path):
+              p = sp.run(["gh","api",f"repos/{REPO}/{path}"],capture_output=True,timeout=60)
+              if p.returncode == 0: return json.loads(p.stdout)
+              require(b"HTTP 404" in p.stderr, f"Cannot establish absent object: {path}")
+              return None
+          def latest():
+              r = api("releases/latest")
+              return (r["id"], r["tag_name"],r["draft"],r["prerelease"])
+          def all_releases():
+              pages = json.loads(gh("api","--paginate","--slurp",f"repos/{REPO}/releases?per_page=100"))
+              return [item for page in pages for item in page]
+          def release_snapshot():
+              # Protect every preexisting release, tag and immutable asset identity.
+              result = {}
+              for item in all_releases():
+                  if item["tag_name"] == TAG: continue
+                  aset = sorted((a["id"],a["name"],a["size"],a.get("digest")) for a in item["assets"])
+                  result[item["id"]] = {"tag":item["tag_name"],"name":item["name"],"body":item["body"],
+                                        "draft":item["draft"],"prerelease":item["prerelease"],
+                                        "target":item["target_commitish"],"assets":aset}
+              return result
+          require(optional(f"git/ref/tags/{TAG}") is None and optional(f"releases/tags/{TAG}") is None,
+                  "Test tag/release already exists; will not overwrite")
+          require(not any(item["tag_name"] == TAG for item in all_releases()), "Existing tag-named release draft; will not overwrite")
+          previous_latest = latest()
+          require(previous_latest[1:] == ("v0.3.2",False,False), "Latest is not the existing stable v0.3.2")
+          previous_releases = release_snapshot()
+          require(api("git/ref/heads/main")["object"]["sha"] == MERGE, "Main moved before publication")
+          # Write only the new tag and draft. A partial failure intentionally leaves
+          # existing releases unchanged and the new release unpublished; no deletion,
+          # overwrite or automated retries of write calls.
+          gh("api","--method","POST",f"repos/{REPO}/git/refs","-f",f"ref=refs/tags/{TAG}","-f",f"sha={BUILT}")
+          t = api(f"git/ref/tags/{TAG}")["object"]
+          require(t["type"] == "commit" and t["sha"] == BUILT, "Tag target does not equal embedded build")
+          notes = ("Verified Windows x64 test build. Standard can transfer to a healthy admitted sibling after key-scoped transport failure; "
+                   "shared upstream limits and quota gates remain. RTK avoids redundant unchanged-output helper work within one request "
+                   "when caching is disabled, without cross-request reuse or token-savings claims. "
+                   f"Source {SOURCE}; exact built commit {BUILT}; identical tree {TREE}; Windows CI {RUN}. "
+                   "Two isolated physical acceptance suites verified this exact executable. Test channel only; stable Latest unchanged.")
+          gh("release","create",TAG,str(package),str(checksums),"--repo",REPO,"--verify-tag","--draft","--prerelease",
+             "--latest=false","--title",f"Agent Harbor {VERSION} (Windows x64 Test)","--notes",notes)
+          drafts = [item for item in all_releases() if item["tag_name"] == TAG]
+          require(len(drafts) == 1, "New release draft not uniquely identifiable")
+          draft = api(f"releases/{drafts[0]['id']}")
+          require(draft["draft"] and draft["prerelease"] and draft["tag_name"] == TAG, "Expected new draft prerelease")
+          def assert_assets(release):
+              expected = {package.name:package.read_bytes(), checksums.name:checksums.read_bytes()}
+              require(len(release["assets"]) == 2 and {a["name"] for a in release["assets"]} == set(expected), "Unexpected release assets")
+              for a in release["assets"]:
+                  b = expected[a["name"]]
+                  require(a["state"] == "uploaded" and a["size"] == len(b) and a.get("digest") == "sha256:"+sha(b),
+                          f"GitHub release asset digest mismatch: {a['name']}")
+          assert_assets(draft)
+          require(latest() == previous_latest and release_snapshot() == previous_releases, "Previous releases changed before publication")
+          require(api("git/ref/heads/main")["object"]["sha"] == MERGE, "Main moved before publication")
+          # Only now make this exact draft public; never mark Latest.
+          gh("api","--method","PATCH",f"repos/{REPO}/releases/{draft['id']}",
+             "-F","draft=false","-F","prerelease=true","-f","make_latest=false")
+          published = api(f"releases/tags/{TAG}")
+          require(published["id"] == draft["id"] and not published["draft"] and published["prerelease"], "Test release not published")
+          assert_assets(published)
+          require(latest() == previous_latest and release_snapshot() == previous_releases, "Previous releases/Latest changed")
+          require(api(f"git/ref/tags/{TAG}")["object"]["sha"] == BUILT, "Tag mismatch after publication")
+          for path in (package,checksums):
+              url = f"https://github.com/{REPO}/releases/download/{TAG}/{path.name}"
+              b = sp.check_output(["curl.exe","-q","-fsSL","--proto","=https","--proto-redir","=https",
+                                   "--retry","3","--retry-delay","2","--max-time","60",url], timeout=260)
+              require(b == path.read_bytes(), f"Anonymous public asset differs: {path.name}")
+          origin["published_release_id"] = published["id"]
+          origin["published_tag_target"] = BUILT
+          origin["published_assets"] = [{"id":a["id"],"name":a["name"],"bytes":a["size"],"digest":a["digest"]} for a in published["assets"]]
+          origin["latest_unchanged"] = previous_latest
+          origin["public_anonymous_byte_verification"] = True
+          (out/"origin.json").write_text(json.dumps(origin, indent=2)+"\n", encoding="utf-8")
+          print(json.dumps(origin,indent=2))
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Exact promotion failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harbor-core-v0.3.3-test.1-windows-x64-promotion-receipt
+          path: ${{ runner.temp }}/harbor-core033-test1-staging/origin.json
+          if-no-files-found: error
