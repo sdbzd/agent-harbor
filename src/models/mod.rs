@@ -150,8 +150,33 @@ impl ContextShape {
     }
 }
 
+fn context_diagnostics_enabled_value(value: Option<&str>) -> bool {
+    value.is_some_and(|value| ["1", "true", "on", "yes"].iter()
+        .any(|enabled| value.trim().eq_ignore_ascii_case(enabled)))
+}
+
+/// Explicit process-start opt-in; default off to protect the request hot path.
+/// Independently honor the tracing target filter after the opt-in.
+pub(crate) fn context_diagnostics_opt_in() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| context_diagnostics_enabled_value(
+        std::env::var("HARBOR_CONTEXT_DIAGNOSTICS").ok().as_deref()))
+}
+
 pub(crate) fn context_shape_diagnostics_enabled() -> bool {
-    tracing::enabled!(target: "harbor.context_shape", tracing::Level::INFO)
+    context_diagnostics_opt_in() && tracing::enabled!(target: "harbor.context_shape", tracing::Level::INFO)
+}
+
+#[cfg(test)]
+#[test]
+fn context_diagnostics_require_explicit_opt_in() {
+    assert!(!context_diagnostics_enabled_value(None));
+    for value in ["", "0", "false", "off", "no", "maybe"] {
+        assert!(!context_diagnostics_enabled_value(Some(value)));
+    }
+    for value in ["1", " true ", "ON", "Yes"] {
+        assert!(context_diagnostics_enabled_value(Some(value)));
+    }
 }
 
 pub(crate) fn log_context_shape(before: &ContextShape, after: &ContextShape, rtk_enabled: bool) {

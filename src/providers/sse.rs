@@ -349,6 +349,11 @@ fn prompt_cache_usage_is_normalized_pair_only_never_inferred_noncached() {
     assert_eq!(sample.terminal_source(terminal), "invalid_prompt");
 }
 
+fn context_usage_diagnostics_enabled() -> bool {
+    crate::models::context_diagnostics_opt_in()
+        && tracing::enabled!(target: "harbor.context_usage", tracing::Level::INFO)
+}
+
 /// Timing is captured before preamble buffering, never from a transport chunk.
 pub(crate) struct StreamTrace {
     request_id: String,
@@ -367,7 +372,7 @@ impl StreamTrace {
     pub(crate) fn new(request_id: &str, attempt_index: i64, provider: &str, model: &str,
         key: &str, route: &'static str, started: std::time::Instant,
         headers_elapsed: std::time::Duration) -> Self {
-        Self { request_id: request_id.into(), observation_id: crate::live_flow::observation_id(), attempt_index, provider: provider.into(),
+        Self { request_id: request_id.into(), observation_id: context_usage_diagnostics_enabled().then(crate::live_flow::observation_id).flatten(), attempt_index, provider: provider.into(),
             model: model.into(), key_id: crate::keyhub::key_fingerprint(key), route, started, headers_elapsed, first_answer: None }
     }
     pub(crate) fn with_first_answer(mut self, sample: std::sync::Arc<std::sync::OnceLock<std::time::Duration>>) -> Self {
@@ -446,8 +451,7 @@ pub(crate) fn normalize_observed(
         let mut first_output_seen = false;
         let mut first_answer_seen = false;
         let mut prompt_cache = PromptCacheUsage::default();
-        let cache_diagnostic = trace.is_some()
-            && tracing::enabled!(target: "harbor.context_usage", tracing::Level::INFO);
+        let cache_diagnostic = trace.is_some() && context_usage_diagnostics_enabled();
         if let Some(trace) = &trace { trace.event("stream_headers", "accepted"); }
         let mut decoder = Decoder::default();
         let mut preamble = Vec::<Bytes>::new();

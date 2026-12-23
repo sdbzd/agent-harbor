@@ -27,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' && '3' || '1' }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' && '4' || '1' }}
       - name: Bind the validated Windows Core tree to the Test.8 staging identity
         if: runner.os == 'Windows' && github.event_name == 'pull_request' && github.event.pull_request.number == 42 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218'
         shell: pwsh
@@ -165,15 +165,27 @@ jobs:
             exit 0
           }
           # Distinguish the reused PR's actual base from the candidate's
-          # direct parent on main. Never skip a mismatching Test.2 identity.
+          # audited main ancestor. Never skip a mismatching Test.2 identity.
           $base = 'bb9fb8ab8d9807934e49b8cbd15d2a35f29ee1a9'
+          $intermediate = '83b8215c1acb6d1b7b8fb51e87c73e9f5e04cd81'
           $prBase = '5ef0482bac1e85ffe28b1e3f4fabbaeeaf7598bd'
           if ($env:EXPECTED_PR_NUMBER -cne '42' -or $env:EXPECTED_BASE_REF -cne 'stage/daily-usage-core-test-032-2' -or $env:EXPECTED_BASE -cne $prBase) { throw 'Core 0.3.3-test.2 requires the exact reused integration PR base' }
           if ($env:HARBOR_CORE_STAGE_SOURCE -or $env:HARBOR_CORE_TEST9_SOURCE) { throw 'Do not inherit an older staging or validation receipt' }
           $baseTree = (git rev-parse --verify "$($base)^{tree}").Trim()
           if ($LASTEXITCODE -ne 0 -or $baseTree -cne '6908cb57353334e0fb9136e1f6ad26f70e788733') { throw 'Audited Test.1 main parent tree changed' }
+          # One reviewed follow-up on the already validated unreleased Test.2
+          # candidate; validate both ordered single-parent links and exact
+          # intermediate tree. No previous CI receipt substitutes for this run.
+          $intermediateTree = (git rev-parse --verify "$($intermediate)^{tree}").Trim()
+          if ($LASTEXITCODE -ne 0 -or $intermediateTree -cne '2fe29f44fc21ea25e27e1e01a188c3b39e7c25af') { throw 'Audited intermediate Test.2 tree changed' }
+          $intermediateParentLine = (git rev-list --parents -n 1 $intermediate).Trim()
+          if ($LASTEXITCODE -ne 0 -or $intermediateParentLine -cne "$intermediate $base") { throw 'Unexpected intermediate Test.2 parent' }
           $parentLine = (git rev-list --parents -n 1 $head).Trim()
-          if ($LASTEXITCODE -ne 0 -or $parentLine -cne "$head $base") { throw 'Expected one new candidate commit directly on the audited Test.1 main parent' }
+          if ($LASTEXITCODE -ne 0 -or $parentLine -cne "$head $intermediate") { throw 'Expected one opt-in follow-up on the exact audited Test.2 intermediate' }
+          $followupPaths = @('.github/workflows/ci.yml', 'src/models/mod.rs', 'src/providers/sse.rs')
+          $followupExpectedChanges = @($followupPaths | ForEach-Object { "M`t$_" })
+          $followupChanges = @(git diff --name-status --no-renames $intermediate $head --)
+          if ($LASTEXITCODE -ne 0 -or $followupChanges.Count -ne $followupExpectedChanges.Count -or @(Compare-Object $followupChanges $followupExpectedChanges -CaseSensitive).Count -ne 0) { throw 'Unexpected opt-in-only Test.2 follow-up changes' }
 
           # Lock every reviewed non-workflow blob and preserve its base file mode.
           # The workflow cannot pin its own blob; the exact head tree is captured
@@ -183,9 +195,9 @@ jobs:
               'Cargo.toml' = 'de4918a38129b12a2659ac8ce7a6a13079158c0a'
               'scripts/pack_test_windows.py' = 'b0f91a2cb7b11ddc488f54b1766b52dd931e8799'
               'src/tinybrain/mod.rs' = '162ddc4454b2e7cecef9fa3ab02ab6db35c6077e'
-              'src/models/mod.rs' = '4201d90b9c0b4616be73683b45a1001b2b31c922'
+              'src/models/mod.rs' = '805675a4a5b3346823a1a33b30dd8e775b961576'
               'src/router/chat.rs' = '89d46486d394747afa68bebe5e06fa415f07f99b'
-              'src/providers/sse.rs' = '170b7466c33aa4bbe866e40c70756923dd9c1475'
+              'src/providers/sse.rs' = '00b9cf01d0ceb5c29894711586ba846fe6545389'
           }
           $expectedPaths = @('.github/workflows/ci.yml') + @($expectedBlobs.Keys)
           $expectedChanges = @($expectedPaths | ForEach-Object { "M`t$_" })
