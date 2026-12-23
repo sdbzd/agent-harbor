@@ -400,12 +400,33 @@ pub fn real_model_key_cooldown_reason(error: &GatewayError) -> Option<&'static s
     }
 }
 
+/// Legacy Chat Completions function calls carry JSON-object arguments rather
+/// than visible text. Keep this stricter than merely observing a field.
+pub(crate) fn valid_legacy_function_parts(name: &str, arguments: &str) -> bool {
+    !name.trim().is_empty()
+        && serde_json::from_str::<serde_json::Value>(arguments)
+            .is_ok_and(|value| value.is_object())
+}
+
+pub(crate) fn has_meaningful_choice_error(choice: &serde_json::Value) -> bool {
+    choice.get("error").is_some_and(|error| match error {
+        serde_json::Value::Object(fields) => !fields.is_empty(),
+        serde_json::Value::String(message) => !message.trim().is_empty(),
+        _ => !error.is_null(),
+    })
+}
+
+pub(crate) fn valid_legacy_function_choice(choice: &serde_json::Value) -> bool {
+    !has_meaningful_choice_error(choice)
+        && choice.get("finish_reason").and_then(serde_json::Value::as_str) == Some("function_call")
+        && choice.pointer("/message/function_call").is_some_and(|call| {
+            let name = call.get("name").and_then(serde_json::Value::as_str);
+            let arguments = call.get("arguments").and_then(serde_json::Value::as_str);
+            name.zip(arguments).is_some_and(|(name, arguments)| valid_legacy_function_parts(name, arguments))
+        })
+}
+
 /// Whether a completion response carries no usable output.
-///
-/// A `200` whose message has neither text nor tool calls is not a result the caller
-/// can act on. Providers do return one when they drop a response mid-flight, and
-/// passing it on looks exactly like success — so the router treats it as an upstream
-/// failure and fails over to the next candidate instead.
 pub fn is_empty_completion(body: &serde_json::Value) -> bool {
     let choices = match body.get("choices").and_then(|choices| choices.as_array()) {
         Some(choices) if !choices.is_empty() => choices,
@@ -438,7 +459,9 @@ pub fn is_empty_completion(body: &serde_json::Value) -> bool {
                 .and_then(|value| value.as_str())
                 .is_some_and(|text| !text.trim().is_empty())
         });
-        !has_content && !has_tool_calls && !has_reasoning
+        let has_legacy_function_call = body.get("error").is_none_or(serde_json::Value::is_null)
+            && valid_legacy_function_choice(choice);
+        !has_content && !has_tool_calls && !has_reasoning && !has_legacy_function_call
     })
 }
 
@@ -1219,5 +1242,36 @@ mod tests {
             None,
         );
         assert_eq!(attempt_ledger_cooldown_seconds(&waf), None);
+    }
+}
+
+#[cfg(test)]
+mod legacy_function_response_tests {
+    use super::*;
+    #[test]
+    fn legacy_function_requires_complete_named_json_object() {
+        for (call, finish, empty) in [
+            (serde_json::json!({"name":"lookup","arguments":"{}"}), "function_call", false),
+            (serde_json::json!({"name":"lookup","arguments":"{\"city\":\"Tokyo\"}"}), "function_call", false),
+            (serde_json::json!({"name":"","arguments":""}), "function_call", true),
+            (serde_json::json!({"name":"lookup","arguments":"{"}), "function_call", true),
+            (serde_json::json!({"name":"lookup","arguments":"[]"}), "function_call", true),
+            (serde_json::json!({"name":"lookup","arguments":{}}), "function_call", true),
+            (serde_json::Value::Null, "function_call", true),
+            (serde_json::json!({"name":"lookup","arguments":"{}"}), "error", true),
+        ] {
+            let body = serde_json::json!({"choices":[{"message":{"content":null,"function_call":call},"finish_reason":finish}]});
+            assert_eq!(is_empty_completion(&body), empty, "{body}");
+        }
+    }
+    #[test]
+    fn legacy_function_does_not_promote_error_payloads() {
+        let mut body = serde_json::json!({"choices":[{"message":{"content":null,"function_call":{"name":"lookup","arguments":"{}"}},"finish_reason":"function_call"}]});
+        assert!(!is_empty_completion(&body));
+        body["choices"][0]["error"] = serde_json::json!({"message":"upstream error"});
+        assert!(is_empty_completion(&body));
+        body["choices"][0]["error"] = serde_json::Value::Null;
+        body["error"] = serde_json::json!({"message":"upstream error"});
+        assert!(is_empty_completion(&body));
     }
 }
