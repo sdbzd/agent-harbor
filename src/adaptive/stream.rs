@@ -317,7 +317,7 @@ pub async fn chat_stream(
         .await.map_err(|_| budget.error())?;
     let route_task = route_task(state, &scope, &request.model);
     let agent = scope_agent(&scope).or(request.agent_name.as_deref());
-    let profile = build_task_profile(agent, &request, route_task.as_deref());
+    let (profile, raw_prompt_tokens) = profile::build_task_profile_with_raw_prompt(agent, &request, route_task.as_deref());
     let mut last_error: Option<GatewayError> = None;
     let request_id = request
         .request_id
@@ -526,7 +526,7 @@ pub async fn chat_stream(
         let mut buffered_bytes = 0usize;
         let mut precommit_chars = 0u32;
         let mut precommit_usage: (Option<u32>, Option<u32>) = (None, None);
-        let precommit_prompt = crate::models::estimate_message_tokens(&request.messages);
+        let precommit_prompt = raw_prompt_tokens;
         let mut replaceable: Option<GatewayError> = None;
         let mut quality_issue: Option<quality::QualityIssue> = None;
         let mut stream_finished = false;
@@ -774,7 +774,7 @@ pub async fn chat_stream(
         let key_cb_key = format!("{provider_name}::{route_model}::{}", crate::keyhub::key_fingerprint(&api_key));
         let stream_request_id = request_id.clone();
         // A1（2026-11-16）：prompt 估算——上游流没回 usage 时补账用。
-        let prompt_token_estimate = crate::models::estimate_message_tokens(&request.messages);
+        let prompt_token_estimate = raw_prompt_tokens;
         // ⑤ 流中停滞判定窗口（config 可配，缺省 90s，中文注释见 RoutingConfig）
         // 注意：`stall_timeout` 已在上面质量闸门缓冲阶段声明，这里不再重复。
 

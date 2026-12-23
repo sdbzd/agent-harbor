@@ -69,6 +69,7 @@ pub(super) async fn open_failover_stream(
     _allow_rate_limited_keys: bool,
     stream_end_policies: &std::collections::HashMap<String, crate::config::StreamEndPolicy>,
     budget: &mut crate::router::core::AttemptBudget,
+    estimate: u64,
 ) -> OpenedStream {
     let mut last_error: Option<GatewayError> = None;
 
@@ -116,7 +117,6 @@ pub(super) async fn open_failover_stream(
             last_error=Some(GatewayError::CircuitOpen{circuit:candidate.key_cb_key.clone(),retry_after_seconds:recovery()});continue;
         };
 
-        let estimate = crate::models::estimate_chat_reservation(request);
         let reservation = if let Some(raw) = candidate.normalized_raw.as_deref() {
             super::reserve_normalized_key(provider_gates, keyhub, &candidate.provider_name,
                 raw, &candidate.model, &candidate.api_key, estimate)

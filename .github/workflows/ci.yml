@@ -146,7 +146,7 @@ jobs:
           "HARBOR_CORE_TEST9_TREE=$headTree" | Add-Content -LiteralPath $env:GITHUB_ENV
           "HARBOR_BUILD_ID=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
           "Test.9 full Windows validation: commit $head, tree $headTree; no parent test receipt reused." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-      - name: Bind Core 0.3.3-test.2 Windows validation to the exact integration head
+      - name: Bind Core 0.3.3-test.3 Windows validation to the exact integration head
         if: runner.os == 'Windows' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218'
         shell: pwsh
         env:
@@ -160,49 +160,39 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $head -cne $env:EXPECTED_HEAD -or $head -cnotmatch '^[0-9a-f]{40}$') { throw 'Candidate is not the exact integration head' }
           $manifest = @(git show "$($head):Cargo.toml")
           if ($LASTEXITCODE -ne 0) { throw 'Cannot read exact candidate manifest' }
-          if ($manifest -cnotcontains 'version = "0.3.3-test.2"') {
-            Write-Host 'Not Core 0.3.3-test.2; continue ordinary Windows CI without this staging identity.'
+          if ($manifest -cnotcontains 'version = "0.3.3-test.3"') {
+            Write-Host 'Not Core 0.3.3-test.3; continue ordinary Windows CI without this staging identity.'
             exit 0
           }
           # Distinguish the reused PR's actual base from the candidate's
-          # audited main ancestor. Never skip a mismatching Test.2 identity.
-          $base = 'bb9fb8ab8d9807934e49b8cbd15d2a35f29ee1a9'
-          $intermediate = '83b8215c1acb6d1b7b8fb51e87c73e9f5e04cd81'
+          # direct parent on main. Never skip a mismatching Test.3 identity.
+          $base = '0b13e0ead6b4c1a447fdcd099f237dcfdee7663f'
           $prBase = '5ef0482bac1e85ffe28b1e3f4fabbaeeaf7598bd'
-          if ($env:EXPECTED_PR_NUMBER -cne '42' -or $env:EXPECTED_BASE_REF -cne 'stage/daily-usage-core-test-032-2' -or $env:EXPECTED_BASE -cne $prBase) { throw 'Core 0.3.3-test.2 requires the exact reused integration PR base' }
-          if ($env:HARBOR_CORE_STAGE_SOURCE -or $env:HARBOR_CORE_TEST9_SOURCE) { throw 'Do not inherit an older staging or validation receipt' }
+          if ($env:EXPECTED_PR_NUMBER -cne '42' -or $env:EXPECTED_BASE_REF -cne 'stage/daily-usage-core-test-032-2' -or $env:EXPECTED_BASE -cne $prBase) { throw 'Core 0.3.3-test.3 requires the exact reused integration PR base' }
+          if ($env:HARBOR_CORE_STAGE_SOURCE -or $env:HARBOR_CORE_TEST9_SOURCE -or $env:HARBOR_CORE_TEST033_SOURCE -or $env:HARBOR_CORE_TEST033_TREE -or $env:HARBOR_BUILD_ID) { throw 'Do not inherit an older staging or validation receipt' }
           $baseTree = (git rev-parse --verify "$($base)^{tree}").Trim()
-          if ($LASTEXITCODE -ne 0 -or $baseTree -cne '6908cb57353334e0fb9136e1f6ad26f70e788733') { throw 'Audited Test.1 main parent tree changed' }
-          # One reviewed follow-up on the already validated unreleased Test.2
-          # candidate; validate both ordered single-parent links and exact
-          # intermediate tree. No previous CI receipt substitutes for this run.
-          $intermediateTree = (git rev-parse --verify "$($intermediate)^{tree}").Trim()
-          if ($LASTEXITCODE -ne 0 -or $intermediateTree -cne '2fe29f44fc21ea25e27e1e01a188c3b39e7c25af') { throw 'Audited intermediate Test.2 tree changed' }
-          $intermediateParentLine = (git rev-list --parents -n 1 $intermediate).Trim()
-          if ($LASTEXITCODE -ne 0 -or $intermediateParentLine -cne "$intermediate $base") { throw 'Unexpected intermediate Test.2 parent' }
+          if ($LASTEXITCODE -ne 0 -or $baseTree -cne '4b60ba034ecb0a833c03317c862eee0555faa847') { throw 'Audited Test.2 main parent tree changed' }
           $parentLine = (git rev-list --parents -n 1 $head).Trim()
-          if ($LASTEXITCODE -ne 0 -or $parentLine -cne "$head $intermediate") { throw 'Expected one opt-in follow-up on the exact audited Test.2 intermediate' }
-          $followupPaths = @('.github/workflows/ci.yml', 'src/models/mod.rs', 'src/providers/sse.rs')
-          $followupExpectedChanges = @($followupPaths | ForEach-Object { "M`t$_" })
-          $followupChanges = @(git diff --name-status --no-renames $intermediate $head --)
-          if ($LASTEXITCODE -ne 0 -or $followupChanges.Count -ne $followupExpectedChanges.Count -or @(Compare-Object $followupChanges $followupExpectedChanges -CaseSensitive).Count -ne 0) { throw 'Unexpected opt-in-only Test.2 follow-up changes' }
+          if ($LASTEXITCODE -ne 0 -or $parentLine -cne "$head $base") { throw 'Expected one new combined Test.3 candidate directly on the audited Test.2 main parent' }
 
           # Lock every reviewed non-workflow blob and preserve its base file mode.
           # The workflow cannot pin its own blob; the exact head tree is captured
           # in the build receipt and the portable ZIP metadata.
           $expectedBlobs = @{
-              'Cargo.lock' = '2ee2c03c84bbe30c4d5827821d090a9d3692f922'
-              'Cargo.toml' = 'de4918a38129b12a2659ac8ce7a6a13079158c0a'
-              'scripts/pack_test_windows.py' = 'b0f91a2cb7b11ddc488f54b1766b52dd931e8799'
-              'src/tinybrain/mod.rs' = '162ddc4454b2e7cecef9fa3ab02ab6db35c6077e'
-              'src/models/mod.rs' = '805675a4a5b3346823a1a33b30dd8e775b961576'
-              'src/router/chat.rs' = '89d46486d394747afa68bebe5e06fa415f07f99b'
-              'src/providers/sse.rs' = '00b9cf01d0ceb5c29894711586ba846fe6545389'
+              'Cargo.lock' = 'f9cab2a5148299675f63e184b005fa162b5739ad'
+              'Cargo.toml' = '47f1f1ecc0f4f7f66489f0eb6a2b8556279114ae'
+              'scripts/pack_test_windows.py' = '7c58e913277747a1039f141def7ad06b47f77665'
+              'src/router/chat.rs' = '0d790d44b12fdcf80f41d44839b6177aca7dc58a'
+              'src/router/stream.rs' = '1d28c89e9ffca04e58c2fc77ae4f458a7b31278a'
+              'src/models/mod.rs' = 'dbae46dd55d63eb6437eccd814da9dd0e960f8ff'
+              'src/adaptive/profile.rs' = '9e64290e15b23e663f06e8092c6317b5edffd3f2'
+              'src/adaptive/mod.rs' = 'a3c684a3c9ef3d7f5cd9c5f0c506416b9fb1edc6'
+              'src/adaptive/stream.rs' = '921d0107466d9915394e64314131fdc70650fec3'
           }
           $expectedPaths = @('.github/workflows/ci.yml') + @($expectedBlobs.Keys)
           $expectedChanges = @($expectedPaths | ForEach-Object { "M`t$_" })
           $actualChanges = @(git diff --name-status --no-renames $base $head --)
-          if ($LASTEXITCODE -ne 0 -or $actualChanges.Count -ne $expectedChanges.Count -or @(Compare-Object $actualChanges $expectedChanges -CaseSensitive).Count -ne 0) { throw 'Unexpected Core 0.3.3-test.2 file changes' }
+          if ($LASTEXITCODE -ne 0 -or $actualChanges.Count -ne $expectedChanges.Count -or @(Compare-Object $actualChanges $expectedChanges -CaseSensitive).Count -ne 0) { throw 'Unexpected Core 0.3.3-test.3 file changes' }
           foreach ($path in $expectedPaths) {
             $oldEntry = @(git ls-tree $base -- $path)
             if ($LASTEXITCODE -ne 0 -or $oldEntry.Count -ne 1) { throw "Invalid base file: $path" }
@@ -233,7 +223,7 @@ jobs:
           "HARBOR_CORE_TEST033_SOURCE=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
           "HARBOR_CORE_TEST033_TREE=$headTree" | Add-Content -LiteralPath $env:GITHUB_ENV
           "HARBOR_BUILD_ID=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
-          "Core 0.3.3-test.2 full Windows validation: commit $head, tree $headTree; no previous test receipt reused." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          "Core 0.3.3-test.3 full Windows validation: commit $head, tree $headTree; no previous test receipt reused." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - uses: dtolnay/rust-toolchain@stable
       - if: env.HARBOR_CORE_STAGE_SOURCE == ''
         run: cargo check --locked --all-targets
@@ -316,15 +306,15 @@ jobs:
           name: harbor-core-v0.3.2-test.9-windows-x64-staging
           path: ${{ runner.temp }}/harbor-core-test9/
           if-no-files-found: error
-      - name: Stage fully validated exact Windows Core 0.3.3-test.2 without publishing
+      - name: Stage fully validated exact Windows Core 0.3.3-test.3 without publishing
         if: runner.os == 'Windows' && env.HARBOR_CORE_TEST033_SOURCE != ''
         shell: bash
-        run: python scripts/pack_test_windows.py target/release/free-agent-gateway.exe "$RUNNER_TEMP/harbor-core-test033-2"
+        run: python scripts/pack_test_windows.py target/release/free-agent-gateway.exe "$RUNNER_TEMP/harbor-core-test033-3"
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows' && env.HARBOR_CORE_TEST033_SOURCE != ''
         with:
-          name: harbor-core-v0.3.3-test.2-windows-x64-staging
-          path: ${{ runner.temp }}/harbor-core-test033-2/
+          name: harbor-core-v0.3.3-test.3-windows-x64-staging
+          path: ${{ runner.temp }}/harbor-core-test033-3/
           if-no-files-found: error
       # A successful compilation is useful for manual testing even when smoke fails.
       # The workflow still fails on any validation error; this is not a release.

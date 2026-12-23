@@ -224,7 +224,7 @@ pub async fn chat(
         .await.map_err(|_| budget.error())?;
     let route_task = route_task(state, &scope, &request.model);
     let agent = scope_agent(&scope).or(request.agent_name.as_deref());
-    let profile = build_task_profile(agent, &request, route_task.as_deref());
+    let (profile, raw_prompt_tokens) = profile::build_task_profile_with_raw_prompt(agent, &request, route_task.as_deref());
     let mut last_error: Option<GatewayError> = None;
     let generated_id = format!("req-{}", uuid::Uuid::new_v4());
     let request_id = request.request_id.as_deref().unwrap_or(&generated_id);
@@ -370,7 +370,7 @@ pub async fn chat(
                 {
                     crate::tinybrain::finish(&mut shadow_attempt, false);
                     let (prompt_tokens, completion_tokens, reported) = crate::models::extract_usage_or_estimate(
-                        &response.body, crate::models::estimate_message_tokens(&request.messages),
+                        &response.body, raw_prompt_tokens,
                     );
                     report_quality_rejection(
                         state,
@@ -394,7 +394,7 @@ pub async fn chat(
                     continue;
                 }
                 let (prompt_tokens, completion_tokens, reported) = crate::models::extract_usage_or_estimate(
-                    &response.body, crate::models::estimate_message_tokens(&request.messages),
+                    &response.body, raw_prompt_tokens,
                 );
                 crate::tinybrain::finish(&mut shadow_attempt, true);
                 outcome::record_success(state, &scope, &profile, &selection, request_id,

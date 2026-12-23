@@ -89,6 +89,85 @@ mod empty_nonstream_usage_tests {
     }
 }
 
+/// Standard routing changes only model/request_id between fallback attempts.
+/// Estimate the sanitized, post-RTK request once, lazily after a provider has
+/// candidate keys. No cache across logical requests or provider-specific state.
+#[derive(Default)]
+struct StandardAdmissionEstimate(Option<u64>);
+
+impl StandardAdmissionEstimate {
+    fn get_with(&mut self, estimate: impl FnOnce() -> u64) -> u64 {
+        *self.0.get_or_insert_with(estimate)
+    }
+
+    fn get(&mut self, request: &ChatCompletionRequest) -> u64 {
+        self.get_with(|| crate::models::estimate_chat_reservation(request))
+    }
+}
+
+#[cfg(test)]
+mod standard_admission_estimate_tests {
+    use super::StandardAdmissionEstimate;
+    use crate::models::{ChatCompletionRequest, estimate_chat_reservation};
+    use serde_json::json;
+    use std::cell::Cell;
+
+    #[test]
+    fn post_rtk_standard_estimate_is_lazy_once_and_model_independent() {
+        // Treat this request as the output of sanitation and RTK: never reuse
+        // a pre-compression estimate or an estimate from another request.
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model":"primary/fixture", "n":2, "max_tokens":17,
+            "max_completion_tokens":23,
+            "messages":[
+                {"role":"system","content":"system"},
+                {"role":"user","content":[{"type":"text","text":"mixed 文"},
+                  {"type":"input_text","input_text":"second text"}]},
+                {"role":"assistant","content":null,"tool_calls":[
+                  {"id":"fixture_call","type":"function","function":{"name":"read","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"fixture_call","content":"compressed fixture\nretained fact"}
+            ],
+            "tools":[{"type":"function","function":{"name":"read",
+                "parameters":{"type":"object","properties":{}}}}],
+            "response_format":{"type":"json_object"}
+        })).unwrap();
+        let mut memo = StandardAdmissionEstimate::default();
+        let calls = Cell::new(0);
+        // No eligible key: caller does not ask for an estimate at all.
+        assert!(memo.0.is_none());
+        assert_eq!(calls.get(), 0);
+        let expected = estimate_chat_reservation(&request);
+        for (i, model) in ["primary/fixture", "fallback:free", "alternate"].iter().enumerate() {
+            let mut route = request.clone();
+            route.model = (*model).to_owned();
+            route.request_id = Some(format!("fixture-{i}"));
+            assert_eq!(estimate_chat_reservation(&route), expected);
+            // Selection and reservation share the same cached value across
+            // provider/model attempts on the unchanged input.
+            for _ in 0..2 {
+                let actual = memo.get_with(|| {
+                    calls.set(calls.get() + 1);
+                    estimate_chat_reservation(&route)
+                });
+                assert_eq!(actual, expected);
+            }
+        }
+        assert_eq!(calls.get(), 1);
+        // A fresh logical request must recompute after changed context/output.
+        let mut fresh = request.clone();
+        fresh.messages[0].content = json!("different context".repeat(100));
+        fresh.extra.insert("max_completion_tokens".into(), json!(100));
+        let mut next = StandardAdmissionEstimate::default();
+        let actual = next.get(&fresh);
+        assert_eq!(actual, estimate_chat_reservation(&fresh));
+        assert_ne!(actual, expected);
+        // Even a literal zero is cached, not confused with no estimate yet.
+        let mut zero = StandardAdmissionEstimate::default();
+        assert_eq!(zero.get_with(|| 0), 0);
+        assert_eq!(zero.get_with(|| panic!("zero estimate recomputed")), 0);
+    }
+}
+
 impl crate::Router {
     /// 请求模型的回退链构建（纯函数，供测试）：主模型在前，按操作者在
     /// `model_fallbacks` 里配置的顺序追加备选——但只收录**当前已放行**的模型。
@@ -172,6 +251,7 @@ impl crate::Router {
         };
         budget.shadow = self.tinybrain.as_ref().map(|shadow| shadow.request("provider_batch"));
         let request = self.compress_context_if_enabled(&request).await;
+        let mut admission_estimate = StandardAdmissionEstimate::default();
         let chain = self.model_fallback_chain(&request.model);
         let mut last_error = None;
         for (idx, model) in chain.iter().enumerate() {
@@ -181,7 +261,7 @@ impl crate::Router {
             req.model = model.clone();
             // 全局降级期间：不再放宽 key 探测（探索预算留给已验证健康的 key）。
             let allow_relaxed = false;
-            match self.chat_inner(&req, allow_relaxed, &mut budget).await {
+            match self.chat_inner(&req, allow_relaxed, &mut budget, &mut admission_estimate).await {
                 Ok(resp) => return Ok(resp),
                 Err(e) => {
                     // A member of a previously authorized fallback chain can
@@ -231,6 +311,7 @@ impl crate::Router {
         budget.shadow = self.tinybrain.as_ref().map(|shadow| shadow.request("standard_stream_plan"));
         let request = tokio::time::timeout_at(budget.deadline(), self.compress_context_if_enabled(&request))
             .await.map_err(|_| budget.error())?;
+        let mut admission_estimate = StandardAdmissionEstimate::default();
         let chain = self.model_fallback_chain(&request.model);
         let mut last_error = None;
         for (idx, model) in chain.iter().enumerate() {
@@ -240,7 +321,7 @@ impl crate::Router {
             req.model = model.clone();
             // 全局降级期间：不再放宽 key 探测（探索预算留给已验证健康的 key）。
             let allow_relaxed = false;
-            match self.chat_stream_inner(&req, allow_relaxed, &mut budget).await {
+            match self.chat_stream_inner(&req, allow_relaxed, &mut budget, &mut admission_estimate).await {
                 Ok(stream) => return Ok(stream),
                 Err(e) => {
                     // A member of a previously authorized fallback chain can
@@ -282,7 +363,8 @@ impl crate::Router {
         };
         budget.shadow = self.tinybrain.as_ref().map(|shadow| shadow.request("provider_batch"));
         let request = self.compress_context_if_enabled(&request).await;
-        self.chat_inner(&request, false, &mut budget).await
+        let mut admission_estimate = StandardAdmissionEstimate::default();
+        self.chat_inner(&request, false, &mut budget, &mut admission_estimate).await
     }
 
     /// 实际执行体。`allow_rate_limited_keys` 供跨模型 fallback 的备选尝试：
@@ -292,6 +374,7 @@ impl crate::Router {
         request: &ChatCompletionRequest,
         allow_rate_limited_keys: bool,
         budget: &mut crate::router::core::AttemptBudget,
+        admission_estimate: &mut StandardAdmissionEstimate,
     ) -> GatewayResult<ChatResponse> {
         let model = &request.model;
         let agent_name = request.agent_name.clone();
@@ -372,7 +455,9 @@ impl crate::Router {
                 }
             }
             saw_candidate_before_admission |= !keys.is_empty();
-            self.keyhub.retain_capacity(provider_name, &mut keys, crate::models::estimate_chat_reservation(request));
+            if !keys.is_empty() {
+                self.keyhub.retain_capacity(provider_name, &mut keys, admission_estimate.get(request));
+            }
             // Cooldown is enforced at reservation even for model fallbacks.
             // Do not enqueue candidates already known to be rate limited.
             if keys.is_empty() {
@@ -415,7 +500,7 @@ impl crate::Router {
                 let Some(_provider_probe) = circuit_breaker.acquire() else { continue; };
                 let Some(_key_probe) = key_circuit_breaker.acquire() else { continue; };
                 // Reserve the key
-                let estimate = crate::models::estimate_chat_reservation(request);
+                let estimate = admission_estimate.get(request);
                 let reservation = if let Some(raw) = normalized_raw.as_deref() {
                     super::reserve_normalized_key(&self.provider_gates, &self.keyhub, provider_name,
                         raw, &route.model, api_key, estimate)
@@ -856,7 +941,8 @@ impl crate::Router {
         };
         budget.shadow = self.tinybrain.as_ref().map(|shadow| shadow.request("standard_stream_plan"));
         let request = self.compress_context_if_enabled(request).await;
-        self.chat_stream_inner(&request, false, &mut budget).await
+        let mut admission_estimate = StandardAdmissionEstimate::default();
+        self.chat_stream_inner(&request, false, &mut budget, &mut admission_estimate).await
     }
 
     /// 实际执行体（流式）。`allow_rate_limited_keys` 供跨模型 fallback 的备选
@@ -866,6 +952,7 @@ impl crate::Router {
         request: &ChatCompletionRequest,
         allow_rate_limited_keys: bool,
         budget: &mut crate::router::core::AttemptBudget,
+        admission_estimate: &mut StandardAdmissionEstimate,
     ) -> GatewayResult<StreamResponse> {
         // ⑤ 流中停滞判定窗口（config 可配，缺省 90s；Duration 是 Copy，可直接进生成器）
         let stall_timeout =
@@ -938,7 +1025,9 @@ impl crate::Router {
                 }
             }
             saw_candidate_before_admission |= !keys.is_empty();
-            self.keyhub.retain_capacity(provider_name, &mut keys, crate::models::estimate_chat_reservation(request));
+            if !keys.is_empty() {
+                self.keyhub.retain_capacity(provider_name, &mut keys, admission_estimate.get(request));
+            }
             // Cooldown is enforced at reservation even for model fallbacks.
             // Do not enqueue candidates already known to be rate limited.
             if keys.is_empty() {
@@ -1033,6 +1122,7 @@ impl crate::Router {
             allow_rate_limited_keys,
             &stream_end_policies,
             budget,
+            admission_estimate.get(request),
         )
         .await;
 

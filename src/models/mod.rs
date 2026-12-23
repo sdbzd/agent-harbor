@@ -275,11 +275,78 @@ pub fn content_to_text(content: &serde_json::Value) -> String {
 /// Reserve an explicit output ceiling when provided; unknown output is not
 /// assigned a fictitious limit. Include serialized tool/schema definitions.
 pub fn estimate_chat_reservation(request: &ChatCompletionRequest) -> u64 {
-    let input = u64::from(estimate_message_tokens(&request.messages))
+    estimate_chat_reservation_parts(request).1
+}
+
+/// Separate the existing raw message estimate from the reservation estimate.
+/// Auto usage fallback has always used only the former, not the CJK-weighted
+/// routing estimate or the tool/output-inclusive reservation.
+pub(crate) fn estimate_chat_reservation_parts(request: &ChatCompletionRequest) -> (u32, u64) {
+    estimate_chat_reservation_parts_with(request, estimate_message_tokens)
+}
+
+fn estimate_chat_reservation_parts_with(
+    request: &ChatCompletionRequest,
+    estimate_messages: impl FnOnce(&[ChatMessage]) -> u32,
+) -> (u32, u64) {
+    let message_tokens = estimate_messages(&request.messages);
+    let input = u64::from(message_tokens)
         .saturating_add(u64::from(estimate_text_tokens(&serde_json::Value::Object(request.extra.clone()).to_string())));
     let output = request.extra.get("max_completion_tokens").and_then(serde_json::Value::as_u64)
         .or_else(|| request.max_tokens.map(u64::from)).unwrap_or(0);
-    input.saturating_add(output.saturating_mul(u64::from(request.n.unwrap_or(1).max(1))))
+    (message_tokens, input.saturating_add(output.saturating_mul(u64::from(request.n.unwrap_or(1).max(1)))))
+}
+
+#[cfg(test)]
+#[test]
+fn reservation_parts_preserve_raw_prompt_and_all_output_ceiling_rules() {
+    use std::cell::Cell;
+    use serde_json::json;
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model":"auto", "n":3, "max_tokens":17, "max_completion_tokens":23,
+        "messages":[{"role":"user","content":[{"type":"text","text":"中文 English"},
+             {"type":"input_text","input_text":"tail"}]},
+             {"role":"assistant","content":null,"tool_calls":[{"id":"call_x","type":"function",
+             "function":{"name":"fixture","arguments":"{}"}}]},
+             {"role":"tool","tool_call_id":"call_x","content":"post RTK output"}],
+        "tools":[{"type":"function","function":{"name":"fixture",
+            "parameters":{"type":"object","properties":{}}}}],
+        "response_format":{"type":"json_object"}
+    })).unwrap();
+    for (n, limit, completion) in [
+        (Some(3), Some(17), Some(json!(23))),
+        (Some(0), Some(0), Some(json!(0))),
+        (None, Some(17), Some(json!("invalid"))),
+        (Some(2), Some(17), None),
+        (None, None, None),
+        (Some(u32::MAX), None, Some(json!(u64::MAX))),
+    ] {
+        let mut req = request.clone();
+        req.n = n;
+        req.max_tokens = limit;
+        if let Some(completion) = completion {
+            req.extra.insert("max_completion_tokens".into(), completion);
+        } else {
+            req.extra.remove("max_completion_tokens");
+        }
+        // Exact old formulas (including the full extra object's JSON and
+        // saturating arithmetic) form the independent reference.
+        let raw = estimate_message_tokens(&req.messages);
+        let extra = u64::from(estimate_text_tokens(&serde_json::Value::Object(req.extra.clone()).to_string()));
+        let output = req.extra.get("max_completion_tokens").and_then(serde_json::Value::as_u64)
+            .or_else(|| req.max_tokens.map(u64::from)).unwrap_or(0);
+        let expected = u64::from(raw).saturating_add(extra)
+            .saturating_add(output.saturating_mul(u64::from(req.n.unwrap_or(1).max(1))));
+        let calls = Cell::new(0);
+        let parts = estimate_chat_reservation_parts_with(&req, |messages| {
+            calls.set(calls.get() + 1);
+            estimate_message_tokens(messages)
+        });
+        assert_eq!(calls.get(), 1);
+        assert_eq!(parts, (raw, expected));
+        assert_eq!(estimate_chat_reservation(&req), expected);
+        assert_eq!(estimate_chat_reservation_parts(&req), (raw, expected));
+    }
 }
 
 /// Estimate embedding input for the supported string and token-ID shapes.
