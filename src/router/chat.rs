@@ -23,6 +23,72 @@ use super::bookkeeping::record_candidate_dropped;
 pub(crate) use super::bookkeeping::record_stream_failure;
 use super::stream::{open_failover_stream, OpenedStream, StreamCandidate};
 
+/// Preserve each genuinely reported usage axis. Both axes must be valid and
+/// any supplied total must agree before the quota estimate can be released.
+/// A missing total is acceptable when both component counts are present.
+fn empty_nonstream_usage(body: &serde_json::Value) -> ((Option<u32>, Option<u32>), bool) {
+    let usage = crate::models::extract_usage(body);
+    let supplied_total = body.get("usage").and_then(|value| value.get("total_tokens"));
+    let complete = usage.0.zip(usage.1)
+        .and_then(|(prompt, completion)| u64::from(prompt).checked_add(u64::from(completion)))
+        .is_some_and(|sum| supplied_total.is_none_or(|total| total.as_u64() == Some(sum)));
+    (usage, complete)
+}
+
+fn trusted_empty_nonstream_usage(
+    raw_upstream_usage: bool,
+    response: &ChatResponse,
+) -> Option<((Option<u32>, Option<u32>), bool)> {
+    (raw_upstream_usage && response.status == 200)
+        .then(|| empty_nonstream_usage(&response.body))
+}
+
+#[cfg(test)]
+mod empty_nonstream_usage_tests {
+    use super::{empty_nonstream_usage, trusted_empty_nonstream_usage};
+    use crate::providers::traits::ChatResponse;
+    use serde_json::json;
+
+    #[test]
+    fn complete_zero_and_absent_total_are_authoritative() {
+        assert_eq!(empty_nonstream_usage(&json!({"usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":28}})),
+            ((Some(20), Some(8)), true));
+        assert_eq!(empty_nonstream_usage(&json!({"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}})),
+            ((Some(0), Some(0)), true));
+        assert_eq!(empty_nonstream_usage(&json!({"usage":{"prompt_tokens":20,"completion_tokens":8}})),
+            ((Some(20), Some(8)), true));
+        assert_eq!(empty_nonstream_usage(&json!({"usage":{"prompt_tokens":4294967295u64,"completion_tokens":4294967295u64,"total_tokens":8589934590u64}})),
+            ((Some(u32::MAX), Some(u32::MAX)), true));
+    }
+
+    #[test]
+    fn only_raw_successful_http_usage_can_settle_the_reservation() {
+        let body = json!({"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}});
+        // Normalized Anthropic usage: omitted axes can be synthesized as zero.
+        assert_eq!(trusted_empty_nonstream_usage(false, &ChatResponse::new(body.clone(), 200, None)), None);
+        assert_eq!(trusted_empty_nonstream_usage(true, &ChatResponse::new(body.clone(), 201, None)), None);
+        assert_eq!(trusted_empty_nonstream_usage(true, &ChatResponse::new(body, 200, None)), Some(((Some(0), Some(0)), true)));
+    }
+
+    #[test]
+    fn incomplete_or_inconsistent_usage_does_not_release_hold() {
+        for (body, observed) in [
+            (json!({"usage":{"completion_tokens":4}}), (None, Some(4))),
+            (json!({"usage":{"prompt_tokens":0}}), (Some(0), None)),
+            (json!({"usage":{"prompt_tokens":-1,"completion_tokens":4}}), (None, Some(4))),
+            (json!({"usage":{"prompt_tokens":4294967296u64,"completion_tokens":4}}), (None, Some(4))),
+            (json!({"usage":{"prompt_tokens":"0","completion_tokens":4}}), (None, Some(4))),
+            (json!({"usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":29}}), (Some(20), Some(8))),
+            (json!({"usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":null}}), (Some(20), Some(8))),
+            (json!({"usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":"28"}}), (Some(20), Some(8))),
+            (json!({"usage":{"total_tokens":28}}), (None, None)),
+            (json!({}), (None, None)),
+        ] {
+            assert_eq!(empty_nonstream_usage(&body), (observed, false), "{body}");
+        }
+    }
+}
+
 impl crate::Router {
     /// 请求模型的回退链构建（纯函数，供测试）：主模型在前，按操作者在
     /// `model_fallbacks` 里配置的顺序追加备选——但只收录**当前已放行**的模型。
@@ -416,8 +482,15 @@ impl crate::Router {
                         return Err(budget.error());
                     }
                 };
+                // A rejected empty response may still carry real usage.
+                // Capture it before converting the successful HTTP response to an
+                // upstream error. Only raw JSON adapters can establish provenance.
+                let mut empty_usage = None;
                 let result = response.and_then(|response| {
                         if crate::router::core::is_empty_completion(&response.body) {
+                            empty_usage = trusted_empty_nonstream_usage(
+                                provider.nonstream_chat_usage_is_raw(), &response,
+                            );
                             Err(GatewayError::UpstreamError(
                                 "empty chat completion response".into(),
                             ))
@@ -486,6 +559,36 @@ impl crate::Router {
                     }
                     Err(error) => {
                         in_flight_guard.mark_if_rejected(&error);
+                        if let Some((usage, complete)) = empty_usage {
+                            // Quota accounting is independent of response quality.
+                            // This API adds tokens only, not a success or a retry;
+                            // publish usage before releasing the reserved hold.
+                            if complete {
+                                self.keyhub.add_stream_token_usage(
+                                    provider_name, api_key, usage.0, usage.1,
+                                );
+                                in_flight_guard.mark_accounted();
+                            }
+                            // Keep the full conservative hold for partial or
+                            // inconsistent reports, but retain the reported axes
+                            // in the one failure usage row. No latency/throughput
+                            // sample is invented, and no scoring or route learning
+                            // algorithm is changed here.
+                            if let Some(meta) = &self.model_meta {
+                                if let Err(err) = meta.record_usage_with_speed_exclusion(
+                                    provider_name, &route.model, false,
+                                    usage.0.map(i64::from), usage.1.map(i64::from),
+                                    crate::metadata::usage::TokenSources {
+                                        prompt_reported: usage.0.is_some(),
+                                        completion_reported: usage.1.is_some(),
+                                    },
+                                    0, true,
+                                ) {
+                                    tracing::warn!(provider = %provider_name, model = %route.model,
+                                        error = %err, "Failed to record rejected nonstream response usage");
+                                }
+                            }
+                        }
                         crate::live_flow::attempt_with_http_error(provider_name, &route.model, dispatch_id, error.category(), observed_http_status);
                         // 非流式失败也落 attempt 账本：否则 429/404 等
                         // 首轮失败在 UI 的请求轨迹里完全不可见（用户只看到

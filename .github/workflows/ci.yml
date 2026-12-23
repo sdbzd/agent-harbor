@@ -64,6 +64,88 @@ jobs:
               Write-Host 'Not the audited identity-only child; use normal full Windows CI without paired staging.'
             }
           }
+      - name: Bind Test.9 full Windows validation to the audited PR head
+        if: runner.os == 'Windows' && github.event_name == 'pull_request' && github.event.pull_request.number == 42 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' && github.base_ref == 'main' && github.event.pull_request.base.sha == '7b7d36a24a6fced23f0a11f687da7d005ffd8de4'
+        shell: pwsh
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = '7b7d36a24a6fced23f0a11f687da7d005ffd8de4'
+          if ($env:EXPECTED_BASE -cne $base -or $env:EXPECTED_HEAD -cnotmatch '^[0-9a-f]{40}$') {
+            throw 'Unexpected Test.9 candidate base or head'
+          }
+          $head = (git rev-parse --verify "$($env:EXPECTED_HEAD)^{commit}").Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:EXPECTED_HEAD) { throw 'Candidate is not the exact PR head' }
+          $manifest = @(git show "$($head):Cargo.toml")
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read exact candidate manifest' }
+          if ($manifest -cnotcontains 'version = "0.3.2-test.9"') {
+            Write-Host 'Not the audited Test.9 version; continue ordinary Windows CI without Test.9 staging.'
+            exit 0
+          }
+          if ($env:HARBOR_CORE_STAGE_SOURCE) { throw 'Test.9 must not reuse Test.8 validation' }
+          $baseTree = (git rev-parse --verify "$($base)^{tree}").Trim()
+          if ($LASTEXITCODE -ne 0 -or $baseTree -cne 'd577e6acf33929ac6bd025a33ec11bc93cec9da2') { throw 'Audited base tree changed' }
+          $parentLine = (git rev-list --parents -n 1 $head).Trim()
+          if ($LASTEXITCODE -ne 0 -or $parentLine -cne "$head $base") { throw 'Expected one new candidate commit directly on the audited main' }
+          git merge-base --is-ancestor $base $head
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate is not based on audited main' }
+
+          # All audited non-workflow blobs are pinned. The workflow cannot pin
+          # its own blob; the exact candidate tree is captured for promotion.
+          $expectedBlobs = @{
+              'Cargo.lock' = 'c9b304b4c213b74a671ef000919bf2adc6bad967'
+              'Cargo.toml' = 'bdfc8b7b9db134a626d7d78150bf6394d1b36e69'
+              'scripts/pack_test_windows.py' = 'b522ead232d07a757b5d9d3a9dd98941ef4b2653'
+              'src/api/chat.rs' = 'c9a2941dce201b70b4e74f4b961cd5827260eced'
+              'src/api/responses_codec.rs' = '0f83fbd22ba81408b1737a3ff4290635a28b0160'
+              'src/providers/anthropic.rs' = 'cd5b1ba4447b8fa29d2d7affcb1b2cd63f7c3b6e'
+              'src/providers/openai_compatible.rs' = '4183a6241a0dffc7db7906d6c6e459d0690585fd'
+              'src/providers/traits.rs' = '8a0a16ebd7035ee6b2e4a34087bd1703df0f2e19'
+              'src/router/chat.rs' = 'd90df3c16e07d3c59273868d61a8549d4494c73a'
+          }
+          $expectedPaths = @('.github/workflows/ci.yml') + @($expectedBlobs.Keys)
+          $expectedChanges = @($expectedPaths | ForEach-Object { "M`t$_" })
+          $actualChanges = @(git diff --name-status --no-renames $base $head --)
+          if ($LASTEXITCODE -ne 0 -or $actualChanges.Count -ne $expectedChanges.Count) { throw 'Unexpected Test.9 file set' }
+          if (@(Compare-Object $actualChanges $expectedChanges -CaseSensitive).Count -ne 0) { throw 'Unexpected Test.9 file changes' }
+          foreach ($path in $expectedPaths) {
+            $oldEntry = @(git ls-tree $base -- $path)
+            if ($LASTEXITCODE -ne 0 -or $oldEntry.Count -ne 1) { throw "Invalid base file: $path" }
+            $oldMatch = [regex]::Match($oldEntry[0], '^(100644|100755) blob [0-9a-f]{40}\t')
+            if (!$oldMatch.Success) { throw "Invalid base file: $path" }
+            $entry = @(git ls-tree $head -- $path)
+            if ($LASTEXITCODE -ne 0 -or $entry.Count -ne 1) { throw "Invalid candidate file: $path" }
+            $newMatch = [regex]::Match($entry[0], '^(100644|100755) blob ([0-9a-f]{40})\t')
+            if (!$newMatch.Success) { throw "Invalid candidate file: $path" }
+            if ($newMatch.Groups[1].Value -cne $oldMatch.Groups[1].Value) { throw "Candidate file mode changed: $path" }
+            if ($expectedBlobs.ContainsKey($path) -and $newMatch.Groups[2].Value -cne $expectedBlobs[$path]) {
+              throw "Audited candidate blob changed: $path"
+            }
+          }
+          $headTree = (git rev-parse --verify "$($head)^{tree}").Trim()
+          if ($LASTEXITCODE -ne 0 -or $headTree -cnotmatch '^[0-9a-f]{40}$') { throw 'Cannot bind candidate tree' }
+          $initial = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $initial -cne $env:GITHUB_SHA) { throw 'Unexpected initial checkout' }
+          if ($initial -cne $head) {
+            $mergeLine = (git rev-list --parents -n 1 $initial).Trim()
+            if ($LASTEXITCODE -ne 0 -or $mergeLine -cne "$initial $base $head") { throw 'Unexpected PR merge parents' }
+            $mergeTree = (git rev-parse "$($initial)^{tree}").Trim()
+            if ($LASTEXITCODE -ne 0 -or $mergeTree -cne $headTree) { throw 'Synthetic merge differs from the audited head' }
+          }
+          git checkout --detach $head
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot check out exact Test.9 head' }
+          $actualHead = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actualHead -cne $head) { throw 'Test.9 head mismatch' }
+          $actualTree = (git rev-parse "HEAD^{tree}").Trim()
+          if ($LASTEXITCODE -ne 0 -or $actualTree -cne $headTree) { throw 'Test.9 tree mismatch' }
+          $dirty = @(git status --porcelain=v1 --untracked-files=no)
+          if ($LASTEXITCODE -ne 0 -or $dirty.Count -ne 0) { throw 'Test.9 checkout is not clean' }
+          "HARBOR_CORE_TEST9_SOURCE=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "HARBOR_CORE_TEST9_TREE=$headTree" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "HARBOR_BUILD_ID=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "Test.9 full Windows validation: commit $head, tree $headTree; no parent test receipt reused." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - uses: dtolnay/rust-toolchain@stable
       - if: env.HARBOR_CORE_STAGE_SOURCE == ''
         run: cargo check --locked --all-targets
@@ -136,10 +218,20 @@ jobs:
           name: harbor-core-v0.3.2-test.8-windows-x64-staging
           path: ${{ runner.temp }}/harbor-core-test8/
           if-no-files-found: error
+      - name: Stage fully validated exact Windows Core Test.9 without publishing
+        if: runner.os == 'Windows' && env.HARBOR_CORE_TEST9_SOURCE != ''
+        shell: bash
+        run: python scripts/pack_test_windows.py target/release/free-agent-gateway.exe "$RUNNER_TEMP/harbor-core-test9"
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows' && env.HARBOR_CORE_TEST9_SOURCE != ''
+        with:
+          name: harbor-core-v0.3.2-test.9-windows-x64-staging
+          path: ${{ runner.temp }}/harbor-core-test9/
+          if-no-files-found: error
       # A successful compilation is useful for manual testing even when smoke fails.
       # The workflow still fails on any validation error; this is not a release.
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && env.HARBOR_CORE_STAGE_SOURCE == '' && steps.release_build.outcome == 'success' }}
+        if: ${{ !cancelled() && env.HARBOR_CORE_STAGE_SOURCE == '' && env.HARBOR_CORE_TEST9_SOURCE == '' && steps.release_build.outcome == 'success' }}
         with:
           name: gateway-test-${{ matrix.os }}-${{ github.sha }}
           path: |

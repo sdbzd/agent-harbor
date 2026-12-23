@@ -508,6 +508,10 @@ let provider_gates = Arc::new(parking_lot::RwLock::new(std::collections::HashMap
             "slow".to_string(),
             vec!["slow".to_string()],
         )])));
+        // Use the same registry for Standard Router and AppState/Auto, as in production.
+        let circuit_breaker_registry = Arc::new(crate::circuit_breaker::CircuitBreakerRegistry::new(
+            crate::circuit_breaker::CircuitBreakerConfig::default(),
+        ));
         let router = Arc::new(Router::new(
                             live_config.clone(),
                             providers.clone(),
@@ -521,9 +525,7 @@ let provider_gates = Arc::new(parking_lot::RwLock::new(std::collections::HashMap
                             Arc::new(crate::scoring::ScoringEngine::new()),
                             None,
                             Arc::new(crate::route_learning::RouteLearning::new()),
-                            Arc::new(crate::circuit_breaker::CircuitBreakerRegistry::new(
-                                crate::circuit_breaker::CircuitBreakerConfig::default(),
-                            )),
+                            circuit_breaker_registry.clone(),
                         ));
         let (sse_tx, _) = tokio::sync::broadcast::channel::<String>(256);
         let state = AppState {
@@ -555,14 +557,259 @@ let provider_gates = Arc::new(parking_lot::RwLock::new(std::collections::HashMap
                     .expect("in-memory rules store"),
             ),
             route_learning: Arc::new(crate::route_learning::RouteLearning::new()),
-            circuit_breaker_registry: Arc::new(crate::circuit_breaker::CircuitBreakerRegistry::new(
-                crate::circuit_breaker::CircuitBreakerConfig::default(),
-            )),
+            circuit_breaker_registry,
             hot_reloader: None,
             request_semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent_requests)),
             _sync_handle: Arc::new(ParkingMutex::new(None)),
         };
         (state, config)
+    }
+
+    /// The real standard and Auto route entry points share the selected
+    /// provider adapter. The private fixture switch never impersonates Agnes:
+    /// all HTTP is loopback and aliases/keys are synthetic.
+    #[tokio::test(flavor = "current_thread")]
+    async fn explicit_tool_parameters_compatibility_keeps_agent_round_trip() {
+        use crate::api::routes::{build_with_owned_drain, owned_drain::Gate};
+        use crate::providers::openai_compatible::OpenAiCompatibleProvider;
+        use axum::{body::{Body, to_bytes}, extract::ConnectInfo, http::Request};
+        use serde_json::{Value, json};
+        use std::net::SocketAddr;
+        use tower::Service;
+
+        async fn dispatch(mut app: axum::Router, path: &str, body: &Value) -> (u16, String) {
+            let mut req = Request::builder().method("POST").uri(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string())).unwrap();
+            req.extensions_mut().insert(ConnectInfo("127.0.0.1:49999".parse::<SocketAddr>().unwrap()));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                std::future::poll_fn(|cx| <axum::Router as Service<Request<Body>>>::poll_ready(&mut app, cx)).await.unwrap();
+                let response = <axum::Router as Service<Request<Body>>>::call(&mut app, req).await.unwrap();
+                let status = response.status().as_u16();
+                let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+                (status, String::from_utf8(bytes.to_vec()).unwrap())
+            }).await.expect("fixture route timed out")
+        }
+        fn response(stream: bool, followup: bool, call: &Value) -> String {
+            let choice = if followup {
+                json!({"index":0,"message":{"role":"assistant","content":"fixture-result"},"finish_reason":"stop"})
+            } else {
+                json!({"index":0,"message":{"role":"assistant","content":null,"tool_calls":[call.clone()]},"finish_reason":"tool_calls"})
+            };
+            if !stream {
+                return json!({"id":"chatcmpl-fixture","object":"chat.completion","model":"slow-model","created":1,
+                    "choices":[choice],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}).to_string();
+            }
+            let delta = if followup {
+                json!({"role":"assistant","content":"fixture-result"})
+            } else {
+                json!({"role":"assistant","tool_calls":[{"index":0,"id":call["id"],"type":"function",
+                    "function":{"name":call["function"]["name"],"arguments":"{"}}]})
+            };
+            let mut deltas = vec![delta];
+            if !followup {
+                deltas.push(json!({"tool_calls":[{"index":0,"function":{"arguments":"}"}}]}));
+            }
+            let mut result = String::new();
+            for delta in deltas {
+                let event = json!({"id":"chatcmpl-fixture","object":"chat.completion.chunk","model":"slow-model","created":1,
+                    "choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+                result.push_str(&format!("data: {event}\n\n"));
+            }
+            let event = json!({"id":"chatcmpl-fixture","object":"chat.completion.chunk","model":"slow-model","created":1,
+                "choices":[{"index":0,"delta":{},"finish_reason":choice["finish_reason"]}]});
+            result.push_str(&format!("data: {event}\n\ndata: [DONE]\n\n"));
+            result
+        }
+        let (state, config) = fixture(SlowProvider::default(), 1);
+        let mut upstream = mockito::Server::new_async().await;
+        let mut config = (*config).clone();
+        config.server.request_timeout = 4;
+        config.adaptive_routing.enabled = true;
+        config.routing.confirmed_free_models.insert("slow".into(), vec!["slow-model".into()]);
+        config.providers.get_mut("slow").unwrap().base_url = upstream.url();
+        config.providers.get_mut("slow").unwrap().request_stream_usage = Some(false);
+        config.providers.get_mut("slow").unwrap().timeout_seconds = 3;
+        let config = Arc::new(config);
+        state.config.store(config.clone());
+        state.provider_gates.write().insert("slow".into(), vec!["slow".into(), "slow-model".into()]);
+        let install_adapter = |strict: bool| {
+            let mut adapter = OpenAiCompatibleProvider::new("slow", &config.providers["slow"]);
+            if strict { adapter.require_tool_parameters_for_fixture(); }
+            state.providers.insert("slow".into(), Box::new(adapter) as crate::providers::BoxedProvider);
+        };
+        let key_health = || {
+            let snapshot = state.keyhub.snapshot();
+            let key = &snapshot[0].1[0];
+            (key.status, key.cooldown_until, key.fail_count, key.last_error_status)
+        };
+        let fingerprint = crate::keyhub::key_fingerprint("slow-key");
+        let expected_scopes = [format!("slow::slow-model"), format!("slow::slow-model::{fingerprint}")];
+        // Establish closed synthetic scopes even before the first rejected
+        // dispatch. No existing fixture or production breaker is reset.
+        for scope in &expected_scopes {
+            state.circuit_breaker_registry.get_or_create(scope);
+        }
+        let accounting = || {
+            let snapshot = state.keyhub.snapshot();
+            let key = &snapshot[0].1[0];
+            assert_eq!(key.in_flight.load(std::sync::atomic::Ordering::Relaxed), 0);
+            let pending = state.keyhub.pending_tokens_for_key_id("slow", &fingerprint);
+            assert_eq!(pending, 0);
+            let mut breakers = state.circuit_breaker_registry.all();
+            breakers.sort_by(|a,b| a.0.cmp(&b.0));
+            assert_eq!(breakers.len(), 2);
+            assert!(breakers.iter().all(|(name, status, count)| expected_scopes.contains(name)
+                && *status == crate::circuit_breaker::CircuitState::Closed && *count == 0));
+            (key.rpd_count, key.tpd_prompt_count, key.tpd_completion_count, key.recovered_tpd_hold,
+                pending, breakers)
+        };
+        let check_rejection = |response: &str, stream: bool, diagnostic: &str| {
+            let body: Value = serde_json::from_str(response).unwrap();
+            assert_eq!(body["error"]["code"], "http_error");
+            let message = body["error"]["message"].as_str().unwrap()
+                .strip_prefix("Upstream provider returned HTTP 400: ").unwrap();
+            if stream {
+                assert_eq!(serde_json::from_str::<Value>(message).unwrap(),
+                    json!({"error":{"type":"invalid_request_error","message":diagnostic}}));
+            } else {
+                assert_eq!(message, diagnostic);
+            }
+        };
+        let schema = json!({"type":"object","properties":{},"additionalProperties":false});
+        let call = json!({"id":"call_fixture","type":"function","function":{"name":"fixture_clock","arguments":"{}"}});
+        let app = build_with_owned_drain(state.clone(), &config, Some(Gate::new()));
+        for path in ["/v1/chat/completions", "/auto/v1/chat/completions"] {
+            for stream in [false, true] {
+                let original = json!({
+                    "model":"slow","messages":[{"role":"user","content":"Clock fixture"}],
+                    "tools":[{"type":"function","function":{"name":"fixture_clock","description":"No arguments"}},
+                        {"type":"function","function":{"name":"fixture_other","parameters":{"type":"object","properties":{"n":{"type":"integer","enum":[1,2]}},"required":["n"],"additionalProperties":false}}}],
+                    "tool_choice":{"type":"function","function":{"name":"fixture_clock"}},
+                    "max_tokens":16, "stream":stream
+                });
+                let mut wire = original.clone();
+                wire["model"] = json!("slow-model");
+                install_adapter(false);
+                let health = key_health();
+                let prior = accounting();
+                let reject = upstream.mock("POST", "/chat/completions")
+                    .match_header("authorization", "Bearer slow-key")
+                    .match_body(mockito::Matcher::Json(wire.clone())).with_status(400)
+                    .with_header("content-type","application/json")
+                    .with_body(r#"{"error":{"type":"invalid_request_error","message":"tools.function.parameters missing"}}"#)
+                    .expect(1).create_async().await;
+                let (status, rejected_body) = dispatch(app.clone(), path, &original).await;
+                assert_eq!(status, 400);
+                check_rejection(&rejected_body, stream, "tools.function.parameters missing");
+                reject.assert_async().await;
+                reject.remove();
+                assert_eq!(key_health(), health, "request shape 400 altered credential health");
+                let after = accounting();
+                assert_eq!(after.0, prior.0 + 1, "actual rejected dispatch still incurs request count");
+                assert_eq!((after.1, after.2, after.3, after.4, after.5),
+                    (prior.1, prior.2, prior.3, prior.4, prior.5));
+                install_adapter(true);
+                let mut repaired = wire.clone();
+                repaired["tools"][0]["function"]["parameters"] = schema.clone();
+                let result = response(stream, false, &call);
+                let exact = upstream.mock("POST", "/chat/completions")
+                    .match_header("authorization", "Bearer slow-key")
+                    .match_body(mockito::Matcher::Json(repaired.clone())).with_status(200)
+                    .with_header("content-type", if stream {"text/event-stream"} else {"application/json"})
+                    .with_body(result).expect(1).create_async().await;
+                let (status, result) = dispatch(app.clone(), path, &original).await;
+                assert_eq!(status, 200, "{path} stream={stream}: {result}");
+                exact.assert_async().await;
+                exact.remove();
+                if stream {
+                    let mut name = String::new();
+                    let mut args = String::new();
+                    let mut id = String::new();
+                    let mut done = 0;
+                    for line in result.lines().filter_map(|line| line.strip_prefix("data: ")) {
+                        if line == "[DONE]" { done += 1; continue; }
+                        let event: Value = serde_json::from_str(line).unwrap();
+                        if let Some(calls) = event.pointer("/choices/0/delta/tool_calls").and_then(Value::as_array) {
+                            for tool in calls {
+                                if let Some(v) = tool.get("id").and_then(Value::as_str) { id.push_str(v); }
+                                if let Some(v) = tool.pointer("/function/name").and_then(Value::as_str) { name.push_str(v); }
+                                if let Some(v) = tool.pointer("/function/arguments").and_then(Value::as_str) { args.push_str(v); }
+                            }
+                        }
+                    }
+                    assert_eq!((id.as_str(), name.as_str(), args.as_str(), done), ("call_fixture","fixture_clock","{}",1));
+                } else {
+                    let value: Value = serde_json::from_str(&result).unwrap();
+                    assert_eq!(value.pointer("/choices/0/message/tool_calls/0"), Some(&call));
+                    assert_eq!(value.pointer("/choices/0/finish_reason").and_then(Value::as_str), Some("tool_calls"));
+                }
+
+                // Replay a real second round. The client still omits the empty
+                // declaration; only adapter serialization may materialize it.
+                let mut second = original.clone();
+                second["messages"].as_array_mut().unwrap().extend([
+                    json!({"role":"assistant","content":null,"tool_calls":[call.clone()]}),
+                    json!({"role":"tool","tool_call_id":"call_fixture","content":"local-time-fixture"}),
+                ]);
+                second["tool_choice"] = json!("auto");
+                let mut second_wire = second.clone();
+                second_wire["model"] = json!("slow-model");
+                second_wire["tools"][0]["function"]["parameters"] = schema.clone();
+                let next = upstream.mock("POST", "/chat/completions")
+                    .match_header("authorization", "Bearer slow-key")
+                    .match_body(mockito::Matcher::Json(second_wire)).with_status(200)
+                    .with_header("content-type", if stream {"text/event-stream"} else {"application/json"})
+                    .with_body(response(stream, true, &call)).expect(1).create_async().await;
+                let (status, result) = dispatch(app.clone(), path, &second).await;
+                assert_eq!(status, 200, "{path} second stream={stream}: {result}");
+                if stream {
+                    let mut text = String::new();
+                    let mut done = 0;
+                    for line in result.lines().filter_map(|line| line.strip_prefix("data: ")) {
+                        if line == "[DONE]" { done += 1; continue; }
+                        let event: Value = serde_json::from_str(line).unwrap();
+                        assert!(event.pointer("/choices/0/delta/tool_calls").is_none());
+                        if let Some(v) = event.pointer("/choices/0/delta/content").and_then(Value::as_str) {
+                            text.push_str(v);
+                        }
+                    }
+                    assert_eq!((text.as_str(), done), ("fixture-result", 1));
+                } else {
+                    let value: Value = serde_json::from_str(&result).unwrap();
+                    assert_eq!(value.pointer("/choices/0/message/content").and_then(Value::as_str), Some("fixture-result"));
+                    assert_eq!(value.pointer("/choices/0/finish_reason").and_then(Value::as_str), Some("stop"));
+                }
+                next.assert_async().await;
+                next.remove();
+
+                // Explicit null/invalid schema is not a missing field.
+                for bad_schema in [Value::Null, json!(42)] {
+                    let mut bad = original.clone();
+                    bad["tools"][0]["function"]["parameters"] = bad_schema;
+                    let mut bad_wire = bad.clone();
+                    bad_wire["model"] = json!("slow-model");
+                    let health = key_health();
+                    let prior = accounting();
+                    let rejected = upstream.mock("POST", "/chat/completions")
+                        .match_header("authorization", "Bearer slow-key")
+                        .match_body(mockito::Matcher::Json(bad_wire)).with_status(400)
+                        .with_header("content-type","application/json")
+                        .with_body(r#"{"error":{"type":"invalid_request_error","message":"invalid explicit tool schema"}}"#)
+                        .expect(1).create_async().await;
+                    let (status, rejected_body) = dispatch(app.clone(), path, &bad).await;
+                    assert_eq!(status, 400);
+                    check_rejection(&rejected_body, stream, "invalid explicit tool schema");
+                    rejected.assert_async().await;
+                    rejected.remove();
+                    assert_eq!(key_health(), health);
+                    let after = accounting();
+                    assert_eq!(after.0, prior.0 + 1);
+                    assert_eq!((after.1, after.2, after.3, after.4, after.5),
+                        (prior.1, prior.2, prior.3, prior.4, prior.5));
+                }
+            }
+        }
     }
 
     #[tokio::test]
