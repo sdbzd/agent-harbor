@@ -304,7 +304,8 @@ pub async fn compress_request_with_cache(
     const MAX_COMPRESS_PER_REQUEST: usize = 8;
 
     if !cache_enabled { CACHE.lock().clear(); }
-    let mut msgs = request.messages.clone();
+    // Clone the request once; messages are already deep-cloned by its derived Clone.
+    let mut new_req = request.clone();
     let mut replaced = 0usize;
     let mut attempted = 0usize;
     let mut before_total = 0usize;
@@ -315,7 +316,7 @@ pub async fn compress_request_with_cache(
     // failed child. This is a best-effort passthrough optimization only.
     let mut verified_unchanged: Vec<&str> = Vec::new();
 
-    for (msg, original) in msgs.iter_mut().zip(&request.messages) {
+    for (msg, original) in new_req.messages.iter_mut().zip(&request.messages) {
         if attempted >= MAX_COMPRESS_PER_REQUEST || tokio::time::Instant::now() >= request_deadline {
             break;
         }
@@ -367,8 +368,6 @@ pub async fn compress_request_with_cache(
         }
     }
 
-    let mut new_req = request.clone();
-    new_req.messages = msgs;
     (new_req, attempted, replaced, before_total, after_total)
 }
 
@@ -437,6 +436,60 @@ mod tests {
     fn est_tokens_sanity() {
         assert_eq!(est_tokens(""), 0);
         assert_eq!(est_tokens("abcdefgh"), 2); // 8 chars / 4
+    }
+
+
+    #[tokio::test]
+    async fn rtk_request_copy_preserves_all_fields_for_no_selection_and_missing_child() {
+        // Large synthetic context, nested metadata and tools. Keep all request
+        // fields and internal IDs, not just the serialized message contents.
+        let huge = "synthetic history line\n".repeat(16_384);
+        let mut req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "copy-contract-local",
+            "messages": [
+                {"role": "system", "content": huge.clone(), "name": "system-fixture"},
+                {"role": "developer", "content": "unchanged developer instruction"},
+                {"role": "user", "content": [{"type":"text","text":huge.clone()}]},
+                {"role": "assistant", "content": "", "tool_calls":[
+                    {"id":"call_copy","type":"function","function":{"name":"diagnostics","arguments":"{}"}}
+                ], "annotations":[{"fixture":1}]},
+                {"role": "tool", "content": {"raw_structured":true}, "tool_call_id":"call_copy"},
+                {"role": "tool", "content": format!("<!-- no-compress -->{}", huge), "tool_call_id":"call_protected"}
+            ],
+            "temperature": 0.25, "top_p": 0.9, "n": 2, "stream": false,
+            "stop": ["STOP","END"], "max_tokens": 128,
+            "presence_penalty": 0.2, "frequency_penalty": 0.3, "user":"copy-fixture",
+            "tools": [{"type":"function","function":{"name":"diagnostics","parameters":{"type":"object"}}}],
+            "tool_choice":"auto", "response_format":{"type":"text"}, "seed":7,
+            "stream_options":{"include_usage":true}
+        })).unwrap();
+        req.request_id = Some("req-rtk-copy-fixture".into());
+        req.agent_name = Some("rtk-copy-test".into());
+
+        // A unique missing executable makes a real cache hit impossible.
+        // Use only cache-enabled here: disabled mode clears the shared cache,
+        // and unrelated parallel bounded-cache tests must not acquire new races.
+        // Disabled-mode parity is covered by the isolated physical oracle.
+        let missing = std::env::temp_dir().join(format!("rtk-copy-missing-{}.exe", uuid::Uuid::new_v4()));
+        assert!(!missing.exists());
+        for select_eligible in [false, true] {
+            if select_eligible {
+                req.messages.push(serde_json::from_value(serde_json::json!({
+                    "role":"tool", "tool_call_id":"call_eligible", "name":"diagnostics",
+                    "content":"2030-01-01 INFO synthetic diagnostic\n".repeat(512),
+                    "extra_marker":{"keep":true}
+                })).unwrap());
+            }
+            let expected = serde_json::to_value(&req).unwrap();
+            let (out, attempted, replaced, before, after) =
+                compress_request_with_cache(missing.to_str().unwrap(), 1, 2, true, &req).await;
+            assert_eq!((attempted, replaced, before, after),
+                (if select_eligible { 1 } else { 0 }, 0, 0, 0));
+            assert_eq!(serde_json::to_value(&out).unwrap(), expected);
+            assert_eq!(out.request_id, req.request_id);
+            assert_eq!(out.agent_name, req.agent_name);
+            assert_eq!(serde_json::to_value(&req).unwrap(), expected);
+        }
     }
 
     /// rtk 不存在时必须原样透传（不 panic、不阻塞）

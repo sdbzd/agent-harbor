@@ -19,6 +19,7 @@ FULL_VALIDATION_TEST_VERSION = "0.3.2-test.9"
 FORMAL_CANDIDATE_VERSION = "0.3.2"
 NEXT_FULL_VALIDATION_TEST_VERSION = "0.3.3-test.3"
 LEGACY_STREAM_TEST_VERSION = "0.3.3-test.4"
+ENTITLEMENT_RTK_TEST_VERSION = "0.3.3-test.5"
 EXPECTED_CONFIG_SHA256 = "4009a1f922adc5ad25f6ed66269de6f90875e1525e933a4708fb1b35688550f6"
 ALLOWED = (
     "free-agent-gateway.exe",
@@ -41,7 +42,7 @@ def exact_version():
     with (ROOT / "Cargo.lock").open("rb") as file:
         locked = tomllib.load(file)["package"]
     version = manifest["version"]
-    require(version in (OWNED_DRAIN_TEST_VERSION, FULL_VALIDATION_TEST_VERSION, FORMAL_CANDIDATE_VERSION, NEXT_FULL_VALIDATION_TEST_VERSION, LEGACY_STREAM_TEST_VERSION) or re.fullmatch(r"0\.3\.0-test\.[1-9][0-9]*", version), f"not an allowlisted Core candidate version: {version}")
+    require(version in (OWNED_DRAIN_TEST_VERSION, FULL_VALIDATION_TEST_VERSION, FORMAL_CANDIDATE_VERSION, NEXT_FULL_VALIDATION_TEST_VERSION, LEGACY_STREAM_TEST_VERSION, ENTITLEMENT_RTK_TEST_VERSION) or re.fullmatch(r"0\.3\.0-test\.[1-9][0-9]*", version), f"not an allowlisted Core candidate version: {version}")
     require([p["version"] for p in locked if p["name"] == manifest["name"]] == [version], "manifest/lock discrepancy")
     return version
 
@@ -116,6 +117,15 @@ def main(exe, out):
         tracked_changes = subprocess.check_output(
             ["git", "status", "--porcelain=v1", "--untracked-files=no"], cwd=ROOT, text=True)
         require(not tracked_changes.strip(), "Core 0.3.3-test.4 packaging requires an unchanged tracked source tree")
+    if version == ENTITLEMENT_RTK_TEST_VERSION:
+        require(re.fullmatch(r"[0-9a-f]{40}", commit) and re.fullmatch(r"[0-9a-f]{40}", tree)
+                and os.environ.get("HARBOR_CORE_TEST0335_SOURCE") == commit
+                and os.environ.get("HARBOR_CORE_TEST0335_TREE") == tree
+                and os.environ.get("HARBOR_BUILD_ID") == commit,
+                "Core 0.3.3-test.5 packaging requires the exact full-validation checkout")
+        tracked_changes = subprocess.check_output(
+            ["git", "status", "--porcelain=v1", "--untracked-files=no"], cwd=ROOT, text=True)
+        require(not tracked_changes.strip(), "Core 0.3.3-test.5 packaging requires an unchanged tracked source tree")
     tag = f"v{version}"  # proposed artifact label, not a repository tag
     prefix = f"agent-harbor-{tag}-windows-x64-portable"
     out.mkdir(parents=True, exist_ok=False)
@@ -171,6 +181,11 @@ def main(exe, out):
             protocol = subprocess.check_output([str(expanded / ALLOWED[0]), "--owned-drain-version"],
                                                cwd=d, text=True, timeout=15).strip()
             require(protocol == "1", "Core 0.3.3-test.4 executable does not support owned drain v1")
+        if version == ENTITLEMENT_RTK_TEST_VERSION:
+            require(found == f"Agent Harbor {version} ({commit})", "Core 0.3.3-test.5 executable source does not match checkout")
+            protocol = subprocess.check_output([str(expanded / ALLOWED[0]), "--owned-drain-version"],
+                                               cwd=d, text=True, timeout=15).strip()
+            require(protocol == "1", "Core 0.3.3-test.5 executable does not support owned drain v1")
         # Only loopback placeholder values are passed to config validation;
         # no real Key or runtime state is read or placed in the ZIP.
         env = {k:v for k,v in os.environ.items() if k.upper() in {"PATH","SYSTEMROOT","WINDIR","TEMP","TMP","COMSPEC"}}

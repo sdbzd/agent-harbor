@@ -296,6 +296,20 @@ fn json_http_error(status: u16, body: &Value, retry_after: Option<u64>) -> Gatew
         && body["error"]["metadata"]["limit_source"].as_str() == Some(SHARED_POOL)
     {
         format!("{SHARED_POOL}: {message}")
+    } else if status == 401 {
+        let explicit_auth = crate::error::has_explicit_401_credential_evidence(body);
+        let extracted_auth = crate::error::is_401_credential_failure(&message);
+        if explicit_auth && !extracted_auth {
+            // Keep recognized credential evidence when a contradictory
+            // entitlement message would otherwise hide a genuine 401.
+            format!("Invalid upstream credential: {message}")
+        } else if !explicit_auth && extracted_auth && crate::error::has_401_entitlement_evidence(body) {
+            // A known model entitlement code can outlive message extraction.
+            // Preserve that typed fact, never arbitrary upstream metadata.
+            format!("Upstream model is not entitled: {message}")
+        } else {
+            message
+        }
     } else if status == 403
         && crate::error::classify_forbidden(&message) == crate::error::ForbiddenKind::Unattributed
         && crate::error::has_explicit_credential_code(body)
@@ -765,6 +779,43 @@ mod tests {
         }
         chat.assert_async().await;
         responses.assert_async().await;
+    }
+
+    #[test]
+    fn json_401_entitlement_preserves_conflicting_credential_code_and_scope() {
+        use crate::error_classifier::{ErrorKind, classify_error};
+        use ErrorKind::{AuthenticationFailed, ModelNotEntitled};
+        for (body, expected) in [
+            (json!({"error":{"message":"You do not have access to this model"}}), ModelNotEntitled),
+            (json!({"error":{"message":"Model access is disabled","code":"unknown"}}), ModelNotEntitled),
+            (json!({"error":{"message":"Model access is disabled","metadata":{"code":"invalid_api_key"}}}), ModelNotEntitled),
+            (json!({"error":{"message":"Model access is disabled","metadata":{"debug":"Invalid API key"}}}), ModelNotEntitled),
+            (json!({"error":{"message":"Invalid API key","metadata":{"raw":r#"{"error":{"message":"Model access is disabled"}}"#}}}), AuthenticationFailed),
+            (json!({"error":{"message":"Invalid API key; model access is disabled"}}), AuthenticationFailed),
+            (json!({"error":{"message":"Unauthorized"}}), AuthenticationFailed),
+            (json!({"error":{"message":"Unauthorized","metadata":{"debug":"Model access is disabled"}}}), AuthenticationFailed),
+            (json!({"error":{"message":"Model access is disabled","metadata":{"raw":r#"{"error":{"message":"Unauthorized"}}"#}}}), AuthenticationFailed),
+            (json!({"error":{"code":"model_access_disabled","message":"Unauthorized"}}), ModelNotEntitled),
+            (json!({"error":{"message":"Unauthorized","metadata":{"raw":r#"{"error":{"type":"FreeTierError","message":"Unauthorized"}}"#}}}), ModelNotEntitled),
+            (json!({"error":{"code":"model_access_disabled","message":"Invalid API key"}}), AuthenticationFailed),
+            (json!({"error":{"code":"invalid_api_key","message":"You do not have access to this model"}}), AuthenticationFailed),
+            (json!({"error":{"message":"Model access is disabled","metadata":{"raw":r#"{"error":{"type":"invalid_token","message":"Model access is disabled"}}"#}}}), AuthenticationFailed),
+        ] {
+            let error = json_http_error(401, &body, Some(90));
+            let headers = reqwest::header::HeaderMap::new();
+            assert_eq!(classify_error(401, &headers, &body.to_string()), expected, "{body}");
+            assert_eq!(classify_error(401, &headers, &error.to_string()), expected, "{body}");
+            assert_eq!(error.is_auth_failure(), expected == AuthenticationFailed, "{body}");
+            assert_eq!(error.is_key_attributable_failure(), expected == AuthenticationFailed, "{body}");
+            assert_eq!(error.category(), if expected == AuthenticationFailed {"auth_failed"} else {"model_forbidden"}, "{body}");
+            assert_eq!(error.http_status(), 401);
+            assert_eq!(error.retry_after_seconds(), Some(90));
+        }
+        // 403 retains its existing model/region/quota precedence.
+        let body = json!({"error":{"code":"invalid_api_key","message":"You do not have access to this model"}});
+        let error = json_http_error(403, &body, None);
+        assert!(!error.is_auth_failure() && !error.is_key_attributable_failure());
+        assert_eq!(error.category(), "model_forbidden");
     }
 
     #[test]

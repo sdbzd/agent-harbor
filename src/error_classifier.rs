@@ -342,10 +342,10 @@ pub fn classify_error(status: u16, _headers: &reqwest::header::HeaderMap, body: 
             }
         }
         401 => {
-            if is_model_entitlement_denied(&body.to_lowercase()) {
-                ErrorKind::ModelNotEntitled
-            } else {
+            if crate::error::is_401_credential_failure(body) {
                 ErrorKind::AuthenticationFailed
+            } else {
+                ErrorKind::ModelNotEntitled
             }
         }
         403 => {
