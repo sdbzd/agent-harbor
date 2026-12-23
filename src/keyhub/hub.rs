@@ -1753,8 +1753,11 @@ mod operator_switch_tests {
     #[test]
     fn auth_disabled_catalog_knowledge_never_releases_keys_or_changes_public_inventory() {
         let hub = KeyHub::new(RoutingConfig::default());
-        hub.register_provider("auth", vec![KeyConfig::from("fixture-auth")]);
+        let free: KeyConfig = serde_yaml::from_str("value: fixture-auth\ntier: free").unwrap();
+        assert_eq!(free.tier(), KeyTier::Free);
+        hub.register_provider("auth", vec![free]);
         hub.update_models("auth", "fixture-auth", vec!["model-a".into(), "*".into()]);
+        assert!(hub.known_free_models().contains(&("auth".into(), "model-a".into())));
         hub.report_failure("auth", "fixture-auth", 401);
         let id = key_fingerprint("fixture-auth");
         assert_eq!(hub.key_status("auth", "fixture-auth"), Some(KeyStatus::Disabled));
@@ -1779,20 +1782,41 @@ mod operator_switch_tests {
     fn auth_disabled_diagnostic_excludes_paid_yaml_holds_and_non_auth_health() {
         let hub = KeyHub::new(RoutingConfig::default());
         let paid: KeyConfig = serde_yaml::from_str("value: fixture-paid\ntier: paid").unwrap();
-        let config_disabled: KeyConfig = serde_yaml::from_str("value: fixture-config\ndisabled: true").unwrap();
+        let config_disabled: KeyConfig = serde_yaml::from_str("value: fixture-config\ntier: free\ndisabled: true").unwrap();
+        let quota: KeyConfig = serde_yaml::from_str("value: fixture-quota\ntier: free").unwrap();
+        let unknown = KeyConfig::from("fixture-unknown");
+        assert_eq!(unknown.tier(), KeyTier::Unknown);
         hub.register_provider("paid", vec![paid]);
         hub.register_provider("config", vec![config_disabled]);
-        hub.register_provider("quota", vec![KeyConfig::from("fixture-quota")]);
+        hub.register_provider("quota", vec![quota]);
+        hub.register_provider("unknown", vec![unknown]);
         hub.update_models("paid", "fixture-paid", vec!["model-a".into()]);
         hub.update_models("config", "fixture-config", vec!["model-a".into()]);
         hub.update_models("quota", "fixture-quota", vec!["model-a".into()]);
+        hub.update_models("unknown", "fixture-unknown", vec!["model-a".into()]);
         hub.report_failure("paid", "fixture-paid", 401);
         hub.report_failure("config", "fixture-config", 401);
+        hub.report_failure("unknown", "fixture-unknown", 401);
         hub.report_quota_exhausted("quota", "fixture-quota", 429, Some(90));
+        // Check the negative fixtures really exercise distinct exclusion gates.
+        let states = hub.health_snapshot();
+        for (provider, tier, status, reason, held) in [
+            ("paid", KeyTier::Paid, KeyStatus::Disabled, "auth_failed", false),
+            ("config", KeyTier::Free, KeyStatus::Disabled, "auth_failed", true),
+            ("unknown", KeyTier::Unknown, KeyStatus::Disabled, "auth_failed", false),
+            ("quota", KeyTier::Free, KeyStatus::RateLimited, "quota_exhausted", false),
+        ] {
+            let key = &states.iter().find(|(name, _)| name == provider).unwrap().1[0];
+            assert_eq!(key.tier, tier);
+            assert_eq!(key.status, status);
+            assert_eq!(key.availability_reason.as_deref(), Some(reason));
+            assert_eq!(key.admission_disabled(), held);
+        }
         assert!(hub.auth_disabled_free_model_providers("model-a").is_empty());
 
         // A generic disabled state without typed auth ownership is not evidence.
-        hub.register_provider("untyped", vec![KeyConfig::from("fixture-untyped")]);
+        let untyped: KeyConfig = serde_yaml::from_str("value: fixture-untyped\ntier: free").unwrap();
+        hub.register_provider("untyped", vec![untyped]);
         hub.update_models("untyped", "fixture-untyped", vec!["model-a".into()]);
         let pool = hub.pools.get("untyped").unwrap();
         {
