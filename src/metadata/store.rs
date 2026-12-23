@@ -652,6 +652,36 @@ mod reader_isolation_tests {
     use super::*;
 
     #[test]
+    fn strict_pricing_read_does_not_treat_lock_contention_as_no_price() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelMetaStore::open(dir.path().join("meta.db")).unwrap();
+        {
+            let db = store.db.lock();
+            db.execute_batch("INSERT INTO model_meta
+                (provider,model_id,pricing_prompt,pricing_completion,first_seen_at,last_updated_at)
+                VALUES ('p','prompt-paid',0.01,0,1,1),('p','completion-paid',NULL,0.02,1,1),
+                       ('p','free',0,0,1,1),('p','unknown-price',NULL,NULL,1,1);").unwrap();
+        }
+        assert!(store.model_has_positive_price("p", "prompt-paid").unwrap());
+        assert!(store.model_has_positive_price("p", "completion-paid").unwrap());
+        assert!(!store.model_has_positive_price("p", "free").unwrap());
+        assert!(!store.model_has_positive_price("p", "unknown-price").unwrap());
+        assert!(!store.model_has_positive_price("p", "missing").unwrap());
+
+        let held = store.pricing_read_lock().unwrap();
+        assert!(store.try_get_model("p", "prompt-paid").unwrap().is_none());
+        assert!(store.model_has_positive_price("p", "prompt-paid").is_err());
+        assert!(store.model_has_positive_price("p", "free").is_err());
+        drop(held);
+
+        // The lock release restores strict pricing evidence, not the model's
+        // admission state. Legacy metadata callers retain their old contract.
+        assert!(store.try_get_model("p", "prompt-paid").unwrap().is_some());
+        assert!(store.model_has_positive_price("p", "prompt-paid").unwrap());
+        assert!(!store.model_has_positive_price("p", "free").unwrap());
+    }
+
+    #[test]
     fn report_and_pricing_reads_do_not_hold_telemetry_writer() {
         let dir = tempfile::tempdir().unwrap();
         let store = ModelMetaStore::open(dir.path().join("meta.db")).unwrap();

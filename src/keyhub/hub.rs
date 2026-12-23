@@ -1690,6 +1690,26 @@ impl KeyHub {
         models
     }
 
+    /// Knowledge-only diagnostic for an exact catalog model on a locally
+    /// auth-disabled free credential. This must never supply route candidates
+    /// or change effective/public model listings. Ignore operator/config holds,
+    /// untyped disabled reasons, paid keys, and wildcard-only inventory.
+    pub(crate) fn auth_disabled_free_model_providers(&self, model: &str) -> Vec<String> {
+        if model.is_empty() || model == "*" { return Vec::new(); }
+        let mut providers = Vec::new();
+        for entry in self.pools.iter() {
+            let keys = entry.value().keys.read();
+            if keys.iter().any(|key| key.tier == KeyTier::Free
+                && !key.admission_disabled() && key.status == KeyStatus::Disabled
+                && key.availability_reason.as_deref() == Some("auth_failed")
+                && key.models.iter().any(|known| known == model)) {
+                providers.push(entry.key().clone());
+            }
+        }
+        providers.sort();
+        providers
+    }
+
     /// Return models observed on configured free-tier keys, regardless of
     /// temporary rate-limit/cooldown state.
     ///
@@ -1729,6 +1749,60 @@ fn apply_operator_switches(pool: &KeyPool, ids: Option<&Vec<String>>) {
 #[cfg(test)]
 mod operator_switch_tests {
     use super::*;
+
+    #[test]
+    fn auth_disabled_catalog_knowledge_never_releases_keys_or_changes_public_inventory() {
+        let hub = KeyHub::new(RoutingConfig::default());
+        hub.register_provider("auth", vec![KeyConfig::from("fixture-auth")]);
+        hub.update_models("auth", "fixture-auth", vec!["model-a".into(), "*".into()]);
+        hub.report_failure("auth", "fixture-auth", 401);
+        let id = key_fingerprint("fixture-auth");
+        assert_eq!(hub.key_status("auth", "fixture-auth"), Some(KeyStatus::Disabled));
+        assert_eq!(hub.auth_disabled_free_model_providers("model-a"), vec!["auth".to_string()]);
+        assert!(hub.auth_disabled_free_model_providers("model-unknown").is_empty());
+        assert!(hub.auth_disabled_free_model_providers("*").is_empty());
+        assert!(!hub.known_free_models().contains(&("auth".into(), "model-a".into())));
+        assert!(hub.free_candidate_infos("auth", "model-a").is_empty());
+        assert!(hub.reserve_key_guard("auth", "fixture-auth").is_none());
+
+        hub.set_key_disabled("auth", &id, true).unwrap();
+        assert!(hub.auth_disabled_free_model_providers("model-a").is_empty());
+        hub.set_key_disabled("auth", &id, false).unwrap();
+        assert_eq!(hub.auth_disabled_free_model_providers("model-a"), vec!["auth".to_string()]);
+        // A manual restore changes real health independently of diagnostics.
+        hub.restore_key("auth", &id).unwrap();
+        assert!(hub.auth_disabled_free_model_providers("model-a").is_empty());
+        assert!(hub.known_free_models().contains(&("auth".into(), "model-a".into())));
+    }
+
+    #[test]
+    fn auth_disabled_diagnostic_excludes_paid_yaml_holds_and_non_auth_health() {
+        let hub = KeyHub::new(RoutingConfig::default());
+        let paid: KeyConfig = serde_yaml::from_str("value: fixture-paid\ntier: paid").unwrap();
+        let config_disabled: KeyConfig = serde_yaml::from_str("value: fixture-config\ndisabled: true").unwrap();
+        hub.register_provider("paid", vec![paid]);
+        hub.register_provider("config", vec![config_disabled]);
+        hub.register_provider("quota", vec![KeyConfig::from("fixture-quota")]);
+        hub.update_models("paid", "fixture-paid", vec!["model-a".into()]);
+        hub.update_models("config", "fixture-config", vec!["model-a".into()]);
+        hub.update_models("quota", "fixture-quota", vec!["model-a".into()]);
+        hub.report_failure("paid", "fixture-paid", 401);
+        hub.report_failure("config", "fixture-config", 401);
+        hub.report_quota_exhausted("quota", "fixture-quota", 429, Some(90));
+        assert!(hub.auth_disabled_free_model_providers("model-a").is_empty());
+
+        // A generic disabled state without typed auth ownership is not evidence.
+        hub.register_provider("untyped", vec![KeyConfig::from("fixture-untyped")]);
+        hub.update_models("untyped", "fixture-untyped", vec!["model-a".into()]);
+        let pool = hub.pools.get("untyped").unwrap();
+        {
+            let mut keys = pool.keys.write();
+            keys[0].status = KeyStatus::Disabled;
+            keys[0].availability_reason = None;
+        }
+        drop(pool);
+        assert!(hub.auth_disabled_free_model_providers("model-a").is_empty());
+    }
 
     #[test]
     fn late_unauthorized_response_is_preserved_beneath_disable_switch() {
