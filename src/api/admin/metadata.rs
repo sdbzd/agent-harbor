@@ -1,21 +1,51 @@
 use std::collections::{HashMap, HashSet};
 use axum::extract::{Query, State};
-use axum::response::Json;
+use axum::{http::StatusCode, response::Json};
 use serde_json::json;
 use crate::AppState;
 
+// A successful empty ledger and an unreadable/absent ledger are distinct.
+type MetadataResponse = (StatusCode, Json<serde_json::Value>);
+
+fn metadata_success(body: serde_json::Value) -> MetadataResponse {
+    (StatusCode::OK, Json(body))
+}
+
+fn metadata_unavailable(section: &'static str) -> MetadataResponse {
+    (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+        "error": "metadata store unavailable", "section": section,
+    })))
+}
+
+fn metadata_read_failure(section: &'static str, error: impl std::fmt::Display) -> MetadataResponse {
+    tracing::warn!(section, error = %error, "Metadata report section unavailable");
+    (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+        "error": "metadata read unavailable", "section": section,
+    })))
+}
+
 /// GET /admin/metadata — Summary stats about learned model metadata.
-pub async fn admin_metadata_stats(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let Some(ref meta) = state.model_meta else {
-        return Json(json!({ "enabled": false, "message": "Metadata DB not available" }));
+pub async fn admin_metadata_stats(State(state): State<AppState>) -> MetadataResponse {
+    metadata_stats_response(state.model_meta.as_ref())
+}
+
+fn metadata_stats_response(meta: Option<&crate::metadata::ModelMetaStore>) -> MetadataResponse {
+    let Some(meta) = meta else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+            "enabled": false, "message": "Metadata DB not available",
+            "error": "metadata store unavailable", "section": "stats",
+        })));
     };
 
     let stats = match meta.get_stats() {
         Ok(s) => s,
-        Err(e) => return Json(json!({ "enabled": true, "error": e.to_string() })),
+        Err(e) => return metadata_read_failure("stats", e),
     };
 
-    let error_summary = meta.get_error_summary(30).unwrap_or_default();
+    let error_summary = match meta.get_error_summary(30) {
+        Ok(rows) => rows,
+        Err(error) => return metadata_read_failure("error-summary", error),
+    };
     let mut error_categories: std::collections::BTreeMap<String, i64> =
         std::collections::BTreeMap::new();
     let mut error_total = 0i64;
@@ -35,7 +65,7 @@ pub async fn admin_metadata_stats(State(state): State<AppState>) -> Json<serde_j
         top_failing_models.push(json!({ "model": key, "errors": total }));
     }
 
-    Json(json!({
+    metadata_success(json!({
         "enabled": true,
         "total_models": stats.total_models,
         "with_context_window": stats.with_context_window,
@@ -51,9 +81,9 @@ pub async fn admin_metadata_stats(State(state): State<AppState>) -> Json<serde_j
 }
 
 /// GET /admin/metadata/models — List all learned model metadata.
-pub async fn admin_metadata_models(State(state): State<AppState>) -> Json<serde_json::Value> {
+pub async fn admin_metadata_models(State(state): State<AppState>) -> MetadataResponse {
     let Some(ref meta) = state.model_meta else {
-        return Json(json!({ "models": [], "total": 0 }));
+        return metadata_unavailable("models");
     };
 
     match meta.list_models(None) {
@@ -84,9 +114,9 @@ pub async fn admin_metadata_models(State(state): State<AppState>) -> Json<serde_
                     })
                 })
                 .collect();
-            Json(json!({ "models": models, "total": models.len() }))
+            metadata_success(json!({ "models": models, "total": models.len() }))
         }
-        Err(e) => Json(json!({ "error": e.to_string() })),
+        Err(e) => metadata_read_failure("models", e),
     }
 }
 
@@ -137,7 +167,8 @@ pub fn summarize_attempts_for_routing(
     attempts: &[crate::metadata::RequestAttemptRow],
 ) -> AttemptRoutingAnalysis {
     let mut category_counts: HashMap<String, usize> = HashMap::new();
-    let mut deployments: HashMap<String, AttemptDeploymentSummary> = HashMap::new();
+    let mut deployments: HashMap<(String, String, String), AttemptDeploymentSummary> = HashMap::new();
+    let mut latest_failures: HashMap<(String, String, String), (i64, i64)> = HashMap::new();
     let mut provider_model_errors: HashMap<(String, String, String), HashSet<String>> =
         HashMap::new();
     let mut successful_attempts = 0;
@@ -165,9 +196,10 @@ pub fn summarize_attempts_for_routing(
             "{}/{}/{}",
             attempt.provider, attempt.model_id, attempt.key_id
         );
+        let deployment_key = (attempt.provider.clone(), attempt.model_id.clone(), attempt.key_id.clone());
         let entry =
             deployments
-                .entry(deployment.clone())
+                .entry(deployment_key.clone())
                 .or_insert_with(|| AttemptDeploymentSummary {
                     deployment,
                     provider: attempt.provider.clone(),
@@ -181,8 +213,14 @@ pub fn summarize_attempts_for_routing(
         entry.attempts += 1;
         if !attempt.success {
             entry.failures += 1;
-            entry.last_error_category = attempt.error_category.clone();
-            entry.last_http_status = attempt.http_status;
+            // Match SQL newest-first ordering (created_at DESC, id DESC).
+            // Keep the newest failure even if callers supply a different order.
+            let order = (attempt.created_at, attempt.id);
+            if latest_failures.get(&deployment_key).is_none_or(|last| order > *last) {
+                latest_failures.insert(deployment_key, order);
+                entry.last_error_category = attempt.error_category.clone();
+                entry.last_http_status = attempt.http_status;
+            }
         }
     }
 
@@ -201,6 +239,9 @@ pub fn summarize_attempts_for_routing(
             .cmp(&a.failures)
             .then(b.attempts.cmp(&a.attempts))
             .then(a.deployment.cmp(&b.deployment))
+            .then(a.provider.cmp(&b.provider))
+            .then(a.model_id.cmp(&b.model_id))
+            .then(a.key_id.cmp(&b.key_id))
     });
     hot_deployments.truncate(10);
 
@@ -217,14 +258,14 @@ pub fn summarize_attempts_for_routing(
     });
     for ((provider, model_id, _category), key_ids) in saturated.into_iter().take(5) {
         recommendations.push(format!(
-            "{provider}/{model_id} has {} independent account keys rate-limited in the sample; switch provider/model family first, then add more independent accounts if this model must stay primary",
+            "{provider}/{model_id} has {} distinct key IDs with rate_limited failures in the sample; account/quota-pool independence is unknown. Check the current limit scope and available routes before changing routing",
             key_ids.len()
         ));
     }
     for deployment in &hot_deployments {
         match deployment.last_error_category.as_deref() {
             Some("rate_limited") => recommendations.push(format!(
-                "{} should stay in cooldown/probing until a successful half-open request proves recovery",
+                "{} had a rate_limited failure in the sample; check current cooldown, limit scope and newer results before changing routing",
                 deployment.deployment
             )),
             Some("upstream_error" | "malformed_stream" | "empty_response") => {
@@ -248,10 +289,11 @@ pub fn summarize_attempts_for_routing(
         }
     }
     if recommendations.is_empty() {
-        recommendations.push(
-            "No failing deployments in the sampled attempts; keep routing by quota headroom and latency"
-                .to_string(),
-        );
+        recommendations.push(if attempts.is_empty() {
+            "No attempts observed in the sample; routing health is unknown".to_string()
+        } else {
+            "No failing deployments in the sampled attempts; this is not a current health guarantee".to_string()
+        });
     }
 
     AttemptRoutingAnalysis {
@@ -301,23 +343,29 @@ pub fn build_attempt_analysis_prompt(
     lines.join("\n")
 }
 
+fn read_attempts(
+    meta: Option<&crate::metadata::ModelMetaStore>,
+    limit: i64,
+    section: &'static str,
+) -> Result<Vec<crate::metadata::RequestAttemptRow>, MetadataResponse> {
+    meta.ok_or_else(|| metadata_unavailable(section))?
+        .get_recent_attempts(limit)
+        .map_err(|error| metadata_read_failure(section, error))
+}
+
 /// GET /admin/metadata/attempts - Recent structured routing attempts.
 pub async fn admin_metadata_attempts(
     State(state): State<AppState>,
     Query(query): Query<AttemptsQuery>,
-) -> Json<serde_json::Value> {
-    let Some(ref meta) = state.model_meta else {
-        return Json(json!({ "attempts": [], "total": 0 }));
-    };
-
+) -> MetadataResponse {
     let limit = query.limit.unwrap_or(100).clamp(1, 1000);
-    match meta.get_recent_attempts(limit) {
-        Ok(attempts) => Json(json!({
+    match read_attempts(state.model_meta.as_ref(), limit, "attempts") {
+        Ok(attempts) => metadata_success(json!({
             "attempts": attempts,
             "total": attempts.len(),
             "limit": limit,
         })),
-        Err(e) => Json(json!({ "error": e.to_string(), "attempts": [], "total": 0 })),
+        Err(response) => response,
     }
 }
 
@@ -326,14 +374,14 @@ pub async fn admin_metadata_attempts(
 pub async fn admin_metadata_request_traces(
     State(state): State<AppState>,
     Query(query): Query<AttemptsQuery>,
-) -> Json<serde_json::Value> {
+) -> MetadataResponse {
     let Some(ref meta) = state.model_meta else {
-        return Json(serde_json::json!({ "traces": [], "total": 0 }));
+        return metadata_unavailable("request-traces");
     };
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     match meta.get_recent_request_traces(limit) {
-        Ok(traces) => Json(serde_json::json!({ "traces": traces, "total": traces.len() })),
-        Err(e) => Json(serde_json::json!({ "error": e.to_string(), "traces": [], "total": 0 })),
+        Ok(traces) => metadata_success(serde_json::json!({ "traces": traces, "total": traces.len() })),
+        Err(e) => metadata_read_failure("request-traces", e),
     }
 }
 
@@ -361,33 +409,16 @@ pub async fn admin_metadata_observed_request_trace(
 pub async fn admin_metadata_attempts_analyze(
     State(state): State<AppState>,
     Query(query): Query<AttemptAnalysisQuery>,
-) -> Json<serde_json::Value> {
-    let Some(ref meta) = state.model_meta else {
-        return Json(json!({
-            "analysis": summarize_attempts_for_routing(&[]),
-            "attempts": [],
-            "total": 0,
-            "model_analysis": null,
-        }));
-    };
-
+) -> MetadataResponse {
     let limit = query.limit.unwrap_or(100).clamp(1, 200);
-    let attempts = match meta.get_recent_attempts(limit) {
+    let attempts = match read_attempts(state.model_meta.as_ref(), limit, "attempts-analyze") {
         Ok(attempts) => attempts,
-        Err(error) => {
-            return Json(json!({
-                "error": error.to_string(),
-                "analysis": summarize_attempts_for_routing(&[]),
-                "attempts": [],
-                "total": 0,
-                "model_analysis": null,
-            }));
-        }
+        Err(response) => return response,
     };
     let analysis = summarize_attempts_for_routing(&attempts);
 
     if !query.use_model {
-        return Json(json!({
+        return metadata_success(json!({
             "analysis": analysis,
             "attempts": attempts,
             "total": attempts.len(),
@@ -424,7 +455,7 @@ pub async fn admin_metadata_attempts_analyze(
     };
 
     match state.router.chat(&request).await {
-        Ok(response) => Json(json!({
+        Ok(response) => metadata_success(json!({
             "analysis": analysis,
             "attempts": attempts,
             "total": attempts.len(),
@@ -435,7 +466,7 @@ pub async fn admin_metadata_attempts_analyze(
             "model": model,
             "model_call_costs_quota": true,
         })),
-        Err(error) => Json(json!({
+        Err(error) => metadata_success(json!({
             "analysis": analysis,
             "attempts": attempts,
             "total": attempts.len(),
@@ -449,26 +480,26 @@ pub async fn admin_metadata_attempts_analyze(
 }
 
 /// GET /admin/metadata/deployments - Provider/model/key health learned from attempts.
-pub async fn admin_metadata_deployments(State(state): State<AppState>) -> Json<serde_json::Value> {
+pub async fn admin_metadata_deployments(State(state): State<AppState>) -> MetadataResponse {
     let Some(ref meta) = state.model_meta else {
-        return Json(json!({ "deployments": [], "total": 0 }));
+        return metadata_unavailable("deployments");
     };
 
     match meta.get_deployment_states() {
-        Ok(deployments) => Json(json!({
+        Ok(deployments) => metadata_success(json!({
             "deployments": deployments,
             "total": deployments.len(),
         })),
-        Err(e) => Json(json!({ "error": e.to_string(), "deployments": [], "total": 0 })),
+        Err(e) => metadata_read_failure("deployments", e),
     }
 }
 
 pub async fn admin_metadata_usage(
     State(state): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
-) -> Json<serde_json::Value> {
+) -> MetadataResponse {
     let Some(ref meta) = state.model_meta else {
-        return Json(json!({ "usage": [], "total": 0 }));
+        return metadata_unavailable("usage");
     };
 
     let days = query
@@ -521,7 +552,7 @@ pub async fn admin_metadata_usage(
                 })
                 .collect();
             let lifetime = meta.get_usage_lifetime().ok();
-            Json(json!({
+            metadata_success(json!({
                 "usage": usage,
                 "total": usage.len(),
                 "lifetime": lifetime,
@@ -546,7 +577,7 @@ pub async fn admin_metadata_usage(
                 }
             }))
         }
-        Err(e) => Json(json!({ "error": e.to_string() })),
+        Err(e) => metadata_read_failure("usage", e),
     }
 }
 
@@ -555,14 +586,10 @@ pub async fn admin_metadata_usage(
 pub async fn admin_metadata_usage_daily(
     State(state): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
-) -> Json<serde_json::Value> {
+) -> MetadataResponse {
     let by_model = query.get("by_model").is_some_and(|value| value == "true");
     let Some(ref meta) = state.model_meta else {
-        return if by_model {
-            Json(json!({ "error": "metadata store unavailable" }))
-        } else {
-            Json(json!({ "days": [], "total": 0 }))
-        };
+        return metadata_unavailable("usage-daily");
     };
 
     let days = query
@@ -573,27 +600,24 @@ pub async fn admin_metadata_usage_daily(
 
     if by_model {
         return match meta.get_usage_daily_with_models(days) {
-            Ok((daily, models)) => Json(json!({
+            Ok((daily, models)) => metadata_success(json!({
                 "total": daily.len(),
                 "days": daily,
                 "models": models,
                 "window_days": days,
                 "date_basis": "gateway_local",
             })),
-            Err(e) => {
-                tracing::warn!(error = %e, "Could not read daily model usage ledger");
-                Json(json!({ "error": "daily model usage unavailable" }))
-            }
+            Err(e) => metadata_read_failure("usage-daily-models", e),
         };
     }
 
     match meta.get_usage_daily_summary(days) {
-        Ok(rows) => Json(json!({
+        Ok(rows) => metadata_success(json!({
             "days": rows,
             "total": rows.len(),
             "window_days": days,
         })),
-        Err(e) => Json(json!({ "error": e.to_string() })),
+        Err(e) => metadata_read_failure("usage-daily", e),
     }
 }
 
@@ -601,9 +625,9 @@ pub async fn admin_metadata_usage_daily(
 pub async fn admin_metadata_usage_hourly(
     State(state): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
-) -> Json<serde_json::Value> {
+) -> MetadataResponse {
     let Some(ref meta) = state.model_meta else {
-        return Json(json!({ "hours": [], "total": 0 }));
+        return metadata_unavailable("usage-hourly");
     };
 
     let hours = query
@@ -613,12 +637,12 @@ pub async fn admin_metadata_usage_hourly(
         .clamp(1, 24 * 366);
 
     match meta.get_usage_hourly_summary(hours) {
-        Ok(rows) => Json(json!({
+        Ok(rows) => metadata_success(json!({
             "hours": rows,
             "total": rows.len(),
             "window_hours": hours,
         })),
-        Err(e) => Json(json!({ "error": e.to_string() })),
+        Err(e) => metadata_read_failure("usage-hourly", e),
     }
 }
 
@@ -639,9 +663,9 @@ pub async fn admin_metadata_usage_lifetime(
 pub async fn admin_metadata_tasks(
     State(state): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
-) -> Json<serde_json::Value> {
+) -> MetadataResponse {
     let Some(ref meta) = state.model_meta else {
-        return Json(json!({ "tasks": [], "total": 0 }));
+        return metadata_unavailable("tasks");
     };
 
     let days = query
@@ -680,20 +704,20 @@ pub async fn admin_metadata_tasks(
                     })
                 })
                 .collect();
-            Json(json!({
+            metadata_success(json!({
                 "tasks": tasks,
                 "total": tasks.len(),
                 "window_days": days,
             }))
         }
-        Err(e) => Json(json!({ "error": e.to_string() })),
+        Err(e) => metadata_read_failure("tasks", e),
     }
 }
 
 /// GET /admin/metadata/capabilities — Learned model capability observations.
-pub async fn admin_metadata_capabilities(State(state): State<AppState>) -> Json<serde_json::Value> {
+pub async fn admin_metadata_capabilities(State(state): State<AppState>) -> MetadataResponse {
     let Some(ref meta) = state.model_meta else {
-        return Json(json!({ "capabilities": [], "total": 0 }));
+        return metadata_unavailable("capabilities");
     };
 
     match meta.get_capability_observation_summary() {
@@ -711,9 +735,9 @@ pub async fn admin_metadata_capabilities(State(state): State<AppState>) -> Json<
                     })
                 })
                 .collect();
-            Json(json!({ "capabilities": capabilities, "total": capabilities.len() }))
+            metadata_success(json!({ "capabilities": capabilities, "total": capabilities.len() }))
         }
-        Err(e) => Json(json!({ "error": e.to_string() })),
+        Err(e) => metadata_read_failure("capabilities", e),
     }
 }
 
@@ -796,9 +820,9 @@ pub async fn admin_adaptive_routing_routes(
 }
 
 /// GET /admin/metadata/errors — Error summary across all models (last 30 days).
-pub async fn admin_metadata_errors(State(state): State<AppState>) -> Json<serde_json::Value> {
+pub async fn admin_metadata_errors(State(state): State<AppState>) -> MetadataResponse {
     let Some(ref meta) = state.model_meta else {
-        return Json(json!({ "errors": [], "total": 0 }));
+        return metadata_unavailable("errors");
     };
 
     match meta.get_error_summary(30) {
@@ -814,16 +838,16 @@ pub async fn admin_metadata_errors(State(state): State<AppState>) -> Json<serde_
                     })
                 })
                 .collect();
-            Json(json!({ "errors": errors, "total": errors.len() }))
+            metadata_success(json!({ "errors": errors, "total": errors.len() }))
         }
-        Err(e) => Json(json!({ "error": e.to_string() })),
+        Err(e) => metadata_read_failure("errors", e),
     }
 }
 
 /// GET /admin/metadata/sync — Sync status from public sources.
-pub async fn admin_metadata_sync_status(State(state): State<AppState>) -> Json<serde_json::Value> {
+pub async fn admin_metadata_sync_status(State(state): State<AppState>) -> MetadataResponse {
     let Some(ref meta) = state.model_meta else {
-        return Json(json!({ "sources": [], "total": 0 }));
+        return metadata_unavailable("sync-status");
     };
 
     match meta.get_sync_status() {
@@ -840,8 +864,129 @@ pub async fn admin_metadata_sync_status(State(state): State<AppState>) -> Json<s
                     })
                 })
                 .collect();
-            Json(json!({ "sources": sources, "total": sources.len() }))
+            metadata_success(json!({ "sources": sources, "total": sources.len() }))
         }
-        Err(e) => Json(json!({ "error": e.to_string() })),
+        Err(e) => metadata_read_failure("sync-status", e),
+    }
+}
+
+#[cfg(test)]
+mod metadata_reporting_tests {
+    use super::*;
+    use crate::metadata::{ModelMetaStore, RequestAttemptRow};
+
+    #[test]
+    fn absent_or_failed_metadata_is_not_a_successful_empty_report() {
+        for section in ["models", "request-traces", "deployments", "usage",
+            "usage-daily", "usage-hourly", "tasks", "capabilities", "errors", "sync-status"] {
+            let (status, Json(body)) = metadata_unavailable(section);
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body, json!({"error":"metadata store unavailable","section":section}));
+        }
+
+        let (status, Json(body)) = metadata_stats_response(None);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["enabled"], false);
+        assert!(body["error"].is_string());
+        assert!(body.get("error_total").is_none());
+
+        for section in ["attempts", "attempts-analyze"] {
+            let (status, Json(body)) = read_attempts(None, 100, section).unwrap_err();
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body, json!({"error":"metadata store unavailable","section":section}));
+
+            let store = ModelMetaStore::open(":memory:").unwrap();
+            assert!(read_attempts(Some(&store), 100, section).unwrap().is_empty());
+            store.inner_db().lock().execute_batch("DROP TABLE request_attempts").unwrap();
+            assert!(store.get_recent_attempts(100).is_err());
+            let (status, Json(body)) = read_attempts(Some(&store), 100, section).unwrap_err();
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body, json!({"error":"metadata read unavailable","section":section}));
+        }
+    }
+
+    #[test]
+    fn metadata_stats_does_not_fabricate_zero_on_sql_failure() {
+        let store = ModelMetaStore::open(":memory:").unwrap();
+        let (status, Json(body)) = metadata_stats_response(Some(&store));
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["enabled"], true);
+        assert_eq!(body["error_total"], 0);
+        assert_eq!(body["error_categories"], json!({}));
+        assert_eq!(body["top_failing_models"], json!([]));
+        assert_eq!(body["usage_records"], 0);
+        assert_eq!(body["total_models"], 0);
+        assert!(body.get("error").is_none());
+
+        store.inner_db().lock().execute_batch("DROP TABLE model_errors").unwrap();
+        // Previously get_error_summary(...).unwrap_or_default() silently hid
+        // this failure behind zero errors and a successful report.
+        assert!(store.get_stats().is_ok());
+        assert!(store.get_error_summary(30).is_err());
+        let (status, Json(body)) = metadata_stats_response(Some(&store));
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body, json!({"error":"metadata read unavailable","section":"error-summary"}));
+
+        for table in ["model_meta", "sync_state", "model_usage", "rate_limit_learned"] {
+            let store = ModelMetaStore::open(":memory:").unwrap();
+            store.inner_db().lock().execute_batch(&format!("DROP TABLE {table}")).unwrap();
+            assert!(store.get_stats().is_err());
+            let (status, Json(body)) = metadata_stats_response(Some(&store));
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body, json!({"error":"metadata read unavailable","section":"stats"}));
+        }
+    }
+
+    fn attempt(id: i64, at: i64, provider: &str, model: &str, key: &str,
+               category: Option<&str>, status: Option<i64>) -> RequestAttemptRow {
+        RequestAttemptRow {
+            id, created_at: at, request_id: format!("synthetic-{id}"), attempt_index: 1,
+            provider: provider.into(), model_id: model.into(), key_id: key.into(),
+            success: category.is_none(), error_category: category.map(String::from),
+            http_status: status, error_message: None, cooldown_seconds: None, fallback: false,
+        }
+    }
+
+    #[test]
+    fn attempt_report_uses_latest_failure_and_does_not_infer_account_or_cooldown() {
+        let rows = [
+            attempt(4, 20, "p", "m", "k1", None, Some(200)),
+            attempt(3, 10, "p", "m", "k1", Some("rate_limited"), Some(429)),
+            attempt(2, 10, "p", "m", "k1", Some("upstream_error"), Some(502)),
+            attempt(1, 9, "p", "m", "k2", Some("rate_limited"), Some(429)),
+        ];
+        for sample in [rows.to_vec(), rows.iter().rev().cloned().collect()] {
+            let result = summarize_attempts_for_routing(&sample);
+            assert_eq!((result.total_attempts, result.successful_attempts, result.failed_attempts), (4,1,3));
+            let k1 = result.hot_deployments.iter().find(|d| d.key_id == "k1").unwrap();
+            assert_eq!((k1.attempts,k1.failures,k1.last_error_category.as_deref(),k1.last_http_status),
+                       (3,2,Some("rate_limited"),Some(429)));
+            let advice = result.recommendations.join("\n");
+            assert!(advice.contains("2 distinct key IDs"));
+            assert!(advice.contains("account/quota-pool independence is unknown"));
+            assert!(advice.contains("check current cooldown, limit scope and newer results"));
+            assert!(!advice.contains("independent account keys"));
+            assert!(!advice.contains("should stay in cooldown"));
+        }
+
+        let empty = summarize_attempts_for_routing(&[]);
+        assert_eq!(empty.total_attempts, 0);
+        assert!(empty.hot_deployments.is_empty());
+        assert!(empty.recommendations.join(" ").contains("health is unknown"));
+        let healthy = summarize_attempts_for_routing(&rows[..1]);
+        assert_eq!(healthy.successful_attempts, 1);
+        assert!(healthy.recommendations.join(" ").contains("not a current health guarantee"));
+    }
+
+    #[test]
+    fn attempt_deployment_grouping_does_not_collide_on_slashes() {
+        let result = summarize_attempts_for_routing(&[
+            attempt(2, 10, "provider/a", "b", "k", Some("rate_limited"), Some(429)),
+            attempt(1, 9, "provider", "a/b", "k", Some("upstream_error"), Some(502)),
+        ]);
+        assert_eq!(result.hot_deployments.len(), 2);
+        assert!(result.hot_deployments.iter().all(|d| d.attempts == 1 && d.failures == 1));
+        assert!(result.hot_deployments.iter().any(|d| d.provider == "provider/a" && d.model_id == "b" && d.last_http_status == Some(429)));
+        assert!(result.hot_deployments.iter().any(|d| d.provider == "provider" && d.model_id == "a/b" && d.last_http_status == Some(502)));
     }
 }
