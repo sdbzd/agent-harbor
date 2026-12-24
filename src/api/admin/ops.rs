@@ -747,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn attempt_analysis_detects_account_pool_saturation_for_provider_model() {
+    fn attempt_analysis_groups_distinct_rate_limited_key_ids_by_provider_model() {
         let attempts = vec![
             attempt_row(
                 "req-1",
@@ -777,14 +777,31 @@ mod tests {
                 "rate_limited",
             ),
             attempt_row("req-4", 1, "opencode", "model-a", "key-d", true, "success"),
+            // A repeated failure on the same key is another attempt, not
+            // evidence for another key or a distinct billing/quota account.
+            attempt_row("req-5", 2, "openrouter", "model-a", "key-a", false, "rate_limited"),
         ];
 
         let analysis = summarize_attempts_for_routing(&attempts);
 
-        assert!(analysis.recommendations.iter().any(|item| {
-            item.contains("openrouter/model-a")
-                && item.contains("3 independent account")
-                && item.contains("switch provider")
+        assert_eq!(analysis.total_attempts, 5);
+        assert_eq!(analysis.successful_attempts, 1);
+        assert_eq!(analysis.failed_attempts, 4);
+        assert_eq!(analysis.top_error_categories[0].category, "rate_limited");
+        assert_eq!(analysis.top_error_categories[0].count, 4);
+        let multi_key_findings: Vec<_> = analysis.recommendations.iter()
+            .filter(|item| item.contains("distinct key IDs"))
+            .collect();
+        assert_eq!(multi_key_findings.len(), 1);
+        let finding = multi_key_findings[0];
+        assert!(finding.contains("openrouter/model-a"));
+        assert!(finding.contains("3 distinct key IDs"));
+        assert!(finding.contains("account/quota-pool independence is unknown"));
+        assert!(finding.contains("Check the current limit scope and available routes"));
+        assert!(!analysis.recommendations.iter().any(|item| {
+            item.contains("independent account keys")
+                || item.contains("switch provider")
+                || item.contains("should stay in cooldown")
         }));
     }
 
