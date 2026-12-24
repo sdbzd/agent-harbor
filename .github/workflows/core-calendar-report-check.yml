@@ -1,4 +1,4 @@
-name: Windows reporting failure regression
+name: Windows reporting errors full regression
 on:
   push:
     branches: ['test/core-calendar-report-20261224']
@@ -12,37 +12,59 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Bind exact reporting-only source
+      - name: Bind exact Test.7 reporting-only source and version
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $clean = '90a5b56c3b58c2cf44d0906a33941b316ff92a75'
-          $parent = 'ff37cdf2101e3e5162a86c219eb532e472114a13'
+          $clean = '9d7057427c357ded316967fb0301fd82123cac16'
+          $tree = '7ddfc6d5f990a3854cc38d950ce1fa7621ee8f16'
           $base = '2e85b75f23fd24d198980dc56307309061c64e02'
           $head = (git rev-parse HEAD).Trim()
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
-          if ($head -cne $env:GITHUB_SHA -or $parents.Count -ne 3 -or $parents[1] -cne '92bddb7fd45b8cc3593ae387d23c5f5cd768320a' -or $parents[2] -cne $clean) { throw 'Wrapper lineage mismatch' }
-          if ((git rev-parse "$clean^").Trim() -cne $parent -or (git rev-parse "$parent^").Trim() -cne $base -or (git rev-parse "$clean^{tree}").Trim() -cne '1466a2ad9a051d20084fb7715ae591922283715e') { throw 'Source provenance mismatch' }
+          if ($head -cne $env:GITHUB_SHA -or $parents.Count -ne 3 -or $parents[1] -cne '434c071287d983b2912809cb1f7021005ee10a5f' -or $parents[2] -cne $clean) { throw 'Wrapper lineage mismatch' }
+          if ((git rev-parse "$clean^").Trim() -cne '90a5b56c3b58c2cf44d0906a33941b316ff92a75' -or (git rev-parse "$clean^{tree}").Trim() -cne $tree) { throw 'Source provenance mismatch' }
           $only = @(git diff --name-only $clean $head)
           if ($only.Count -ne 1 -or $only[0] -cne '.github/workflows/core-calendar-report-check.yml') { throw 'Unexpected wrapper scope' }
-          $expected = @('src/api/admin/usage.rs','src/api/admin/metadata.rs','src/metadata/sync_attempts.rs')
-          $changes = @(git diff --name-only $base $clean)
-          if ($changes.Count -ne $expected.Count -or @(Compare-Object ($expected | Sort-Object) ($changes | Sort-Object) -CaseSensitive).Count -ne 0) { throw 'Unexpected report source scope' }
-          if ((git rev-parse "$clean`:src/api/admin/usage.rs").Trim() -cne 'c2a2eae548062fb96b05760f0689730b41d3dddf') { throw 'Source blob mismatch: src/api/admin/usage.rs' }
-          if ((git rev-parse "$clean`:src/api/admin/metadata.rs").Trim() -cne '4596ef1e32840341fea073e30d101a3a91ce0a76') { throw 'Source blob mismatch: src/api/admin/metadata.rs' }
-          if ((git rev-parse "$clean`:src/metadata/sync_attempts.rs").Trim() -cne '4eb71e7188c6a68dae59b3b4163107c0b79de4d5') { throw 'Source blob mismatch: src/metadata/sync_attempts.rs' }
+          $expected = @{
+            'src/api/admin/metadata.rs' = '4596ef1e32840341fea073e30d101a3a91ce0a76'
+            'src/metadata/sync_attempts.rs' = '4eb71e7188c6a68dae59b3b4163107c0b79de4d5'
+            'Cargo.toml' = '64c67d8612b432907c3deb24559dd2fd5d45a0bf'
+            'Cargo.lock' = '9348ecc8f39648495f23b837f351f6c76264c333'
+            'scripts/pack_test_windows.py' = '9e236695b909a22a0a717dbadafbff12b89d5023'
+            'src/api/admin/usage.rs' = 'c2a2eae548062fb96b05760f0689730b41d3dddf'
+          }
+          $paths = @(git diff --name-only $base $clean)
+          if ($paths.Count -ne $expected.Count -or @(Compare-Object $paths @($expected.Keys) -CaseSensitive).Count -ne 0) { throw 'Unexpected source scope' }
+          foreach ($item in $expected.GetEnumerator()) {
+            if ((git rev-parse "$clean`:$($item.Key)").Trim() -cne $item.Value) { throw "Exact file mismatch: $($item.Key)" }
+          }
           git checkout --detach $clean
           if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $clean -or @(git status --porcelain=v1 --untracked-files=no).Count -ne 0) { throw 'Exact clean checkout failed' }
+          "HARBOR_CORE_TEST0337_SOURCE=$clean" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "HARBOR_CORE_TEST0337_TREE=$tree" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "HARBOR_BUILD_ID=$clean" | Add-Content -LiteralPath $env:GITHUB_ENV
       - uses: dtolnay/rust-toolchain@stable
-      - name: Targeted report errors and calendar regression
+      - name: Full Windows locked test suite
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $log = Join-Path $env:RUNNER_TEMP 'harbor-report-error.log'
-          foreach ($filter in @('usage_report_tests','metadata_reporting_tests','dashboard_calendar_summary_dense_and_model_days_share_exact_bounds')) {
-            cargo test --locked --lib $filter 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $log -Append
-            if ($LASTEXITCODE -ne 0) { throw "Reporting test filter failed: $filter" }
-          }
+          cargo test --locked --all-targets 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/calendar-full.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Full Windows suite failed' }
+          $log = Get-Content "$env:RUNNER_TEMP/calendar-full.log" -Raw
           foreach ($test in @('api::admin::usage::usage_report_tests::usage_report_preserves_healthy_shape_and_real_empty_day','api::admin::usage::usage_report_tests::usage_report_fails_closed_on_daily_or_model_sql_error','api::admin::usage::usage_report_tests::usage_report_does_not_mask_other_declared_section_errors','api::admin::metadata::metadata_reporting_tests::absent_or_failed_metadata_is_not_a_successful_empty_report','api::admin::metadata::metadata_reporting_tests::metadata_stats_does_not_fabricate_zero_on_sql_failure','api::admin::metadata::metadata_reporting_tests::attempt_report_uses_latest_failure_and_does_not_infer_account_or_cooldown','api::admin::metadata::metadata_reporting_tests::attempt_deployment_grouping_does_not_collide_on_slashes','metadata::usage::tests::dashboard_calendar_summary_dense_and_model_days_share_exact_bounds')) {
-            if (@(Get-Content -LiteralPath $log | Where-Object { $_ -cmatch ('^test ' + [regex]::Escape($test) + ' \.\.\. ok$') }).Count -ne 1) { throw "Missing exact regression: $test" }
+            if (@(Get-Content "$env:RUNNER_TEMP/calendar-full.log" | Where-Object { $_ -cmatch ('^test ' + [regex]::Escape($test) + ' \.\.\. ok$') }).Count -ne 1) { throw "Missing exact regression: $test" }
           }
+          if ($log -notmatch 'test result: ok\.') { throw 'No test summary' }
+      - name: Build and stage exact portable Windows Test.7
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked --release --bin free-agent-gateway
+          if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
+          python scripts/pack_test_windows.py target/release/free-agent-gateway.exe "$env:RUNNER_TEMP/harbor-core-test033-7"
+          if ($LASTEXITCODE -ne 0) { throw 'Exact allowlisted package failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harbor-core-v0.3.3-test.7-windows-x64-staging
+          path: "${{ runner.temp }}/harbor-core-test033-7/"
+          if-no-files-found: error
