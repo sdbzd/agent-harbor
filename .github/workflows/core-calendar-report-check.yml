@@ -16,13 +16,13 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $clean = '9d7057427c357ded316967fb0301fd82123cac16'
-          $tree = '7ddfc6d5f990a3854cc38d950ce1fa7621ee8f16'
+          $clean = '0791de4d11707e296b7fcc23d01267e9ae6d1a50'
+          $tree = 'a52dd62a540a6aec200605e0543e237d71cf3f15'
           $base = '2e85b75f23fd24d198980dc56307309061c64e02'
           $head = (git rev-parse HEAD).Trim()
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
-          if ($head -cne $env:GITHUB_SHA -or $parents.Count -ne 3 -or $parents[1] -cne '434c071287d983b2912809cb1f7021005ee10a5f' -or $parents[2] -cne $clean) { throw 'Wrapper lineage mismatch' }
-          if ((git rev-parse "$clean^").Trim() -cne '90a5b56c3b58c2cf44d0906a33941b316ff92a75' -or (git rev-parse "$clean^{tree}").Trim() -cne $tree) { throw 'Source provenance mismatch' }
+          if ($head -cne $env:GITHUB_SHA -or $parents.Count -ne 3 -or $parents[1] -cne '31493acdc627b151d610bcff3bed81fa698e258b' -or $parents[2] -cne $clean) { throw 'Wrapper lineage mismatch' }
+          if ((git rev-parse "$clean^").Trim() -cne '9d7057427c357ded316967fb0301fd82123cac16' -or (git rev-parse "$clean^{tree}").Trim() -cne $tree) { throw 'Source provenance mismatch' }
           $only = @(git diff --name-only $clean $head)
           if ($only.Count -ne 1 -or $only[0] -cne '.github/workflows/core-calendar-report-check.yml') { throw 'Unexpected wrapper scope' }
           $expected = @{
@@ -31,6 +31,7 @@ jobs:
             'Cargo.toml' = '64c67d8612b432907c3deb24559dd2fd5d45a0bf'
             'Cargo.lock' = '9348ecc8f39648495f23b837f351f6c76264c333'
             'scripts/pack_test_windows.py' = '9e236695b909a22a0a717dbadafbff12b89d5023'
+            'src/api/admin/ops.rs' = '3938cc1971e4fe85c9fe5fb287ce9c5559f4f6cb'
             'src/api/admin/usage.rs' = 'c2a2eae548062fb96b05760f0689730b41d3dddf'
           }
           $paths = @(git diff --name-only $base $clean)
@@ -51,7 +52,7 @@ jobs:
           cargo test --locked --all-targets 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/calendar-full.log"
           if ($LASTEXITCODE -ne 0) { throw 'Full Windows suite failed' }
           $log = Get-Content "$env:RUNNER_TEMP/calendar-full.log" -Raw
-          foreach ($test in @('api::admin::usage::usage_report_tests::usage_report_preserves_healthy_shape_and_real_empty_day','api::admin::usage::usage_report_tests::usage_report_fails_closed_on_daily_or_model_sql_error','api::admin::usage::usage_report_tests::usage_report_does_not_mask_other_declared_section_errors','api::admin::metadata::metadata_reporting_tests::absent_or_failed_metadata_is_not_a_successful_empty_report','api::admin::metadata::metadata_reporting_tests::metadata_stats_does_not_fabricate_zero_on_sql_failure','api::admin::metadata::metadata_reporting_tests::attempt_report_uses_latest_failure_and_does_not_infer_account_or_cooldown','api::admin::metadata::metadata_reporting_tests::attempt_deployment_grouping_does_not_collide_on_slashes','metadata::usage::tests::dashboard_calendar_summary_dense_and_model_days_share_exact_bounds')) {
+          foreach ($test in @('api::admin::ops::tests::attempt_analysis_groups_distinct_rate_limited_key_ids_by_provider_model','api::admin::usage::usage_report_tests::usage_report_preserves_healthy_shape_and_real_empty_day','api::admin::usage::usage_report_tests::usage_report_fails_closed_on_daily_or_model_sql_error','api::admin::usage::usage_report_tests::usage_report_does_not_mask_other_declared_section_errors','api::admin::metadata::metadata_reporting_tests::absent_or_failed_metadata_is_not_a_successful_empty_report','api::admin::metadata::metadata_reporting_tests::metadata_stats_does_not_fabricate_zero_on_sql_failure','api::admin::metadata::metadata_reporting_tests::attempt_report_uses_latest_failure_and_does_not_infer_account_or_cooldown','api::admin::metadata::metadata_reporting_tests::attempt_deployment_grouping_does_not_collide_on_slashes','metadata::usage::tests::dashboard_calendar_summary_dense_and_model_days_share_exact_bounds')) {
             if (@(Get-Content "$env:RUNNER_TEMP/calendar-full.log" | Where-Object { $_ -cmatch ('^test ' + [regex]::Escape($test) + ' \.\.\. ok$') }).Count -ne 1) { throw "Missing exact regression: $test" }
           }
           if ($log -notmatch 'test result: ok\.') { throw 'No test summary' }
