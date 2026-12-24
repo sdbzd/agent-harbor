@@ -23,6 +23,13 @@ fn usage_bucket_keys(at: chrono::DateTime<chrono::FixedOffset>) -> (i64, String,
     (at.timestamp(), date, hour)
 }
 
+/// Positive usage-report windows are calendar days, including the gateway's
+/// current local day. Do not subtract elapsed 24-hour durations across DST.
+fn usage_calendar_start(today: chrono::NaiveDate, days: u64) -> chrono::NaiveDate {
+    today.checked_sub_days(chrono::Days::new(days.saturating_sub(1)))
+        .unwrap_or(chrono::NaiveDate::MIN)
+}
+
 impl ModelMetaStore {
     // ─── Usage tracking ──────────────────────────────────────────────
 
@@ -311,8 +318,15 @@ impl ModelMetaStore {
 
     /// Get usage stats for the dashboard.
     ///
+    /// A positive `days` is N gateway-local calendar dates, including today;
     /// `days <= 0` returns all known history.
     pub fn get_usage_summary(&self, days: i64) -> GatewayResult<Vec<UsageSummaryRow>> {
+        self.get_usage_summary_on(days, chrono::Local::now().date_naive())
+    }
+
+    pub(crate) fn get_usage_summary_on(
+        &self, days: i64, today: chrono::NaiveDate,
+    ) -> GatewayResult<Vec<UsageSummaryRow>> {
         let db = self.report_read_lock();
         let sql = if days > 0 {
             "SELECT provider, model_id,
@@ -328,7 +342,7 @@ impl ModelMetaStore {
                     SUM(estimated_completion_tokens) as estimated_completion,
                     MAX(last_used_at) as last_used
              FROM model_usage
-             WHERE date >= ?1
+             WHERE date BETWEEN ?1 AND ?2
              GROUP BY provider, model_id
              ORDER BY total_requests DESC"
         } else {
@@ -370,12 +384,9 @@ impl ModelMetaStore {
 
         let mut result = Vec::new();
         if days > 0 {
-            let cutoff = chrono::Local::now()
-                .checked_sub_signed(chrono::Duration::days(days))
-                .unwrap_or_default()
-                .format("%Y-%m-%d")
-                .to_string();
-            let rows = stmt.query_map(params![cutoff], map_row)?;
+            let from = usage_calendar_start(today, days as u64).format("%Y-%m-%d").to_string();
+            let to = today.format("%Y-%m-%d").to_string();
+            let rows = stmt.query_map(params![from, to], map_row)?;
             for row in rows {
                 result.push(row?);
             }
@@ -389,14 +400,19 @@ impl ModelMetaStore {
         Ok(result)
     }
 
-    /// Get dense daily usage buckets for trend displays.
+    /// Get dense daily usage buckets for trend displays, including today's
+    /// gateway-local calendar date. The existing 1..366 clamp is unchanged.
     pub fn get_usage_daily_summary(&self, days: i64) -> GatewayResult<Vec<UsageDailyRow>> {
-        let days = days.clamp(1, 366);
-        let start_date = chrono::Local::now()
-            .checked_sub_signed(chrono::Duration::days(days - 1))
-            .unwrap_or_default()
-            .date_naive();
-        let cutoff = start_date.format("%Y-%m-%d").to_string();
+        self.get_usage_daily_summary_on(days, chrono::Local::now().date_naive())
+    }
+
+    pub(crate) fn get_usage_daily_summary_on(
+        &self, days: i64, today: chrono::NaiveDate,
+    ) -> GatewayResult<Vec<UsageDailyRow>> {
+        let days = days.clamp(1, 366) as u64;
+        let start_date = usage_calendar_start(today, days);
+        let from = start_date.format("%Y-%m-%d").to_string();
+        let to = today.format("%Y-%m-%d").to_string();
 
         let db = self.report_read_lock();
         let mut stmt = db.prepare_cached(
@@ -412,11 +428,11 @@ impl ModelMetaStore {
                     SUM(estimated_prompt_tokens) as estimated_prompt,
                     SUM(estimated_completion_tokens) as estimated_completion
              FROM model_usage
-             WHERE date >= ?1
+             WHERE date BETWEEN ?1 AND ?2
              GROUP BY date",
         )?;
 
-        let rows = stmt.query_map(params![cutoff], |row| {
+        let rows = stmt.query_map(params![from, to], |row| {
             let total_requests = row.get::<_, i64>(1)?;
             let token_reported_requests = row.get::<_, i64>(6)?;
             Ok(UsageDailyRow {
@@ -443,11 +459,13 @@ impl ModelMetaStore {
 
         let mut result = Vec::new();
         for offset in 0..days {
-            let date = start_date
-                .checked_add_signed(chrono::Duration::days(offset))
-                .unwrap_or(start_date)
-                .format("%Y-%m-%d")
-                .to_string();
+            let Some(day) = start_date.checked_add_days(chrono::Days::new(offset)) else {
+                break;
+            };
+            if day > today {
+                break;
+            }
+            let date = day.format("%Y-%m-%d").to_string();
             result.push(by_date.remove(&date).unwrap_or(UsageDailyRow {
                 date,
                 total_requests: 0,
@@ -481,9 +499,7 @@ impl ModelMetaStore {
         today: chrono::NaiveDate,
     ) -> GatewayResult<(Vec<UsageDailyRow>, Vec<UsageModelDailyRow>)> {
         let days = days.clamp(1, 366) as u64;
-        let start_date = today
-            .checked_sub_days(chrono::Days::new(days - 1))
-            .unwrap_or(chrono::NaiveDate::MIN);
+        let start_date = usage_calendar_start(today, days);
         let mut daily = std::collections::BTreeMap::new();
         for offset in 0..days {
             let Some(day) = start_date.checked_add_days(chrono::Days::new(offset)) else {
@@ -1016,6 +1032,67 @@ mod tests {
         let legacy = &models[3].usage;
         assert_eq!((legacy.total_prompt_tokens, legacy.reported_prompt_tokens,
             legacy.estimated_prompt_tokens), (5, 0, 0));
+    }
+
+    #[test]
+    fn dashboard_calendar_summary_dense_and_model_days_share_exact_bounds() {
+        let store = ModelMetaStore::open(":memory:").unwrap();
+        store.db.lock().execute_batch(
+            "INSERT INTO model_usage (date, provider, model_id, request_count, prompt_tokens,
+                completion_tokens, success_count, error_count, token_reported_requests,
+                reported_prompt_tokens, reported_completion_tokens, estimated_prompt_tokens, estimated_completion_tokens)
+             VALUES ('2027-03-08','a','model',1,99,99,1,0,1,99,99,0,0),
+                ('2027-03-09','a','model',2,30,12,1,1,1,20,8,10,4),
+                ('2027-03-11','b','model',1,5,3,1,0,0,0,0,0,0),
+                ('2027-03-15','a','model',1,60,20,1,0,1,60,20,0,0),
+                ('2027-03-15','b','model',1,40,10,0,1,0,0,0,40,10),
+                ('2027-03-16','a','model',1,99,99,1,0,1,99,99,0,0);",
+        ).unwrap();
+
+        // New York 00:30 following the spring-forward transition; elapsed
+        // 6*24h in that zone would land on March 8 23:30, not March 9.
+        // The reporting input is deliberately the gateway's local date.
+        let today = chrono::DateTime::parse_from_rfc3339("2027-03-15T00:30:00-04:00")
+            .unwrap().date_naive();
+        assert_eq!(usage_calendar_start(today, 7).to_string(), "2027-03-09");
+
+        let summary = store.get_usage_summary_on(7, today).unwrap();
+        let daily = store.get_usage_daily_summary_on(7, today).unwrap();
+        let (dense_with_models, models) = store.get_usage_daily_with_models_on(7, today).unwrap();
+        let dates = daily.iter().map(|row| row.date.as_str()).collect::<Vec<_>>();
+        assert_eq!(dates, ["2027-03-09", "2027-03-10", "2027-03-11", "2027-03-12",
+            "2027-03-13", "2027-03-14", "2027-03-15"]);
+        assert_eq!(serde_json::to_value(&daily).unwrap(), serde_json::to_value(&dense_with_models).unwrap());
+        assert_eq!((daily[1].total_requests, daily[1].total_prompt_tokens,
+            daily[1].token_reporting_coverage), (0, 0, None));
+        assert_eq!(models.len(), 4);
+        assert_eq!(summary.len(), 2); // Same model name on two providers remains separate.
+        assert_eq!((summary.iter().map(|x| x.total_requests).sum::<i64>(),
+            summary.iter().map(|x| x.total_prompt_tokens).sum::<i64>(),
+            summary.iter().map(|x| x.total_completion_tokens).sum::<i64>(),
+            summary.iter().map(|x| x.total_success).sum::<i64>(),
+            summary.iter().map(|x| x.total_errors).sum::<i64>()), (5, 135, 45, 3, 2));
+        assert_eq!((summary.iter().map(|x| x.reported_prompt_tokens).sum::<i64>(),
+            summary.iter().map(|x| x.reported_completion_tokens).sum::<i64>(),
+            summary.iter().map(|x| x.estimated_prompt_tokens).sum::<i64>(),
+            summary.iter().map(|x| x.estimated_completion_tokens).sum::<i64>(),
+            summary.iter().map(|x| x.token_reported_requests).sum::<i64>()), (80, 28, 50, 14, 2));
+        assert_eq!((daily.iter().map(|x| x.total_requests).sum::<i64>(),
+            daily.iter().map(|x| x.total_prompt_tokens).sum::<i64>(),
+            daily.iter().map(|x| x.total_completion_tokens).sum::<i64>()), (5, 135, 45));
+
+        let one_day = store.get_usage_summary_on(1, today).unwrap();
+        assert_eq!(one_day.iter().map(|x| x.total_requests).sum::<i64>(), 2);
+        assert_eq!(store.get_usage_daily_summary_on(0, today).unwrap().len(), 1);
+        assert_eq!(store.get_usage_daily_summary_on(999, today).unwrap().len(), 366);
+        // All-history intentionally still includes every stored row.
+        for days in [0, -1] {
+            let all = store.get_usage_summary_on(days, today).unwrap();
+            assert_eq!(all.iter().map(|x| x.total_requests).sum::<i64>(), 7);
+            assert_eq!(all.iter().map(|x| x.total_prompt_tokens).sum::<i64>(), 333);
+        }
+        let leap = chrono::NaiveDate::from_ymd_opt(2028, 3, 1).unwrap();
+        assert_eq!(usage_calendar_start(leap, 2).to_string(), "2028-02-29");
     }
 
     // P0-1 回归：update_usage_tokens 的 lifetime 表必须真正累加。

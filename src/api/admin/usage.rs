@@ -26,8 +26,11 @@ pub async fn admin_usage_report(
         return Json(serde_json::json!({ "error": "metadata store unavailable" }));
     };
 
-    let daily = meta.get_usage_daily_summary(days).unwrap_or_default();
-    let models = meta.get_usage_summary(days).unwrap_or_default();
+    // Capture the same local calendar boundary for the two ledger reports.
+    // They use the local date recorded in model_usage, not elapsed UTC days.
+    let today_local = chrono::Local::now().date_naive();
+    let daily = meta.get_usage_daily_summary_on(days, today_local).unwrap_or_default();
+    let models = meta.get_usage_summary_on(days, today_local).unwrap_or_default();
     let hourly = meta.get_usage_hourly_summary(24).unwrap_or_default();
     let agents = meta.get_task_stats_summary(days).unwrap_or_default();
     // ⑨ 失败归因视图：按 (渠道, 模型, 类别) 聚合的近期失败 + scope 标签——
@@ -53,8 +56,8 @@ pub async fn admin_usage_report(
         .scoring
         .effective_scoring(&base_cfg.routing.scoring)
         .model_daily_limits;
-    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
-    // 今日总量（per-model 的实时余量在评分 headroom 里已生效，报表给总量对照）
+    let today = today_local.format("%Y-%m-%d").to_string();
+    // 今日总量（账本的网关本地日期；仅展示，不改变评分或配额执行规则）
     let (mut t_req, mut t_pt, mut t_ct) = (0i64, 0i64, 0i64);
     for r in daily.iter().filter(|r| r.date == today) {
         t_req += r.total_requests;
