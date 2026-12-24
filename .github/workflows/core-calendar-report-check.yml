@@ -20,7 +20,8 @@ jobs:
           $base = '4f958f5d693bdecca0e7fe446ca3777842df0488'
           $head = (git rev-parse HEAD).Trim()
           if ($head -cne $env:GITHUB_SHA) { throw 'Unexpected wrapper checkout' }
-          if ((git rev-parse "$head^").Trim() -cne $clean) { throw 'Wrapper parent mismatch' }
+          $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
+          if ($parents.Count -ne 3 -or $parents[1] -cne 'd7d799a57385f87aec8f53e3e8e7113d606c1e4a' -or $parents[2] -cne $clean) { throw 'Wrapper parent mismatch' }
           if ((git rev-parse "$clean^").Trim() -cne $base) { throw 'Clean parent mismatch' }
           if ((git rev-parse "$clean^{tree}").Trim() -cne '9efff2a4a8a95f0302af302fcf30836b51fcc5b6') { throw 'Clean tree mismatch' }
           $only = @(git diff --name-only $clean $head)
@@ -42,4 +43,5 @@ jobs:
           $log = Get-Content "$env:RUNNER_TEMP/calendar-exact.log" -Raw
           if ($log -notmatch 'test metadata::usage::tests::dashboard_calendar_summary_dense_and_model_days_share_exact_bounds \.\.\. ok' -or $log -notmatch '1 passed; 0 failed') { throw 'Exact regression did not run' }
       - name: Neighboring metadata usage regressions
-        run: cargo test --locked metadata::usage::tests::
+        run: |
+          cargo test --locked 'metadata::usage::tests::'
