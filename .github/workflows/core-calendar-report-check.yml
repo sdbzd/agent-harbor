@@ -1,0 +1,45 @@
+name: Windows calendar report regression
+on:
+  push:
+    branches: ['test/core-calendar-report-20261224']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - name: Bind isolated wrapper to exact reporting-only source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $clean = '86c2731a421636268582e0a5cfe84b5009b28c68'
+          $base = '4f958f5d693bdecca0e7fe446ca3777842df0488'
+          $head = (git rev-parse HEAD).Trim()
+          if ($head -cne $env:GITHUB_SHA) { throw 'Unexpected wrapper checkout' }
+          if ((git rev-parse "$head^").Trim() -cne $clean) { throw 'Wrapper parent mismatch' }
+          if ((git rev-parse "$clean^").Trim() -cne $base) { throw 'Clean parent mismatch' }
+          if ((git rev-parse "$clean^{tree}").Trim() -cne '9efff2a4a8a95f0302af302fcf30836b51fcc5b6') { throw 'Clean tree mismatch' }
+          $only = @(git diff --name-only $clean $head)
+          if ($only.Count -ne 1 -or $only[0] -cne '.github/workflows/core-calendar-report-check.yml') { throw 'Unexpected wrapper change' }
+          $paths = @(git diff --name-only $base $clean)
+          $expected = @('src/api/admin/usage.rs','src/metadata/usage.rs')
+          if ($paths.Count -ne 2 -or @(Compare-Object $paths $expected -CaseSensitive).Count -ne 0) { throw 'Unexpected source scope' }
+          if ((git rev-parse "$clean`:src/metadata/usage.rs").Trim() -cne 'c34bc7ba2135d52bef1e87b973dc049efe10ccb0') { throw 'Metadata source mismatch' }
+          if ((git rev-parse "$clean`:src/api/admin/usage.rs").Trim() -cne '4c83b1670590a5f316808b32ed8f7f2a4330b7c3') { throw 'Admin source mismatch' }
+          git checkout --detach $clean
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $clean) { throw 'Exact checkout failed' }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exact calendar reporting regression
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked metadata::usage::tests::dashboard_calendar_summary_dense_and_model_days_share_exact_bounds -- --exact 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/calendar-exact.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Exact test failed' }
+          $log = Get-Content "$env:RUNNER_TEMP/calendar-exact.log" -Raw
+          if ($log -notmatch 'test metadata::usage::tests::dashboard_calendar_summary_dense_and_model_days_share_exact_bounds \.\.\. ok' -or $log -notmatch '1 passed; 0 failed') { throw 'Exact regression did not run' }
+      - name: Neighboring metadata usage regressions
+        run: cargo test --locked metadata::usage::tests::
