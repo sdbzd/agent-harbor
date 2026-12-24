@@ -449,40 +449,35 @@ impl ModelMetaStore {
     pub fn get_stats(&self) -> GatewayResult<MetaStats> {
         let db = self.report_read_lock();
         let total_models: i64 = db
-            .query_row("SELECT COUNT(*) FROM model_meta", [], |row| row.get(0))
-            .unwrap_or(0);
+            .query_row("SELECT COUNT(*) FROM model_meta", [], |row| row.get(0))?;
 
         let with_context: i64 = db
             .query_row(
                 "SELECT COUNT(*) FROM model_meta WHERE context_window IS NOT NULL",
                 [],
                 |row| row.get(0),
-            )
-            .unwrap_or(0);
+            )?;
 
         let with_vision: i64 = db
             .query_row(
                 "SELECT COUNT(*) FROM model_meta WHERE supports_vision = 1",
                 [],
                 |row| row.get(0),
-            )
-            .unwrap_or(0);
+            )?;
 
         let with_pricing: i64 = db
             .query_row(
                 "SELECT COUNT(*) FROM model_meta WHERE pricing_prompt IS NOT NULL",
                 [],
                 |row| row.get(0),
-            )
-            .unwrap_or(0);
+            )?;
 
         let synced_count: i64 = db
             .query_row(
                 "SELECT COUNT(*) FROM sync_state WHERE error_message IS NULL",
                 [],
                 |row| row.get(0),
-            )
-            .unwrap_or(0);
+            )?;
 
         Ok(MetaStats {
             total_models,
@@ -491,13 +486,11 @@ impl ModelMetaStore {
             with_pricing,
             synced_sources: synced_count,
             usage_records: db
-                .query_row("SELECT COUNT(*) FROM model_usage", [], |row| row.get(0))
-                .unwrap_or(0),
+                .query_row("SELECT COUNT(*) FROM model_usage", [], |row| row.get(0))?,
             learned_rate_limits: db
                 .query_row("SELECT COUNT(*) FROM rate_limit_learned", [], |row| {
                     row.get(0)
-                })
-                .unwrap_or(0),
+                })?,
         })
     }
 }
