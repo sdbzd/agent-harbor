@@ -160,6 +160,22 @@ providers:
                     status,_=request('/v1/chat/completions',dict(raw,messages=[{'role':'user','content':'fixture'},invalid]))
                     assert status==422 and len(Upstream.calls)==before,(invalid,status,len(Upstream.calls)-before)
                 print('raw Chat omitted/explicit-null tool history and 5 required-content negatives passed',flush=True)
+                # Tighten only the assistant omitted-content compatibility boundary.
+                # Check actual gateway routing and mock upstream dispatch count.
+                for invalid in (
+                    {'role':'assistant','tool_calls':[{}]},
+                    {'role':'assistant','tool_calls':[None]},
+                    {'role':'assistant','tool_calls':[{'id':'x','type':'function','function':{'name':'lookup'}}]},
+                    {'role':'assistant','tool_calls':[{'id':'x','type':'function','function':{'name':'lookup','arguments':None}}]},
+                    {'role':'assistant','tool_calls':[{'id':'x','type':'custom','custom':{'name':'edit','input':7}}]},
+                    {'role':'assistant','tool_calls':[{'id':'x','type':'other','function':{'name':'lookup','arguments':'{}'}}]},
+                    {'role':'assistant','tool_calls':msg['tool_calls']*2},
+                    {'role':'assistant','function_call':{'name':'lookup'}},
+                ):
+                    before=len(Upstream.calls)
+                    status,_=request('/v1/chat/completions',dict(raw,messages=[{'role':'user','content':'fixture'},invalid]))
+                    assert status==422 and len(Upstream.calls)==before,(invalid,status,len(Upstream.calls)-before)
+                print('raw Chat 8 structurally malformed omitted-content histories rejected before dispatch',flush=True)
                 for field in ({'previous_response_id':'resp_fixture'},{'conversation':'conv_fixture'},{'background':True},{'tools':[{'type':'web_search'}]}):
                     before=len(Upstream.calls); status,_=request('/v1/responses',dict({'model':'custom-alias','input':'fixture','store':False},**field))
                     assert status==400 and len(Upstream.calls)==before,(field,status)

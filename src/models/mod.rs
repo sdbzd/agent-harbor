@@ -85,6 +85,59 @@ where
     serde_json::Value::deserialize(deserializer).map(Some)
 }
 
+fn nonempty_call_string(value: Option<&serde_json::Value>) -> Option<&str> {
+    value.and_then(serde_json::Value::as_str).filter(|s| !s.trim().is_empty())
+}
+
+fn valid_history_function_call(call: &serde_json::Value) -> bool {
+    nonempty_call_string(call.get("name")).is_some()
+        // Standard wire uses a string; preserve compatible object arguments
+        // without rewriting them. Historical invalid JSON strings may be
+        // precisely what the client sent back to explain a failed tool call.
+        && call.get("arguments").is_some_and(|v| v.is_string() || v.is_object())
+}
+
+fn valid_history_custom_call(call: &serde_json::Value) -> bool {
+    nonempty_call_string(call.get("name")).is_some()
+        && call.get("input").is_some_and(serde_json::Value::is_string)
+}
+
+fn valid_omitted_tool_call_list(value: &serde_json::Value) -> bool {
+    let Some(calls) = value.as_array() else { return false; };
+    let mut ids = std::collections::HashSet::new();
+    !calls.is_empty() && calls.iter().all(|call| {
+        let Some(id) = nonempty_call_string(call.get("id")) else { return false; };
+        if !ids.insert(id) { return false; }
+        let function = call.get("function").filter(|v| !v.is_null());
+        let custom = call.get("custom").filter(|v| !v.is_null());
+        match call.get("type") {
+            Some(kind) if kind.as_str() == Some("function") =>
+                function.is_some_and(valid_history_function_call),
+            Some(kind) if kind.as_str() == Some("custom") =>
+                custom.is_some_and(valid_history_custom_call),
+            // A few compatible clients omit the discriminator. Accept only an
+            // unambiguous, structurally valid recognized payload in that case.
+            None => match (function, custom) {
+                (Some(function), None) => valid_history_function_call(function),
+                (None, Some(custom)) => valid_history_custom_call(custom),
+                _ => false,
+            },
+            _ => false,
+        }
+    })
+}
+
+fn omitted_assistant_has_valid_calls(
+    tool_calls: Option<&serde_json::Value>,
+    function_call: Option<&serde_json::Value>,
+) -> bool {
+    let calls = tool_calls.filter(|v| !v.is_null());
+    let legacy = function_call.filter(|v| !v.is_null());
+    (calls.is_some() || legacy.is_some())
+        && calls.is_none_or(valid_omitted_tool_call_list)
+        && legacy.is_none_or(valid_history_function_call)
+}
+
 impl<'de> Deserialize<'de> for ChatMessage {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -97,10 +150,7 @@ impl<'de> Deserialize<'de> for ChatMessage {
             // OpenAI also permits the deprecated function_call field in
             // place of content. Preserve it in extra as before.
             None if role == "assistant" &&
-                (tool_calls.as_ref().and_then(serde_json::Value::as_array)
-                    .is_some_and(|calls| !calls.is_empty()) ||
-                 extra.get("function_call").and_then(serde_json::Value::as_object)
-                    .is_some_and(|call| !call.is_empty())) =>
+                omitted_assistant_has_valid_calls(tool_calls.as_ref(), extra.get("function_call")) =>
                 serde_json::Value::Null,
             None => return Err(serde::de::Error::missing_field("content")),
         };
@@ -1206,6 +1256,99 @@ mod tests {
             let msg: ChatMessage = serde_json::from_value(payload.clone()).unwrap();
             assert_eq!(serde_json::to_value(&msg).unwrap(),payload);
         }
+    }
+
+    #[test]
+    fn omitted_content_requires_structurally_valid_tool_history() {
+        use serde_json::json;
+        let ok = json!({"id":"call_a","type":"function","function":{"name":"lookup","arguments":"{}"}});
+        for calls in [
+            json!([{}]), json!([null]), json!([true]),
+            json!([{"type":"function","function":{"name":"lookup","arguments":"{}"}}]),
+            json!([{"id":" ","type":"function","function":{"name":"lookup","arguments":"{}"}}]),
+            json!([{"id":"a","type":"unknown","function":{"name":"lookup","arguments":"{}"}}]),
+            json!([{"id":"a","type":42,"function":{"name":"lookup","arguments":"{}"}}]),
+            json!([{"id":"a","type":"function","function":{"arguments":"{}"}}]),
+            json!([{"id":"a","type":"function","function":{"name":" ","arguments":"{}"}}]),
+            json!([{"id":"a","type":"function","function":{"name":"lookup"}}]),
+            json!([{"id":"a","type":"function","function":{"name":"lookup","arguments":null}}]),
+            json!([{"id":"a","type":"function","function":{"name":"lookup","arguments":[]}}]),
+            json!([{"id":"a","type":"custom","custom":{"name":"edit"}}]),
+            json!([{"id":"a","type":"custom","custom":{"name":"edit","input":7}}]),
+            json!([{"id":"a","function":{"name":"lookup","arguments":"{}"},"custom":{"name":"edit","input":""}}]),
+            json!([ok.clone(), {}]), json!([ok.clone(), ok.clone()]),
+        ] {
+            let missing = json!({"role":"assistant","tool_calls":calls});
+            let error = serde_json::from_value::<ChatMessage>(missing.clone()).unwrap_err();
+            assert!(error.to_string().contains("missing field `content`"), "{missing}");
+            // Do not impose validation globally on existing explicit-content history.
+            for content in [json!(null), json!(""), json!([{"type":"text","text":"old"}])] {
+                let mut explicit = missing.clone();
+                explicit["content"] = content;
+                let msg: ChatMessage = serde_json::from_value(explicit.clone()).unwrap();
+                assert_eq!(serde_json::to_value(msg).unwrap(), explicit);
+            }
+        }
+        for call in [json!({}),json!({"name":"lookup"}),json!({"arguments":"{}"}),
+            json!({"name":"lookup","arguments":null}),json!({"name":"lookup","arguments":42})] {
+            let missing = json!({"role":"assistant","function_call":call});
+            assert!(serde_json::from_value::<ChatMessage>(missing.clone()).is_err());
+            let mut explicit=missing;
+            explicit["content"]=json!(null);
+            let msg:ChatMessage=serde_json::from_value(explicit.clone()).unwrap();
+            assert_eq!(serde_json::to_value(msg).unwrap(),explicit);
+        }
+        let mixed = json!({"role":"assistant","tool_calls":[{}],"function_call":{"name":"lookup","arguments":"{}"}});
+        assert!(serde_json::from_value::<ChatMessage>(mixed).is_err());
+    }
+
+    #[test]
+    fn omitted_content_keeps_parallel_custom_legacy_and_compatible_arguments() {
+        use serde_json::json;
+        let parallel=json!({"role":"assistant","tool_calls":[
+            {"id":"call_a","type":"function","function":{"name":"lookup","arguments":"{"},"vendor_field":"preserve"},
+            {"id":"call_b","function":{"name":"lookup","arguments":{"x":1}}},
+            {"id":"call_c","type":"custom","custom":{"name":"edit","input":""}}
+        ],"reasoning_content":"opaque"});
+        let legacy=json!({"role":"assistant","function_call":{"name":"lookup","arguments":"{"}});
+        for missing in [parallel,legacy] {
+            let msg: ChatMessage=serde_json::from_value(missing.clone()).unwrap();
+            let mut expected=missing;
+            expected["content"]=json!(null);
+            assert_eq!(serde_json::to_value(msg).unwrap(),expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn omitted_malformed_history_is_rejected_before_http_handler_dispatch() {
+        use axum::{Json,Router,body::Body,extract::State,http::{Request,StatusCode},routing::post};
+        use serde_json::json;
+        use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+        let hits=Arc::new(AtomicUsize::new(0));
+        // Same Json extractor as /v1/chat/completions and /auto; no actual
+        // gateway credentials, state, router or upstream requests involved.
+        let mut app=Router::new().route("/v1/chat/completions",post(
+            |State(hits):State<Arc<AtomicUsize>>, Json(_):Json<ChatCompletionRequest>| async move {
+                hits.fetch_add(1,Ordering::Relaxed);
+                StatusCode::OK
+            }
+        )).with_state::<()>(hits.clone());
+        let request=|message:serde_json::Value|Request::builder()
+            .method("POST").uri("/v1/chat/completions").header("content-type","application/json")
+            .body(Body::from(json!({"model":"fixture","messages":[message]}).to_string())).unwrap();
+        for malformed in [json!({"role":"assistant","tool_calls":[{}]}),
+            json!({"role":"assistant","function_call":{"name":"lookup"}})] {
+            let response=tower::Service::call(&mut app,request(malformed)).await.unwrap();
+            assert_eq!(response.status(),StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        assert_eq!(hits.load(Ordering::Relaxed),0);
+        let valid=json!({"role":"assistant","tool_calls":[{"id":"a","type":"custom","custom":{"name":"edit","input":""}}]});
+        let response=tower::Service::call(&mut app,request(valid)).await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        let explicit=json!({"role":"assistant","content":null,"tool_calls":[{}]});
+        let response=tower::Service::call(&mut app,request(explicit)).await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        assert_eq!(hits.load(Ordering::Relaxed),2);
     }
 
     #[test]
