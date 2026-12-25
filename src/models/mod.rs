@@ -47,7 +47,7 @@ pub enum StopToken {
     Multiple(Vec<String>),
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ChatMessage {
     pub role: String,
     pub content: serde_json::Value,
@@ -60,6 +60,52 @@ pub struct ChatMessage {
     /// Forward any other message fields verbatim (e.g. refusal, annotations, audio).
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+// Preserve the distinction between omitted content and explicit JSON null.
+// Some OpenAI-compatible clients omit content on assistant tool-call turns.
+#[derive(Deserialize)]
+struct ChatMessageWire {
+    role: String,
+    #[serde(default, deserialize_with = "deserialize_present_content")]
+    content: Option<serde_json::Value>,
+    name: Option<String>,
+    tool_calls: Option<serde_json::Value>,
+    tool_call_id: Option<String>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+fn deserialize_present_content<'de, D>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+impl<'de> Deserialize<'de> for ChatMessage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let ChatMessageWire { role, content, name, tool_calls, tool_call_id, extra } =
+            ChatMessageWire::deserialize(deserializer)?;
+        let content = match content {
+            Some(value) => value,
+            // OpenAI also permits the deprecated function_call field in
+            // place of content. Preserve it in extra as before.
+            None if role == "assistant" &&
+                (tool_calls.as_ref().and_then(serde_json::Value::as_array)
+                    .is_some_and(|calls| !calls.is_empty()) ||
+                 extra.get("function_call").and_then(serde_json::Value::as_object)
+                    .is_some_and(|call| !call.is_empty())) =>
+                serde_json::Value::Null,
+            None => return Err(serde::de::Error::missing_field("content")),
+        };
+        Ok(Self { role, content, name, tool_calls, tool_call_id, extra })
+    }
 }
 
 // ─── Vision / Content Parts ────────────────────────────────────────
@@ -1081,6 +1127,86 @@ pub struct GatewayStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omitted_assistant_tool_call_content_is_normalized_to_null() {
+        use serde_json::json;
+        let input = json!({
+            "model": "fixture", "stream": true,
+            "messages": [
+                {"role":"system","content":"system"},
+                {"role":"user","content":[{"type":"text","text":"probe"}]},
+                {"role":"assistant","content":"working"},
+                {"role":"assistant","tool_calls":[{"id":"call_fixture","type":"function",
+                    "function":{"name":"lookup", "arguments":r#"{"x":1}"#}}],"reasoning_content":"opaque"},
+                {"role":"tool","tool_call_id":"call_fixture","content":"result"}
+            ],
+            "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],
+            "tool_choice":"auto"
+        });
+        let request: ChatCompletionRequest = serde_json::from_str(&input.to_string()).unwrap();
+        assert!(request.messages[3].content.is_null());
+        assert_eq!(request.messages[4].tool_call_id.as_deref(), Some("call_fixture"));
+        let mut expected = input.clone();
+        expected["messages"][3]["content"] = serde_json::Value::Null;
+        assert_eq!(serde_json::to_value(&request).unwrap(), expected);
+        let explicit: ChatCompletionRequest = serde_json::from_value(expected.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&explicit).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn chat_json_extractor_accepts_tool_turn_and_rejects_missing_user_content() {
+        use axum::{Json, body::Body, extract::FromRequest, http::{Request, StatusCode}};
+        use serde_json::json;
+        let body = |messages: serde_json::Value| {
+            Request::builder().method("POST").uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"model":"fixture","messages":messages}).to_string())).unwrap()
+        };
+        let accepted = Json::<ChatCompletionRequest>::from_request(body(json!([
+            {"role":"user","content":"probe"},
+            {"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+            {"role":"tool","content":"result","tool_call_id":"call_1"}
+        ])), &()).await.unwrap().0;
+        assert!(accepted.messages[1].content.is_null());
+        assert_eq!(accepted.messages[2].tool_call_id.as_deref(), Some("call_1"));
+        let rejection = Json::<ChatCompletionRequest>::from_request(body(json!([{"role":"user"}])), &()).await.unwrap_err();
+        assert_eq!(rejection.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(rejection.body_text().contains("missing field `content`"));
+    }
+
+    #[test]
+    fn omitted_content_still_rejected_without_assistant_calls() {
+        use serde_json::json;
+        for message in [
+            json!({"role":"user"}), json!({"role":"system"}), json!({"role":"developer"}),
+            json!({"role":"assistant"}), json!({"role":"assistant","tool_calls":null}),
+            json!({"role":"assistant","tool_calls":[]}),json!({"role":"assistant","tool_calls":{}}),
+            json!({"role":"tool","tool_call_id":"call_fixture"}),json!({"role":"user","tool_calls":[{"id":"call_fixture"}]}),
+        ] {
+            let err = serde_json::from_value::<ChatMessage>(message).unwrap_err();
+            assert!(err.to_string().contains("missing field `content`"), "{err}");
+        }
+    }
+
+    #[test]
+    fn omitted_legacy_function_call_content_and_existing_payloads_roundtrip() {
+        use serde_json::json;
+        let legacy = json!({"role":"assistant","function_call":{"name":"lookup","arguments":"{}"}});
+        let message: ChatMessage = serde_json::from_value(legacy.clone()).unwrap();
+        let mut expected = legacy;
+        expected["content"] = serde_json::Value::Null;
+        assert_eq!(serde_json::to_value(&message).unwrap(), expected);
+        for payload in [
+            json!({"role":"assistant","content":null}), json!({"role":"user","content":"hello","name":"operator"}),
+            json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/image"}}]}),
+            json!({"role":"assistant","content":"answer","refusal":"no"}),
+            json!({"role":"tool","content":"result","tool_call_id":"call_fixture"}),
+        ] {
+            let msg: ChatMessage = serde_json::from_value(payload.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&msg).unwrap(),payload);
+        }
+    }
 
     #[test]
     fn test_tools_field_roundtrip() {
