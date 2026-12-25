@@ -342,10 +342,23 @@ mod tests{
         assert_eq!(value,expected);
         normalize_tool_call_history(&mut value);
         assert_eq!(value,expected);
-        // Original Chat deserialization still rejects omitted content.
-        assert!(serde_json::from_value::<crate::models::ChatMessage>(json!({
-            "role":"assistant","tool_calls":[call]
-        })).is_err());
+        // Chat now accepts the same valid assistant tool-only history
+        // directly and normalizes missing content to explicit null.
+        let message = serde_json::from_value::<crate::models::ChatMessage>(json!({
+            "role":"assistant","tool_calls":[call.clone()]
+        })).unwrap();
+        assert!(message.content.is_null());
+        assert_eq!(message.tool_calls, Some(json!([call.clone()])));
+        // All ordinary missing-content messages remain invalid, even if
+        // they carry tool_calls; an empty assistant tool list is not enough.
+        for invalid in [
+            json!({"role":"assistant"}),
+            json!({"role":"assistant","tool_calls":[]}),
+            json!({"role":"user","tool_calls":[call.clone()]}),
+            json!({"role":"tool","tool_call_id":"call_fixture"}),
+        ] {
+            assert!(serde_json::from_value::<crate::models::ChatMessage>(invalid).is_err());
+        }
     }
     #[test]
     fn stateless_tool_history_prepares_in_both_modes() {
