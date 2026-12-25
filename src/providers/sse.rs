@@ -22,9 +22,28 @@ struct Decoder {
     event_bytes: usize,
     has_data: bool,
     skip_lf: bool,
+    first_line_seen: bool,
+}
+
+// SSE's UTF-8 decoder ignores exactly one BOM at stream start. Line bytes
+// are already buffered across transport chunks, so this also handles a
+// three-byte BOM split over arbitrary chunk boundaries.
+fn strip_initial_bom(line: &[u8], first_line: bool) -> &[u8] {
+    if first_line {
+        line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line)
+    } else {
+        line
+    }
 }
 
 impl Decoder {
+    // The clean-EOF compatibility path must recognize the same field as the
+    // ordinary line decoder, including a single initial BOM.
+    fn partial_line_is_sse_field(&self) -> bool {
+        let line = strip_initial_bom(&self.line, !self.first_line_seen);
+        line.starts_with(b"data:") || line.starts_with(b"event:")
+    }
+
     // CR, LF and CRLF delimit lines, including when split across transport chunks.
     fn byte(&mut self, byte: u8) -> Result<Option<String>, GatewayError> {
         if self.skip_lf {
@@ -41,7 +60,9 @@ impl Decoder {
         }
         self.skip_lf = byte == b'\r';
         let raw = std::mem::take(&mut self.line);
-        let line = std::str::from_utf8(&raw).map_err(|_| protocol_error("invalid UTF-8"))?;
+        let first_line = !std::mem::replace(&mut self.first_line_seen, true);
+        let line = std::str::from_utf8(strip_initial_bom(&raw, first_line))
+            .map_err(|_| protocol_error("invalid UTF-8"))?;
         if line.is_empty() {
             let data = std::mem::take(&mut self.data);
             let event = std::mem::take(&mut self.event);
@@ -472,9 +493,7 @@ pub(crate) fn normalize_observed(
                     // Some compatible implementations omit the final blank line.
                     // Flush only a recognized SSE field at a clean HTTP EOF; JSON
                     // and terminal evidence are still validated below.
-                    if !decoder.line.is_empty()
-                        && !decoder.line.starts_with(b"data:")
-                        && !decoder.line.starts_with(b"event:") {
+                    if !decoder.line.is_empty() && !decoder.partial_line_is_sse_field() {
                         yield Err(protocol_error("incomplete final SSE line"));
                         return;
                     }
@@ -783,6 +802,136 @@ mod tests {
         assert!(std::str::from_utf8(output[1].as_ref().unwrap()).unwrap().contains("中文"));
         assert_eq!(output[2].as_ref().unwrap().as_ref(), b"data: [DONE]\n\n");
     }
+    #[tokio::test]
+    async fn leading_bom_fragmented_utf8_preserves_first_content_and_one_done() {
+        let value = serde_json::json!({"choices":[{"index":0,"delta":{"content":"中\u{feff}文"}}]});
+        let data = format!("\u{feff}data: {value}\r\n\r\ndata: [DONE]\r\n\r\n");
+        for split in [false, true] {
+            let parts = if split {
+                data.as_bytes().iter().map(|byte| Bytes::copy_from_slice(&[*byte])).collect()
+            } else {
+                vec![Bytes::copy_from_slice(data.as_bytes())]
+            };
+            let output: Vec<_> = normalize(source(parts)).collect().await;
+            assert_eq!(output.len(), 2);
+            let frame = std::str::from_utf8(output[0].as_ref().unwrap()).unwrap();
+            let decoded: Value = serde_json::from_str(frame.strip_prefix("data: ").unwrap().trim()).unwrap();
+            assert_eq!(decoded, value);
+            assert_eq!(output[1].as_ref().unwrap().as_ref(), b"data: [DONE]\n\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn leading_bom_cannot_hide_an_explicit_error_event() {
+        // Even a success-shaped JSON payload must fail when its SSE event
+        // explicitly declares an upstream error.
+        let data = concat!(
+            "\u{feff}event: error\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"unusable\"}}]}\r\n\r\n",
+            "data: [DONE]\r\n\r\n",
+        );
+        let parts = data.as_bytes().iter().map(|byte| Bytes::copy_from_slice(&[*byte])).collect();
+        let output: Vec<_> = normalize(source(parts)).collect().await;
+        assert_eq!(output.len(), 1);
+        assert!(output[0].as_ref().unwrap_err().to_string().contains("upstream error event"));
+    }
+
+    #[tokio::test]
+    async fn leading_bom_final_line_obeys_clean_eof_and_strict_policy() {
+        let final_field = "\u{feff}data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}";
+        let complete: Vec<_> = normalize(source(vec![Bytes::copy_from_slice(final_field.as_bytes())])).collect().await;
+        assert_eq!(complete.len(), 2);
+        assert!(complete[0].is_ok());
+        assert_eq!(complete[1].as_ref().unwrap().as_ref(), b"data: [DONE]\n\n");
+        let strict: Vec<_> = normalize_with_policy(
+            source(vec![Bytes::copy_from_slice(final_field.as_bytes())]), StreamEndPolicy::StrictDone, 1,
+        ).collect().await;
+        assert_eq!(strict.len(), 2);
+        assert!(strict[0].is_ok());
+        assert!(strict[1].is_err());
+        // The same flush path must still recognize an actual final error
+        // event without a terminating blank line, rather than treating EOF as done.
+        let error_field = "\u{feff}event: error";
+        let error: Vec<_> = normalize(source(vec![Bytes::copy_from_slice(error_field.as_bytes())])).collect().await;
+        assert_eq!(error.len(), 1);
+        assert!(error[0].as_ref().unwrap_err().to_string().contains("upstream error event"));
+    }
+
+    #[tokio::test]
+    async fn only_one_bom_at_stream_start_is_ignored() {
+        for prefix in ["\u{feff}\u{feff}", ": heartbeat\n\n\u{feff}"] {
+            // The BOM remaining at a noninitial position is part of the
+            // field name, not an extra invisible prefix to remove.
+            let data = format!("{prefix}data: {{\"choices\":[{{\"delta\":{{\"content\":\"not emitted\"}}}}]}}\n\ndata: [DONE]\n\n");
+            let output: Vec<_> = normalize(source(vec![Bytes::from(data)])).collect().await;
+            assert_eq!(output.len(), 1, "{prefix:?}");
+            assert!(output[0].is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn leading_bom_does_not_mask_interrupt_or_truncated_tail() {
+        let first = "\u{feff}data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n";
+        let transport: StreamResponse = Box::pin(futures::stream::iter(vec![
+            Ok(Bytes::copy_from_slice(first.as_bytes())),
+            Err(GatewayError::Timeout("fixture transport failure".into())),
+        ]));
+        let interrupted: Vec<_> = normalize(transport).collect().await;
+        assert_eq!(interrupted.len(), 2);
+        assert!(interrupted[0].is_ok());
+        assert!(interrupted[1].is_err());
+        for suffix in [
+            "data: {",
+            "event: error\ndata: {\"choices\":[{\"delta\":{\"content\":\"unusable\"}}]}\n\ndata: [DONE]\n\n",
+        ] {
+            let result: Vec<_> = normalize(source(vec![Bytes::from(format!("{first}{suffix}"))])).collect().await;
+            assert_eq!(result.len(), 2);
+            assert!(result[0].is_ok());
+            assert!(result[1].is_err());
+        }
+        let incomplete: Vec<_> = normalize(source(vec![Bytes::from_static(b"\xef\xbb\xbfdata: {")])).collect().await;
+        assert_eq!(incomplete.len(), 1);
+        assert!(incomplete[0].is_err());
+    }
+
+    #[tokio::test]
+    async fn clean_eof_keeps_parallel_function_fragments_separate_across_choices() {
+        use serde_json::json;
+        let first = json!({"choices":[
+            {"index":0,"delta":{"tool_calls":[
+                {"index":0,"id":"a","type":"function","function":{"name":"lookup","arguments":"{\"x\":"}},
+                {"index":1,"id":"b","type":"function","function":{"name":"lookup","arguments":"{\"y\":"}}
+            ]}},
+            {"index":1,"delta":{"tool_calls":[
+                {"index":0,"id":"c","type":"function","function":{"name":"lookup","arguments":"{\"z\":"}}
+            ]}}
+        ]});
+        for (last, valid) in [("3}",true),("3",false)] {
+            let tail = json!({"choices":[
+                {"index":0,"delta":{"tool_calls":[
+                    {"index":0,"function":{"arguments":"1}"}},
+                    {"index":1,"function":{"arguments":"2}"}}
+                ]},"finish_reason":"tool_calls"},
+                {"index":1,"delta":{"tool_calls":[
+                    {"index":0,"function":{"arguments":last}}
+                ]},"finish_reason":"tool_calls"}
+            ]});
+            let data = format!("data: {first}\n\ndata: {tail}\n\n");
+            let parts = data.as_bytes().iter().map(|byte| Bytes::copy_from_slice(&[*byte])).collect();
+            let output: Vec<_> = normalize_with_policy(source(parts), StreamEndPolicy::FinishOrDone, 2).collect().await;
+            assert_eq!(output.len(), 3);
+            for (frame, expected) in output.iter().zip([&first,&tail]) {
+                let text = std::str::from_utf8(frame.as_ref().unwrap()).unwrap();
+                assert_eq!(&serde_json::from_str::<Value>(text.strip_prefix("data: ").unwrap().trim()).unwrap(),expected);
+            }
+            if valid {
+                assert_eq!(output[2].as_ref().unwrap().as_ref(),b"data: [DONE]\n\n");
+            } else {
+                assert!(output[2].is_err());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn role_then_error_is_not_committed() {
         let data = Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"error\":{\"message\":\"bad\"}}\n\n");

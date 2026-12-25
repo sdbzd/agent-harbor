@@ -12,6 +12,30 @@ use bytes::Bytes;
 use crate::providers::traits::StreamResponse;
 use futures::StreamExt;
 
+#[derive(Debug, PartialEq, Eq)]
+struct StreamOpenFailureEvidence {
+    reqwest_is_connect: Option<bool>,
+    reqwest_is_timeout: Option<bool>,
+    reqwest_is_builder: Option<bool>,
+    observed_http_error_status: Option<u16>,
+}
+
+fn stream_open_failure_evidence(
+    error: &GatewayError,
+    observed_http_error_status: Option<u16>,
+) -> StreamOpenFailureEvidence {
+    let (reqwest_is_connect, reqwest_is_timeout, reqwest_is_builder) = match error {
+        GatewayError::Reqwest(error) => (
+            Some(error.is_connect()),
+            Some(error.is_timeout()),
+            Some(error.is_builder()),
+        ),
+        _ => (None, None, None),
+    };
+    StreamOpenFailureEvidence { reqwest_is_connect, reqwest_is_timeout,
+        reqwest_is_builder, observed_http_error_status }
+}
+
 /// A candidate (provider + key) for a streaming request, with circuit
 /// breaker identifiers.
 #[derive(Clone)]
@@ -245,9 +269,15 @@ pub(super) async fn open_failover_stream(
                 let stop_siblings = matches!(kind, crate::error_classifier::ErrorKind::UpstreamSharedRateLimit
                     | crate::error_classifier::ErrorKind::ServerError);
                 if stop_siblings { failed_deployments.insert(candidate.provider_cb_key.clone()); }
+                let evidence = stream_open_failure_evidence(&error, observed_http_status);
                 tracing::info!(request_id, provider = %candidate.provider_name, model = %candidate.model,
                     key_id = %crate::keyhub::key_fingerprint(&candidate.api_key), attempt_index = candidate.attempt_index,
                     stage = "attempt_end", phase = "response_headers", outcome = "error", error_kind = ?kind, stop_siblings,
+                    reqwest_is_connect = ?evidence.reqwest_is_connect,
+                    reqwest_is_timeout = ?evidence.reqwest_is_timeout,
+                    reqwest_is_builder = ?evidence.reqwest_is_builder,
+                    upstream_http_error_observed = evidence.observed_http_error_status.is_some(),
+                    observed_http_error_status = ?evidence.observed_http_error_status,
                     elapsed_ms = attempt_started.elapsed().as_millis() as u64, "Upstream stream attempt ended before commit");
                 last_error = Some(error);
                 continue;
@@ -383,4 +413,35 @@ pub(super) async fn open_failover_stream(
     }
 
     OpenedStream::Failed(last_error.unwrap_or(GatewayError::AllProvidersFailed))
+}
+
+#[cfg(test)]
+mod stream_open_diagnostics_tests {
+    use super::*;
+
+    #[test]
+    fn typed_reqwest_flags_and_observed_status_are_not_inferred() {
+        // RequestBuilder::build with invalid URL yields a typed reqwest builder
+        // error without dispatch or a network connection.
+        let error = reqwest::Client::builder().no_proxy().build().unwrap()
+            .get("not a URL").build().unwrap_err();
+        let evidence = stream_open_failure_evidence(&GatewayError::Reqwest(error), None);
+        assert_eq!(evidence, StreamOpenFailureEvidence {
+            reqwest_is_connect: Some(false), reqwest_is_timeout: Some(false),
+            reqwest_is_builder: Some(true), observed_http_error_status: None,
+        });
+        // Gateway-level timeout is not evidence of reqwest timeout/connect.
+        let unknown = StreamOpenFailureEvidence { reqwest_is_connect: None,
+            reqwest_is_timeout: None, reqwest_is_builder: None,
+            observed_http_error_status: None };
+        assert_eq!(stream_open_failure_evidence(&GatewayError::Timeout("fixture".into()), None), unknown);
+        // An expressed/synthetic status is not proof the adapter received HTTP.
+        let http = GatewayError::http_error(429, "fixture", None);
+        assert_eq!(stream_open_failure_evidence(&http, None), unknown);
+        let observed = stream_open_failure_evidence(&http, Some(429));
+        assert_eq!(observed.observed_http_error_status, Some(429));
+        assert_eq!(observed.reqwest_is_connect, None);
+        assert_eq!(observed.reqwest_is_timeout, None);
+        assert_eq!(observed.reqwest_is_builder, None);
+    }
 }
