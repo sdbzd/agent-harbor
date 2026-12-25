@@ -14,19 +14,6 @@ use super::{compat::{request_id,json_response},protocol_route};
 
 fn flow()->IdentityFlow { IdentityFlow::new(IdNamespace::with_bytes(*uuid::Uuid::new_v4().as_bytes())) }
 fn invalid(msg:&str)->GatewayError{GatewayError::InvalidRequest(msg.into())}
-/// Adapt the codec's output, not the public Chat schema or incoming Responses wire.
-fn normalize_tool_call_history(chat: &mut Value) {
-    let Some(messages)=chat.get_mut("messages").and_then(Value::as_array_mut) else { return; };
-    for message in messages {
-        let Some(obj)=message.as_object_mut() else { continue; };
-        if obj.get("role").and_then(Value::as_str)==Some("assistant")
-            && !obj.contains_key("content")
-            && obj.get("tool_calls").and_then(Value::as_array).is_some_and(|calls| !calls.is_empty())
-        {
-            obj.insert("content".into(), Value::Null);
-        }
-    }
-}
 fn prepare(mut body:Value,id:&str)->Result<(ChatCompletionRequest,ResponsesResponseContext),GatewayError>{
     let Some(obj)=body.as_object_mut() else{return Err(invalid("Responses body must be an object"));};
     let model=obj.get("model").and_then(Value::as_str).filter(|s|!s.is_empty()).ok_or_else(||invalid("Responses model required"))?.to_owned();
@@ -68,10 +55,8 @@ fn prepare(mut body:Value,id:&str)->Result<(ChatCompletionRequest,ResponsesRespo
     for d in &converted.report.diagnostics {
         tracing::debug!(request_id=%id,kind=?d.kind,"Responses conversion diagnostic");
     }
-    let mut converted_chat=serde_json::to_value(converted.value).map_err(|_|invalid("Responses serialization failed"))?;
-    // GProxy's assistant tool-call history legitimately omits content.
-    // Harbor's ChatMessage requires the field: bridge only this missing field.
-    normalize_tool_call_history(&mut converted_chat);
+    let converted_chat=serde_json::to_value(converted.value).map_err(|_|invalid("Responses serialization failed"))?;
+    // ChatMessage validates and normalizes omitted assistant tool-call content at one boundary.
     let mut chat:ChatCompletionRequest=serde_json::from_value(converted_chat)
         .map_err(|_|invalid("Invalid converted Chat request"))?;
     chat.extra.remove("store");
@@ -324,24 +309,11 @@ mod tests{
     #[test]
     fn normalize_only_missing_assistant_tool_content() {
         let call=json!({"id":"call_fixture","type":"function","function":{"name":"lookup","arguments":"{}"}});
-        let mut value=json!({"messages":[
-            {"role":"assistant","tool_calls":[call.clone()]},
-            {"role":"assistant","tool_calls":[call.clone()],"content":""},
-            {"role":"assistant","tool_calls":[call.clone()],"content":null},
-            {"role":"assistant","tool_calls":[call.clone()],"content":[{"type":"text","text":"keep"}]},
-            {"role":"assistant","tool_calls":[]},
-            {"role":"assistant","tool_calls":null},
-            {"role":"assistant","tool_calls":{}},
-            {"role":"assistant"},
-            {"role":"user","tool_calls":[call.clone()]},
-            {"role":"tool","tool_call_id":"call_fixture","content":"result"}
-        ]});
-        let mut expected=value.clone();
-        expected["messages"][0]["content"]=Value::Null;
-        normalize_tool_call_history(&mut value);
-        assert_eq!(value,expected);
-        normalize_tool_call_history(&mut value);
-        assert_eq!(value,expected);
+        for content in [json!(""),json!(null),json!([{"type":"text","text":"keep"}])] {
+            let explicit=json!({"role":"assistant","tool_calls":[call.clone()],"content":content});
+            let message:crate::models::ChatMessage=serde_json::from_value(explicit.clone()).unwrap();
+            assert_eq!(serde_json::to_value(message).unwrap(),explicit);
+        }
         // Chat now accepts the same valid assistant tool-only history
         // directly and normalizes missing content to explicit null.
         let message = serde_json::from_value::<crate::models::ChatMessage>(json!({
@@ -381,10 +353,83 @@ mod tests{
                 let calls=req.messages[1].tool_calls.as_ref().unwrap().as_array().unwrap();
                 assert_eq!(calls.len(),1);
                 assert_eq!(calls[0]["id"].as_str(),req.messages[2].tool_call_id.as_deref());
+                assert_eq!(calls[0]["id"],"call_fixture");
+                assert_eq!(calls[0]["type"],"function");
+                assert_eq!(calls[0]["function"]["name"],req.extra["tools"][0]["function"]["name"]);
+                if custom {
+                    let args:Value=serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+                    assert_eq!(args,json!({"input":"fixture"}));
+                } else {
+                    assert_eq!(calls[0]["function"]["name"],"lookup");
+                    assert_eq!(calls[0]["function"]["arguments"],"{}");
+                }
                 assert_eq!(req.messages[2].content,"result");
             }
         }
     }
+    #[test]
+    fn stateless_parallel_and_multiround_history_preserves_call_result_ids_and_arguments() {
+        for stream in [false,true] {
+            let (req,_)=prepare(json!({"model":"test","stream":stream,"store":false,
+                "tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}},"strict":false}],
+                "input":[
+                    {"role":"user","content":[{"type":"input_text","text":"fixture"}]},
+                    {"type":"function_call","call_id":"call_a","name":"lookup","arguments":"{"},
+                    {"type":"function_call","call_id":"call_b","name":"lookup","arguments":r#"{"x":1}"#},
+                    {"type":"function_call_output","call_id":"call_b","output":"result B"},
+                    {"type":"function_call_output","call_id":"call_a","output":"invalid arguments"},
+                    {"role":"user","content":[{"type":"input_text","text":"fixture second"}]},
+                    {"type":"function_call","call_id":"call_c","name":"lookup","arguments":"{}"},
+                    {"type":"function_call_output","call_id":"call_c","output":"result C"}
+                ]}),"test").unwrap();
+            assert_eq!(req.stream,Some(stream));
+            assert_eq!(req.messages.iter().map(|m|m.role.as_str()).collect::<Vec<_>>(),
+                vec!["user","assistant","tool","tool","user","assistant","tool"]);
+            let calls=req.messages[1].tool_calls.as_ref().unwrap().as_array().unwrap();
+            assert_eq!(calls.len(),2);
+            assert_eq!(calls[0]["id"],"call_a");
+            assert_eq!(calls[0]["function"]["arguments"],"{");
+            assert_eq!(calls[1]["id"],"call_b");
+            assert_eq!(calls[1]["function"]["arguments"],r#"{"x":1}"#);
+            assert!(req.messages[1].content.is_null());
+            assert_eq!(req.messages[2].tool_call_id.as_deref(),Some("call_b"));
+            assert_eq!(req.messages[2].content,"result B");
+            assert_eq!(req.messages[3].tool_call_id.as_deref(),Some("call_a"));
+            assert_eq!(req.messages[3].content,"invalid arguments");
+            let calls=req.messages[5].tool_calls.as_ref().unwrap().as_array().unwrap();
+            assert_eq!(calls[0]["id"],"call_c");
+            assert_eq!(calls[0]["function"]["arguments"],"{}");
+            assert!(req.messages[5].content.is_null());
+            assert_eq!(req.messages[6].tool_call_id.as_deref(),Some("call_c"));
+            assert_eq!(req.messages[6].content,"result C");
+            assert!(req.extra.get("store").is_none());
+        }
+    }
+    #[test]
+    fn stateless_custom_empty_input_keeps_binding_and_call_id() {
+        let (req,_)=prepare(json!({"model":"test","tools":[{"type":"custom","name":"edit","format":{"type":"text"}}],
+            "input":[{"role":"user","content":[{"type":"input_text","text":"fixture"}]},
+                {"type":"custom_tool_call","call_id":"call_empty","name":"edit","input":""},
+                {"type":"custom_tool_call_output","call_id":"call_empty","output":"done"}]}),"test").unwrap();
+        let call=&req.messages[1].tool_calls.as_ref().unwrap()[0];
+        assert_eq!(call["id"],"call_empty");
+        assert_eq!(call["type"],"function");
+        assert_eq!(call["function"]["name"],req.extra["tools"][0]["function"]["name"]);
+        assert_eq!(serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap(),json!({"input":""}));
+        assert!(req.messages[1].content.is_null());
+        assert_eq!(req.messages[2].tool_call_id.as_deref(),Some("call_empty"));
+        assert_eq!(req.messages[2].content,"done");
+    }
+    #[test]
+    fn stateless_duplicate_calls_in_one_assistant_turn_cannot_bypass_boundary() {
+        let body=json!({"model":"test","input":[
+            {"role":"user","content":[{"type":"input_text","text":"fixture"}]},
+            {"type":"function_call","call_id":"same","name":"lookup","arguments":"{}"},
+            {"type":"function_call","call_id":"same","name":"lookup","arguments":"{}"}
+        ]});
+        assert!(prepare(body,"test").is_err());
+    }
+
     #[test]fn codex_custom_tool_is_lowered(){
         let (req,_)=prepare(json!({"model":"test","input":"hello","stream":true,"store":false,"tools":[{"type":"custom","name":"apply_patch","description":"patch","format":{"type":"text"}}]}),"test").unwrap();
         assert_eq!(req.stream,Some(true));
