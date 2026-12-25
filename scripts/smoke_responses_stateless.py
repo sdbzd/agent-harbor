@@ -142,13 +142,24 @@ providers:
                             assert not any(i['type'] in ('function_call','custom_tool_call') for i in second['output'])
                             assert any(p.get('text')=='pong' for i in second['output'] for p in i.get('content',[]))
                         except Exception as e: failures.append((label,str(e)))
-                # Raw Chat must retain its original required-content contract.
+                # Raw Chat accepts omitted content only on assistant tool-call turns.
+                # The WorkBuddy failure was at messages[3]; preserve the tool round-trip.
                 msg={'role':'assistant','tool_calls':[{'id':'call_raw','type':'function','function':{'name':'lookup','arguments':'{}'}}]}
-                raw={'model':'custom-alias','messages':[{'role':'user','content':'fixture'},msg,{'role':'tool','tool_call_id':'call_raw','content':'fixture result'}]}
-                before=len(Upstream.calls); status,_=request('/v1/chat/completions',raw)
-                assert status==422 and len(Upstream.calls)==before,(status,len(Upstream.calls)-before)
-                msg['content']=None; status,_=request('/v1/chat/completions',raw)
-                assert status==200 and len(Upstream.calls)==before+1
+                raw={'model':'custom-alias','messages':[{'role':'system','content':'fixture instructions'},{'role':'user','content':'fixture'},{'role':'assistant','content':'calling lookup'},msg,{'role':'tool','tool_call_id':'call_raw','content':'fixture result'}]}
+                for explicit_null in (False,True):
+                    if explicit_null: msg['content']=None
+                    before=len(Upstream.calls); status,data=request('/v1/chat/completions',raw)
+                    assert status==200 and len(Upstream.calls)==before+1,(status,len(Upstream.calls)-before,data)
+                    messages=Upstream.calls[-1]['messages']
+                    assert [m['role'] for m in messages]==['system','user','assistant','assistant','tool'],messages
+                    assert 'content' in messages[3] and messages[3]['content'] is None,messages[3]
+                    assert messages[3]['tool_calls']==msg['tool_calls'] and messages[4]['tool_call_id']=='call_raw' and messages[4]['content']=='fixture result',messages[3:]
+                # Keep missing-content rejection before any upstream dispatch.
+                for invalid in ({'role':'user'},{'role':'assistant'},{'role':'assistant','tool_calls':[]},{'role':'tool','tool_call_id':'call_raw'},{'role':'user','tool_calls':msg['tool_calls']}):
+                    before=len(Upstream.calls)
+                    status,_=request('/v1/chat/completions',dict(raw,messages=[{'role':'user','content':'fixture'},invalid]))
+                    assert status==422 and len(Upstream.calls)==before,(invalid,status,len(Upstream.calls)-before)
+                print('raw Chat omitted/explicit-null tool history and 5 required-content negatives passed',flush=True)
                 for field in ({'previous_response_id':'resp_fixture'},{'conversation':'conv_fixture'},{'background':True},{'tools':[{'type':'web_search'}]}):
                     before=len(Upstream.calls); status,_=request('/v1/responses',dict({'model':'custom-alias','input':'fixture','store':False},**field))
                     assert status==400 and len(Upstream.calls)==before,(field,status)
