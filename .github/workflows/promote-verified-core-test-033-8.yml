@@ -1,0 +1,419 @@
+name: Publish CI-GREEN Core 0.3.3-test.8 exact staged Windows bytes
+on:
+  push:
+    branches: ['release/promote-verified-core-test-032-2']
+    paths: ['.github/workflows/promote-verified-core-test-033-8.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: promote-verified-core033-test8
+  cancel-in-progress: false
+jobs:
+  promote:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify exact Windows CI and publish staged Test.8 bytes without rebuild
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          @'
+          import hashlib, io, json, os, pathlib, re, struct, subprocess as sp, sys, zipfile
+          REPO = "sdbzd/agent-harbor"
+          SOURCE = "401f5e8e2ec489ad0b700d3ee33e9df514463e74"
+          BUILT = SOURCE
+          TREE = "1afe4404de7f778a3fcd48677147e0c534d9988b"
+          BASE = "0791de4d11707e296b7fcc23d01267e9ae6d1a50"
+          BASE_TREE = "a52dd62a540a6aec200605e0543e237d71cf3f15"
+          CI_HEAD = "5c88e195e55ace2f36e234021135d4a17d84f51c"
+          CI_TREE = "0af713343ffb7105be1c95e0f60ceb232022dea8"
+          CI_PREV = "a7e21b90822e6177328068df77a1d6ae7f999927"
+          BRANCH = "test/workbuddy-422-20261225"
+          WORKFLOW = ".github/workflows/ci.yml"
+          WORKFLOW_BLOB = "52e705478da4e4d7c25ae3052118938dafcd9f2b"
+          RUN, JOB = 51780763923, 160079448716
+          ARTIFACT = 17846244397
+          OUTER_SIZE = 9754263
+          OUTER_SHA = "3fdcacb5cb0636a1dbc81f1e9e31a25ce9aeca76e1641f039fb65ac1ad315e74"
+          PACKAGE_SHA = "5084b7277e4360d84b2cd49920ff4be233b14546a7211bed408b3a13d827a633"
+          MAIN = SOURCE
+          VERSION = "0.3.3-test.8"
+          TAG = "v" + VERSION
+          NAME = f"harbor-core-{TAG}-windows-x64-staging"
+          PREFIX = f"agent-harbor-{TAG}-windows-x64-portable"
+          PACKAGE = PREFIX + ".zip"
+          MEMBERS = {"free-agent-gateway.exe","README.md","README.zh-CN.md","CONFIG.md","UPGRADE.md","LICENSE",
+                     "examples/config.local.yaml","db/templates/state.db","db/templates/provider-rules.db","db/templates/README.md"}
+          WRAPPER = {PACKAGE,"SHA256SUMS.txt","artifact.json"}
+          def require(ok, msg):
+              if not ok: raise RuntimeError(msg)
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          def gh(*args): return sp.check_output(["gh", *args], timeout=150)
+          def api(s): return json.loads(gh("api", f"repos/{REPO}/{s}"))
+          def commit(c, tree, parents):
+              j = api(f"git/commits/{c}")
+              require(j["sha"] == c and j["tree"]["sha"] == tree and
+                      [p["sha"] for p in j["parents"]] == parents, f"Commit identity mismatch: {c}")
+          require(os.environ["GITHUB_REPOSITORY"] == REPO and
+                  os.environ["GITHUB_EVENT_NAME"] == "push" and
+                  os.environ["GITHUB_REF"] == "refs/heads/release/promote-verified-core-test-032-2", "Unexpected promotion trigger")
+          # This compatibility Test release is gated by exact Windows CI
+          # runtime smoke evidence and digest-bound package, not physical validation.
+          require(ARTIFACT > 0 and OUTER_SIZE > 0 and MAIN == SOURCE and
+                  all(re.fullmatch(r"[0-9a-f]{40}", x) for x in (SOURCE,TREE,BASE,BASE_TREE,CI_HEAD,CI_TREE,CI_PREV,WORKFLOW_BLOB)) and
+                  all(re.fullmatch(r"[0-9a-f]{64}", x) for x in (OUTER_SHA,PACKAGE_SHA)),
+                  "Exact CI/main acceptance pins absent")
+          def assert_publisher():
+              head = os.environ["GITHUB_SHA"]
+              prior = "0c4a43c1e0d25cbd78645b03c8427f2a17354c5f"
+              j = api(f"git/commits/{head}")
+              current = api("git/ref/heads/release/promote-verified-core-test-032-2")["object"]
+              delta = api(f"compare/{prior}...{head}")
+              require(j["sha"] == head and [p["sha"] for p in j["parents"]] == [prior] and
+                      current["type"] == "commit" and current["sha"] == head and
+                      delta["status"] == "ahead" and delta["ahead_by"] == 1 and delta["behind_by"] == 0 and
+                      [(f["filename"],f["status"]) for f in delta["files"]] ==
+                      [(".github/workflows/promote-verified-core-test-033-8.yml","added")], "Unexpected publisher branch commit")
+          assert_publisher()
+          commit(SOURCE, TREE, [BASE])
+          commit(CI_HEAD, CI_TREE, [CI_PREV,SOURCE])
+          require(api(f"git/commits/{BASE}")["tree"]["sha"] == BASE_TREE, "Unexpected main parent tree")
+          def assert_main():
+              current = api("git/ref/heads/main")["object"]
+              require(current["type"] == "commit" and current["sha"] == MAIN, "Main is not the exact accepted clean fast-forward")
+          assert_main()
+          expected_blobs = {
+              "Cargo.toml":"d6f3e46cf3bdce9197906e328549e3d61bd6433d",
+              "Cargo.lock":"b5527dc79840ce3fbc202d5e454805d14762f86c",
+              "scripts/pack_test_windows.py":"1639c9302b7ee011b9c17bba98c86d0d82678c2c",
+              "src/models/mod.rs":"03150001c2cec42222e24c30e81ecb61f61bd595",
+              "src/api/responses_codec.rs":"c1ff413ef9ad2bb2f3e9cf174d46e65154473553",
+              "scripts/smoke_responses_stateless.py":"3767a2d38798013a517198bb5a7bb5bd1d898a03",
+          }
+          def assert_delta(base, head, expected, ahead, status):
+              delta = api(f"compare/{base}...{head}")
+              require(delta["status"] == "ahead" and delta["ahead_by"] == ahead and delta["behind_by"] == 0 and
+                      delta["merge_base_commit"]["sha"] == base and len(delta["files"]) == len(expected) and
+                      {f["filename"]:f["sha"] for f in delta["files"]} == expected and
+                      all(f["status"] == status for f in delta["files"]), f"Unexpected reviewed delta: {base}...{head}")
+          assert_delta(BASE, SOURCE, expected_blobs, 1, "modified")
+          assert_delta(SOURCE, CI_HEAD, {WORKFLOW:WORKFLOW_BLOB}, 5, "modified")
+          for path,want in expected_blobs.items():
+              require(api(f"contents/{path}?ref={SOURCE}")["sha"] == want and
+                      api(f"contents/{path}?ref={CI_HEAD}")["sha"] == want, f"Reviewed source blob mismatch: {path}")
+          require(api(f"contents/{WORKFLOW}?ref={CI_HEAD}")["sha"] == WORKFLOW_BLOB, "Unexpected binding workflow blob")
+          r = api(f"actions/runs/{RUN}")
+          require(r["head_sha"] == CI_HEAD and r["head_branch"] == BRANCH and r["event"] == "pull_request" and
+                  r["path"] == WORKFLOW and r["head_repository"]["full_name"] == REPO and
+                  r["status"] == "completed" and r["conclusion"] == "success" and r["run_attempt"] == 1, "Exact CI not successful")
+          jobset = api(f"actions/runs/{RUN}/jobs?filter=all&per_page=100")
+          jobs = jobset["jobs"]
+          hits = [j for j in jobs if j["id"] == JOB and j["name"] == "test (windows-latest)" and j["run_attempt"] == 1 and
+                  j["conclusion"] == "success" and j["status"] == "completed"]
+          require(jobset["total_count"] == 2 and len(jobs) == 2 and len(hits) == 1 and
+                  any(j["name"] == "windows-artifact-recheck" and j["conclusion"] == "skipped" for j in jobs),"Wrong validated jobs")
+          for number,name in ((2,"Run actions/checkout@v4"), (3,"Bind Core 0.3.3-test.8 to audited clean product"),
+                              (8,"Run dtolnay/rust-toolchain@stable"), (9,"Run cargo check --locked --all-targets"),
+                              (10,"Run cargo test --locked --all-targets"),(11,"Run cargo build --locked --release"),
+                              (14,"Verify checked-in database templates against current migrations"), (15,"Independent runtime smoke suites"),
+                              (16,"Distinguish upstream cooldown from local admission in SSE"),
+                              (28,"Stage fully validated Core 0.3.3-test.8 without publishing"),(29,"Run actions/upload-artifact@v4")):
+              found = [step for step in hits[0]["steps"] if step["number"] == number and step["name"] == name and
+                       step["status"] == "completed" and step["conclusion"] == "success"]
+              require(len(found) == 1, f"Missing full validation: {name}")
+          # Known Actions logs contain ANSI color SGR; never print raw bytes.
+          log_env = {k:v for k,v in os.environ.items() if k.upper() not in {"GH_DEBUG","DEBUG","GH_PAGER","PAGER"}}
+          log_result = sp.run(["gh","api","--allow-escape-sequences",f"repos/{REPO}/actions/jobs/{JOB}/logs"],
+                              stdout=sp.PIPE, stderr=sp.PIPE, env=log_env, timeout=150)
+          require(log_result.returncode == 0 and 0 < len(log_result.stdout) <= 4 * 1024 * 1024,
+                  "Could not read bounded exact CI log")
+          logs = re.sub(r"\x1b\[[0-9;]*m", "", log_result.stdout.decode("utf-8", errors="strict"))
+          require(re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", logs) is None,
+                  "Unexpected CI log control character")
+          del log_result
+          # Match observed output lines, not just echoed PowerShell commands.
+          lines = [re.sub(r"^\d{4}-\d{2}-\d{2}T\S+Z ", "", line) for line in logs.splitlines()]
+          for marker in ("HEAD is now at 401f5e8 Fix assistant tool-only message compatibility and stage Core 0.3.3-test.8",
+                         "HEAD is now at b655228 Merge 5c88e195e55ace2f36e234021135d4a17d84f51c into 0791de4d11707e296b7fcc23d01267e9ae6d1a50",
+                         f"Built commit {SOURCE}, tree {TREE}; Agent Harbor {VERSION} ({SOURCE})",
+                         "test models::tests::chat_json_extractor_accepts_tool_turn_and_rejects_missing_user_content ... ok",
+                         "test models::tests::omitted_assistant_tool_call_content_is_normalized_to_null ... ok",
+                         "test models::tests::omitted_content_still_rejected_without_assistant_calls ... ok",
+                         "test models::tests::omitted_legacy_function_call_content_and_existing_payloads_roundtrip ... ok",
+                         "test api::responses_codec::tests::stateless_tool_history_prepares_in_both_modes ... ok",
+                         "test api::responses_codec::tests::normalize_only_missing_assistant_tool_content ... ok",
+                         "raw Chat omitted/explicit-null tool history and 5 required-content negatives passed",
+                         f"Version matches Cargo.toml, Cargo.lock, CLI, /health, /status and /admin/status: {VERSION}",
+                         f"Portable Windows candidate {VERSION}: 10 allowlisted members, x64 PE, sha256={PACKAGE_SHA}",
+                         "With the provided path, there will be 3 files uploaded",
+                         f"SHA256 digest of uploaded artifact zip is {OUTER_SHA}",
+                         f"Artifact {NAME}.zip successfully finalized. Artifact ID {ARTIFACT}",
+                         f"Artifact {NAME} has been successfully uploaded! Final size is {OUTER_SIZE} bytes. Artifact ID is {ARTIFACT}"):
+              require(lines.count(marker) == 1, f"CI receipt marker missing or ambiguous: {marker}")
+          for count in (455,6,1):
+              marker = f"test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
+              require(sum(line.startswith(marker) for line in lines) == 1, f"Exact locked test count changed: {count}")
+          del lines
+          del logs
+          arts = api(f"actions/runs/{RUN}/artifacts?per_page=100")
+          require(arts["total_count"] == 1 and len(arts["artifacts"]) == 1, "Unexpected staged artifact set")
+          a = arts["artifacts"][0]
+          require(a["id"] == ARTIFACT and a["name"] == NAME and not a["expired"] and
+                  a["size_in_bytes"] == OUTER_SIZE and a["digest"] == "sha256:" + OUTER_SHA and
+                  a["workflow_run"]["id"] == RUN and a["workflow_run"]["head_sha"] == CI_HEAD and
+                  a["workflow_run"]["head_branch"] == BRANCH, "Staged artifact identity mismatch")
+          raw = gh("api", f"repos/{REPO}/actions/artifacts/{ARTIFACT}/zip")
+          require(len(raw) == OUTER_SIZE and sha(raw) == OUTER_SHA, "Original staged wrapper digest mismatch")
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "harbor-core033-test8-promotion"
+          out.mkdir(exist_ok=False)
+          with zipfile.ZipFile(io.BytesIO(raw)) as z:
+              require(len(z.namelist()) == 3 and set(z.namelist()) == WRAPPER and z.testzip() is None,
+                      "Exact three-member staged wrapper/CRC mismatch")
+              wrapper = {name:z.read(name) for name in WRAPPER}
+          del raw
+          receipt = json.loads(wrapper["artifact.json"])
+          archive = wrapper[PACKAGE]
+          PACKAGE_SIZE = len(archive)
+          require(0 < PACKAGE_SIZE <= 256*1024*1024, "Invalid portable archive size")
+          require(set(receipt) == {"version","label","built_commit","built_tree","binary_version_output","archive",
+                                   "archive_sha256","bytes","sha256_by_member"} and
+                  receipt["version"] == VERSION and receipt["label"] == TAG and receipt["built_commit"] == SOURCE and
+                  receipt["built_tree"] == TREE and receipt["binary_version_output"] == f"Agent Harbor {VERSION} ({SOURCE})" and
+                  receipt["archive"] == PACKAGE and receipt["bytes"] == len(archive) and receipt["archive_sha256"] == sha(archive) == PACKAGE_SHA and
+                  wrapper["SHA256SUMS.txt"].decode("ascii").strip() == f"{sha(archive)}  {PACKAGE}",
+                  "Staged package receipt identity mismatch")
+          require(set(receipt["sha256_by_member"]) == MEMBERS, "Unexpected receipt member set")
+          with zipfile.ZipFile(io.BytesIO(archive)) as z:
+              require(z.testzip() is None and len(z.namelist()) == 10 and set(z.namelist()) == {f"{PREFIX}/{x}" for x in MEMBERS},
+                      "Portable package member/CRC mismatch")
+              for name,want in receipt["sha256_by_member"].items():
+                  data = z.read(f"{PREFIX}/{name}")
+                  require(len(data) > 0 and sha(data) == want, f"Portable package member digest mismatch: {name}")
+                  if name == "free-agent-gateway.exe":
+                      ACCEPTED_PE_BYTES, ACCEPTED_PE_SHA = len(data),sha(data)
+                      require(data[:2] == b"MZ" and len(data) >= 0x40, "Staged PE identity mismatch")
+                      offset = struct.unpack_from("<I",data,0x3c)[0]
+                      require(0x40 <= offset <= len(data)-26 and data[offset:offset+6] == b"PE\0\0\x64\x86" and
+                              struct.unpack_from("<H", data, offset+24)[0] == 0x20b, "Not Windows x64 PE32+")
+                      exe = out/"free-agent-gateway.exe"
+                      exe.write_bytes(data)
+          # Independent process-version check only, no gateway startup or real Key.
+          safe = {k:v for k,v in os.environ.items() if k.upper() in
+                  {"PATH","SYSTEMROOT","WINDIR","TEMP","TMP","COMSPEC","PATHEXT","USERPROFILE","APPDATA","LOCALAPPDATA"}}
+          found = sp.check_output([str(exe),"--version"],cwd=out,env=safe,text=True,timeout=15).strip()
+          drain = sp.check_output([str(exe),"--owned-drain-version"],cwd=out,env=safe,text=True,timeout=15).strip()
+          require(found == receipt["binary_version_output"] and drain == "1", "Exact staged PE identity or drain protocol mismatch")
+          package = out/PACKAGE
+          checksums = out/"SHA256SUMS.txt"
+          package.write_bytes(archive)
+          checksums.write_bytes(wrapper["SHA256SUMS.txt"])
+          origin = {"version":VERSION,"source_head":SOURCE,"source_tree":TREE,"built_commit":SOURCE,
+                    "normal_main_fast_forward":MAIN,"prior_main":BASE,"prior_main_tree":BASE_TREE,
+                    "ci_head":CI_HEAD,"ci_tree":CI_TREE,"ci_workflow_blob":WORKFLOW_BLOB,"ci_run":RUN,"ci_job":JOB,"ci_artifact":ARTIFACT,
+                    "ci_archive_bytes":OUTER_SIZE,"ci_archive_sha256":OUTER_SHA,
+                    "ci_wrapper_members":{n:{"bytes":len(v),"sha256":sha(v)} for n,v in wrapper.items()},
+                    "exact_staged_pe_sha256":ACCEPTED_PE_SHA,"exact_staged_pe_bytes":ACCEPTED_PE_BYTES,
+                    "independent_windows_ci_462_and_http_smoke_verified":True,"physical_host_validation":"not performed",
+                    "package_receipt":receipt}
+          require(package.read_bytes() == archive and checksums.read_bytes() == wrapper["SHA256SUMS.txt"], "Staged bytes changed")
+          del archive, wrapper
+          def optional(path):
+              p = sp.run(["gh","api",f"repos/{REPO}/{path}"],capture_output=True,timeout=60)
+              if p.returncode == 0: return json.loads(p.stdout)
+              require(b"HTTP 404" in p.stderr, f"Cannot establish absent object: {path}")
+              return None
+          def latest():
+              r = api("releases/latest")
+              return (r["id"], r["tag_name"],r["draft"],r["prerelease"])
+          def all_releases():
+              pages = json.loads(gh("api","--paginate","--slurp",f"repos/{REPO}/releases?per_page=100"))
+              return [item for page in pages for item in page]
+          def release_snapshot():
+              # Preserve every prior release's stable metadata, tag reference
+              # and immutable asset identity, excluding volatile download counts.
+              result = {}
+              for item in all_releases():
+                  if item["tag_name"] == TAG: continue
+                  t = optional(f"git/ref/tags/{item['tag_name']}")
+                  aset = sorted((a["id"],a["name"],a.get("label"),a["state"],a["size"],a.get("digest"),
+                                 a.get("content_type"),a.get("created_at"),a.get("updated_at"),a.get("browser_download_url"))
+                                for a in item["assets"])
+                  result[item["id"]] = {"tag":item["tag_name"],"name":item["name"],"body":item["body"],
+                                        "draft":item["draft"],"prerelease":item["prerelease"],
+                                        "target":item["target_commitish"],"created_at":item.get("created_at"),
+                                        "published_at":item.get("published_at"),"immutable":item.get("immutable"),
+                                        "tag_object":None if t is None else (t["object"]["type"],t["object"]["sha"]),
+                                        "assets":aset}
+              return result
+          def assert_test5_absent():
+              require(optional("git/ref/tags/v0.3.3-test.5") is None and
+                      optional("releases/tags/v0.3.3-test.5") is None and
+                      not any(x["tag_name"] == "v0.3.3-test.5" for x in all_releases()),
+                      "Unexpected held Test.5 tag or release; do not modify it")
+          def anonymous(url, max_time=60):
+              return sp.check_output(["curl.exe","-q","-fsSL","--proto","=https","--proto-redir","=https",
+                                      "--retry","3","--retry-delay","2","--max-time",str(max_time),url],
+                                     timeout=4*max_time+12)
+          def anonymous_feed():
+              # The Console installer reads only the first 30 public releases.
+              return json.loads(anonymous(f"https://api.github.com/repos/{REPO}/releases?per_page=30"))
+          def verified_test_selection(rows):
+              candidates = []
+              for r in rows:
+                  tag = r["tag_name"]
+                  m = re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-test\.(0|[1-9][0-9]*)",tag)
+                  if not m or r["draft"] or not r["prerelease"]: continue
+                  for a in r["assets"]:
+                      name = a["name"]
+                      if (re.fullmatch(r"[A-Za-z0-9._-]{1,180}",name) and name.startswith("agent-harbor-") and
+                          name.endswith("-windows-x64-portable.zip") and 0 < a["size"] <= 256*1024*1024 and
+                          a.get("browser_download_url") == f"https://github.com/{REPO}/releases/download/{tag}/{name}" and
+                          re.fullmatch(r"sha256:[0-9a-fA-F]{64}",a.get("digest") or "")):
+                          candidates.append((tuple(int(v) for v in m.groups()), r, a))
+                          break
+              require(bool(candidates), "The public Test feed has no verified release asset")
+              _,r,a = max(candidates,key=lambda v:(v[0],v[1].get("published_at") or ""))
+              return r,a
+          require(optional(f"git/ref/tags/{TAG}") is None and optional(f"releases/tags/{TAG}") is None,
+                  "Test tag/release already exists; will not overwrite")
+          require(not any(item["tag_name"] == TAG for item in all_releases()), "Existing tag-named release draft; will not overwrite")
+          assert_test5_absent()
+          previous_latest = latest()
+          require(previous_latest == (494530599,"v0.3.2",False,False), "Latest is not the existing stable v0.3.2")
+          prev = api("releases/tags/v0.3.3-test.1")
+          require(prev["tag_name"] == "v0.3.3-test.1" and prev["prerelease"] and not prev["draft"] and
+                  api("git/ref/tags/v0.3.3-test.1")["object"]["sha"] == "4533c70bb02ac62f208e6ab4b49c5cc37b21c160",
+                  "Previously published Test.1 identity changed")
+          prev2 = api("releases/tags/v0.3.3-test.2")
+          require(prev2["tag_name"] == "v0.3.3-test.2" and prev2["prerelease"] and not prev2["draft"] and
+                  api("git/ref/tags/v0.3.3-test.2")["object"]["sha"] == "1bcfa384b8e120a24c0908934756e746ee0bfacd",
+                  "Previously published Test.2 identity changed")
+          prev3 = api("releases/tags/v0.3.3-test.3")
+          require(prev3["id"] == 494756380 and prev3["tag_name"] == "v0.3.3-test.3" and prev3["prerelease"] and not prev3["draft"] and
+                  api("git/ref/tags/v0.3.3-test.3")["object"]["sha"] == "b1edf5aa4f83cedb9c367389ffbdea2015c06c67" and
+                  any(a["id"] == 928642325 and a["name"] == "agent-harbor-v0.3.3-test.3-windows-x64-portable.zip" and
+                      a["size"] == 9785794 and a.get("digest") == "sha256:efa1d958be0317bd8d2a3b633fc62ff541886da52c7181985e443d16cccf916d" for a in prev3["assets"]),
+                  "Previously published Test.3 identity changed")
+          def pinned_release(tag,rid,target,pre,assets):
+              item=api(f"releases/tags/{tag}")
+              t=api(f"git/ref/tags/{tag}")["object"]
+              require(item["id"]==rid and item["tag_name"]==tag and not item["draft"] and
+                      item["prerelease"]==pre and t["type"]=="commit" and t["sha"]==target and
+                      sorted((a["id"],a["name"],a["size"],a.get("digest")) for a in item["assets"])==sorted(assets),
+                      f"Previously published exact release changed: {tag}")
+          pinned_release("v0.3.3-test.4",494842503,"8890e45eff4605ec6843dcdcd86b15e2e929cf1e",True,[
+              (928951792,"agent-harbor-v0.3.3-test.4-windows-x64-portable.zip",9781207,"sha256:df9f02736226bd17b2f9911448b967762bfb64213bc6aebea3739826015bd8e3"),
+              (928951791,"SHA256SUMS.txt",119,"sha256:c343b574061c69f0adae11c70e6df147145fc9d06ff0e4a72029985b8b6625b3"),
+          ])
+          pinned_release("v0.3.2",494530599,"abd1a59c2fdcc3ec330425482bafd016fc788cf2",False,[
+              (927840508,"agent-harbor-v0.3.2-windows-x64-portable.zip",9749130,"sha256:1d2c4177f9816162f09b1f8f33f31f5e404a919b5a2e423c2993171d632effbc"),
+              (927840497,"SHA256SUMS.txt",112,"sha256:68fd05c1bec2cd4a5ef865b461852469c20de5dece4075f7461cb7ca79f3df60"),
+          ])
+          pinned_release("v0.3.3-test.6",496480068,"2e85b75f23fd24d198980dc56307309061c64e02",True,[
+              (936127749,"agent-harbor-v0.3.3-test.6-windows-x64-portable.zip",9823568,"sha256:8fd619c6aad6d53e7d8f28929353eb5b6426f3884bd7089a747ebf357f0fbbc7"),
+              (936127760,"SHA256SUMS.txt",119,"sha256:6f4eff0fadbdb7b8887cba38291975483e6ef7620205c37606794329c3c604d7"),
+          ])
+          prev7 = api("releases/tags/v0.3.3-test.7")
+          require(prev7["id"] == 496600471 and prev7["prerelease"] and not prev7["draft"] and
+                  api("git/ref/tags/v0.3.3-test.7")["object"]["sha"] == BASE and
+                  len(prev7["assets"]) == 2 and
+                  any(a["id"] == 936719492 and a["size"] == 9752523 and a["digest"] == "sha256:1cc9b7bef91909b4b381236f89e2cf0e341588c153ff71f7a16656bfe54ae2d1" for a in prev7["assets"]) and
+                  any(a["id"] == 936719496 and a["name"] == "SHA256SUMS.txt" for a in prev7["assets"]), "Prior Test.7 identity changed")
+          previous_releases = release_snapshot()
+          prior_ids = {
+              "v0.3.3-test.7":496600471, "v0.3.3-test.6":496480068, "v0.3.3-test.4":494842503, "v0.3.3-test.3":494756380, "v0.3.3-test.2":494712350, "v0.3.3-test.1":494623606,
+              "v0.3.2":494530599, "v0.3.2-test.9":494324856, "v0.3.2-test.8":492775975, "v0.3.2-test.5":492108729,
+              "v0.3.2-test.4":487758925, "v0.3.2-test.3":487690832, "v0.3.2-test.2":487284252,
+              "v0.3.1-preview.3":484529411, "v0.3.1-preview.2":484441944, "v0.3.1-preview.1":481268041, "v0.3.0-rc.1":465972943,
+          }
+          require(len(previous_releases) == len(prior_ids) and
+                  {r["tag"]:rid for rid,r in previous_releases.items()} == prior_ids,
+                  "Prior release feed changed before promotion")
+          prior_feed = anonymous_feed()
+          prior_pick,prior_asset = verified_test_selection(prior_feed)
+          require(prior_pick["id"] == 496600471 and prior_pick["tag_name"] == "v0.3.3-test.7" and
+                  prior_asset["id"] == 936719492 and prior_asset["size"] == 9752523 and prior_asset["digest"] == "sha256:1cc9b7bef91909b4b381236f89e2cf0e341588c153ff71f7a16656bfe54ae2d1" and
+                  not any(r["tag_name"] == TAG for r in prior_feed), "Unexpected pre-promotion anonymous Test feed")
+          assert_publisher()
+          assert_main()
+          # Write only the new tag and draft. A partial failure intentionally leaves
+          # existing releases unchanged and the new release unpublished; no deletion,
+          # overwrite or automated retries of write calls.
+          gh("api","--method","POST",f"repos/{REPO}/git/refs","-f",f"ref=refs/tags/{TAG}","-f",f"sha={BUILT}")
+          t = api(f"git/ref/tags/{TAG}")["object"]
+          require(t["type"] == "commit" and t["sha"] == BUILT, "Tag target does not equal embedded build")
+          notes = ("Verified Windows x64 Test build on the previously released Test.7 main lineage. "
+                   "Fixes Chat Completions assistant tool-call history with omitted content by normalizing it to JSON null while preserving explicit content and tool history. "
+                   "Five malformed missing-content HTTP requests still return 422 before upstream dispatch. "
+                   "Existing Responses stateless, queue/cooldown and usage contract tested. No change to quota enforcement, authentication or routing; held Test.5 not included. "
+                   f"Source {SOURCE}; tree {TREE}; Windows CI {RUN}: 455+6+1 locked tests passed, release build, independent isolated HTTP and SSE smoke passed. "
+                   "Actual WorkBuddy client retest and physical-host validation remain pending; no real Key or production endpoint used by the smoke tests. "
+                   "Test channel only; stable Latest unchanged.")
+          gh("release","create",TAG,str(package),str(checksums),"--repo",REPO,"--verify-tag","--draft","--prerelease",
+             "--latest=false","--title",f"Agent Harbor {VERSION} (Windows x64 Test)","--notes",notes)
+          drafts = [item for item in all_releases() if item["tag_name"] == TAG]
+          require(len(drafts) == 1, "New release draft not uniquely identifiable")
+          draft = api(f"releases/{drafts[0]['id']}")
+          require(draft["draft"] and draft["prerelease"] and draft["tag_name"] == TAG, "Expected new draft prerelease")
+          def assert_assets(release):
+              expected = {package.name:package.read_bytes(), checksums.name:checksums.read_bytes()}
+              require(len(release["assets"]) == 2 and {a["name"] for a in release["assets"]} == set(expected), "Unexpected release assets")
+              for a in release["assets"]:
+                  b = expected[a["name"]]
+                  require(a["state"] == "uploaded" and a["size"] == len(b) and a.get("digest") == "sha256:"+sha(b),
+                          f"GitHub release asset digest mismatch: {a['name']}")
+          assert_assets(draft)
+          require(latest() == previous_latest and release_snapshot() == previous_releases, "Previous releases changed before publication")
+          assert_test5_absent()
+          assert_publisher()
+          assert_main()
+          # Only now make this exact draft public; never mark Latest.
+          gh("api","--method","PATCH",f"repos/{REPO}/releases/{draft['id']}",
+             "-F","draft=false","-F","prerelease=true","-f","make_latest=false")
+          published = api(f"releases/tags/{TAG}")
+          require(published["id"] == draft["id"] and not published["draft"] and published["prerelease"], "Test release not published")
+          assert_assets(published)
+          require(latest() == previous_latest and release_snapshot() == previous_releases, "Previous releases/Latest changed")
+          assert_test5_absent()
+          assert_publisher()
+          assert_main()
+          require(api(f"git/ref/tags/{TAG}")["object"]["sha"] == BUILT, "Tag mismatch after publication")
+          for path in (package,checksums):
+              url = f"https://github.com/{REPO}/releases/download/{TAG}/{path.name}"
+              require(anonymous(url) == path.read_bytes(), f"Anonymous public asset differs: {path.name}")
+          rows = anonymous_feed()
+          selected,selected_asset = verified_test_selection(rows)
+          matches = [r for r in rows if r["tag_name"] == TAG]
+          require(len(matches) == 1 and selected["id"] == published["id"] and selected["tag_name"] == TAG and
+                  selected["published_at"] and selected_asset["name"] == PACKAGE and
+                  selected_asset["size"] == PACKAGE_SIZE and selected_asset["digest"] == "sha256:"+PACKAGE_SHA,
+                  "Anonymous Test feed does not select exact new Test.8")
+          assert_assets(selected)
+          anon_latest = json.loads(anonymous(f"https://api.github.com/repos/{REPO}/releases/latest"))
+          require((anon_latest["id"],anon_latest["tag_name"],anon_latest["draft"],anon_latest["prerelease"]) == previous_latest,
+                  "Anonymous stable Latest changed")
+          origin["anonymous_test_feed"] = {"first_page_size":30,"previous_tag":prior_pick["tag_name"],
+                                          "selected_tag":selected["tag_name"],"selected_release_id":selected["id"],
+                                          "selected_asset_id":selected_asset["id"],"selected_asset_digest":selected_asset["digest"]}
+          origin["held_test5_absent"] = True
+          origin["published_release_id"] = published["id"]
+          origin["published_tag_target"] = BUILT
+          origin["published_assets"] = [{"id":a["id"],"name":a["name"],"bytes":a["size"],"digest":a["digest"]} for a in published["assets"]]
+          origin["latest_unchanged"] = previous_latest
+          origin["previous_release_metadata_unchanged"] = True
+          origin["previous_release_count"] = len(previous_releases)
+          origin["public_anonymous_byte_verification"] = True
+          (out/"origin.json").write_text(json.dumps(origin, indent=2)+"\n", encoding="utf-8")
+          print(json.dumps(origin,indent=2))
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Exact promotion failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harbor-core-v0.3.3-test.8-windows-x64-promotion-receipt
+          path: ${{ runner.temp }}/harbor-core033-test8-promotion/origin.json
+          if-no-files-found: error
