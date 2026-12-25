@@ -307,3 +307,6 @@ for concurrency in (1, 8, 32, 128):
 
 # Cover both protocols through the same CI smoke suite on Linux and Windows.
 subprocess.run([sys.executable, str(Path(__file__).with_name("smoke_observation_scope.py")), str(exe)], check=True)
+
+# Keep the initial-BOM HTTP and error-boundary fixture in the regular stream suite.
+subprocess.run([sys.executable, str(Path(__file__).with_name("smoke_sse_bom.py")), str(exe)], check=True)
