@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'test/windows-integration-20261218' || github.head_ref == 'test/workbuddy-422-20261225') && '0' || '1' }}
-      - name: Bind Core 0.3.3-test.9 to audited clean product
+      - name: Bind Core 0.3.3-test.10 to audited clean product
         if: runner.os == 'Windows' && github.event_name == 'pull_request' && github.event.pull_request.number == 43 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/workbuddy-422-20261225' && github.base_ref == 'main'
         shell: pwsh
         env:
@@ -36,23 +36,24 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $clean = 'e80f00aed2bf69584de5ef0be6520c5dc9b98d6a'
-          $tree = 'd93b189e39ffd2cbca14bcac63362495c71236f8'
-          $base = '401f5e8e2ec489ad0b700d3ee33e9df514463e74'
+          $clean = 'e87fd3796d2b61f5c7cdb69c5de527aa84b782ae'
+          $tree = '13e60ca29459dd697f92e9fa79a7f51b597206a1'
+          $base = 'e80f00aed2bf69584de5ef0be6520c5dc9b98d6a'
           if ($env:BASE -cne $base) { throw 'Unexpected base' }
           $merge = (git rev-parse HEAD).Trim()
           if ($merge -cne $env:GITHUB_SHA -or (git rev-list --parents -n 1 $merge).Trim() -cne "$merge $base $env:WRAPPER") { throw 'Unexpected merge identity' }
-          if ((git rev-list --parents -n 1 $env:WRAPPER).Trim() -cne "$env:WRAPPER 5c88e195e55ace2f36e234021135d4a17d84f51c $clean") { throw 'Unexpected wrapper lineage' }
+          if ((git rev-list --parents -n 1 $env:WRAPPER).Trim() -cne "$env:WRAPPER a00a45fb6613bd85967ecc3f3a039d080e9aaed4 $clean") { throw 'Unexpected wrapper lineage' }
           if ((git rev-parse "$clean^").Trim() -cne $base -or (git rev-parse "$clean^{tree}").Trim() -cne $tree) { throw 'Clean identity mismatch' }
           $only = @(git diff --name-only $clean $merge)
           if ($only.Count -ne 1 -or $only[0] -cne '.github/workflows/ci.yml') { throw 'Unexpected wrapper scope' }
           $expected = @{
-            'Cargo.toml' = 'e42ccaa9d5ca5a9e42485cc57fe3597b72fe6be1'
-            'Cargo.lock' = 'a52be1ba302ce5bbf8f8a9d342a6520c44755d74'
-            'scripts/pack_test_windows.py' = '557510c4c1ff6c48cc98d3b4c6506bc83f024d08'
-            'src/models/mod.rs' = 'fa6cdcd4050f5a393e6c0d556b0d0b72752ac109'
-            'src/api/responses_codec.rs' = '4c4a964d110129111747bb5217e5e5d2ed839c64'
-            'scripts/smoke_responses_stateless.py' = '72bc86519c67583d6f4dccdf83dab310ebb90dd4'
+            'Cargo.toml' = '81281cab020bd90a0e068b12fdb13e0d1884d2df'
+            'Cargo.lock' = 'c7ba7e70f0911a3247c0a78efe54cb45aa1bf636'
+            'scripts/pack_test_windows.py' = '5d071a31f379cc679ce2799901b5cbee41ff4d97'
+            'src/providers/sse.rs' = '78e859ffefd2370a84a48161ed894b4c03f4200a'
+            'src/router/stream.rs' = 'f2cf87cf8a363b5251dac9809058626557ca936c'
+            'scripts/smoke_sse_bom.py' = 'b17b09f2c70d0b15213ec629a3e88db1823818a5'
+            'scripts/smoke_stream.py' = '4a18f86a303d5e39db25fe15326bccf0f218dc26'
           }
           $paths = @(git diff --name-only $base $clean)
           if ($paths.Count -ne $expected.Count -or @(Compare-Object $paths @($expected.Keys) -CaseSensitive).Count -ne 0) { throw 'Unexpected source scope' }
@@ -61,8 +62,8 @@ jobs:
           }
           git checkout --detach $clean
           if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $clean -or @(git status --porcelain=v1 --untracked-files=no).Count -ne 0) { throw 'Exact clean checkout failed' }
-          "HARBOR_CORE_TEST0339_SOURCE=$clean" | Add-Content -LiteralPath $env:GITHUB_ENV
-          "HARBOR_CORE_TEST0339_TREE=$tree" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "HARBOR_CORE_TEST03310_SOURCE=$clean" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "HARBOR_CORE_TEST03310_TREE=$tree" | Add-Content -LiteralPath $env:GITHUB_ENV
           "HARBOR_BUILD_ID=$clean" | Add-Content -LiteralPath $env:GITHUB_ENV
       - name: Bind the validated Windows Core tree to the Test.8 staging identity
         if: runner.os == 'Windows' && github.event_name == 'pull_request' && github.event.pull_request.number == 42 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218'
@@ -448,20 +449,20 @@ jobs:
           name: harbor-core-v0.3.3-test.4-windows-x64-staging
           path: ${{ runner.temp }}/harbor-core-test033-4/
           if-no-files-found: error
-      - name: Stage fully validated Core 0.3.3-test.9 without publishing
-        if: runner.os == 'Windows' && env.HARBOR_CORE_TEST0339_SOURCE != ''
+      - name: Stage fully validated Core 0.3.3-test.10 without publishing
+        if: runner.os == 'Windows' && env.HARBOR_CORE_TEST03310_SOURCE != ''
         shell: bash
-        run: python scripts/pack_test_windows.py target/release/free-agent-gateway.exe "$RUNNER_TEMP/harbor-core-test033-8"
+        run: python scripts/pack_test_windows.py target/release/free-agent-gateway.exe "$RUNNER_TEMP/harbor-core-test033-10"
       - uses: actions/upload-artifact@v4
-        if: runner.os == 'Windows' && env.HARBOR_CORE_TEST0339_SOURCE != ''
+        if: runner.os == 'Windows' && env.HARBOR_CORE_TEST03310_SOURCE != ''
         with:
-          name: harbor-core-v0.3.3-test.9-windows-x64-staging
-          path: ${{ runner.temp }}/harbor-core-test033-8/
+          name: harbor-core-v0.3.3-test.10-windows-x64-staging
+          path: ${{ runner.temp }}/harbor-core-test033-10/
           if-no-files-found: error
       # A successful compilation is useful for manual testing even when smoke fails.
       # The workflow still fails on any validation error; this is not a release.
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && env.HARBOR_CORE_STAGE_SOURCE == '' && env.HARBOR_CORE_TEST9_SOURCE == '' && env.HARBOR_CORE_TEST033_SOURCE == '' && env.HARBOR_CORE_TEST0334_SOURCE == '' && env.HARBOR_CORE_TEST0339_SOURCE == '' && steps.release_build.outcome == 'success' }}
+        if: ${{ !cancelled() && env.HARBOR_CORE_STAGE_SOURCE == '' && env.HARBOR_CORE_TEST9_SOURCE == '' && env.HARBOR_CORE_TEST033_SOURCE == '' && env.HARBOR_CORE_TEST0334_SOURCE == '' && env.HARBOR_CORE_TEST03310_SOURCE == '' && steps.release_build.outcome == 'success' }}
         with:
           name: gateway-test-${{ matrix.os }}-${{ github.sha }}
           path: |
