@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "free-agent-gateway"
-version = "0.3.3-test.7"
+version = "0.3.3-test.8"
 dependencies = [
  "anyhow",
  "async-stream",
